@@ -1,0 +1,38 @@
+﻿cmake_minimum_required(VERSION 3.22.1)
+project(n64recomp_port C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+file(GLOB RECOMP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/recomp/*.c")
+
+add_library(n64recomp_port SHARED
+    main.cpp
+    ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c
+    ${RECOMP_SOURCES}
+)
+
+target_compile_options(n64recomp_port PRIVATE
+    -Wno-unused-variable
+    -Wno-unused-label
+    -Wno-parentheses-equality
+    -Wno-implicit-function-declaration
+    -Wno-int-conversion
+    -Wno-macro-redefined
+    -Wno-pointer-sign
+)
+
+target_include_directories(n64recomp_port PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/recomp
+    ${ANDROID_NDK}/sources/android/native_app_glue
+)
+
+target_link_libraries(n64recomp_port
+    android
+    log
+    EGL
+    GLESv3
+)
+
+

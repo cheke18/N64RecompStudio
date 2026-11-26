@@ -1,0 +1,703 @@
+﻿#include <cstdlib>
+#include <unordered_set>
+#define NOMINMAX
+#include "AndroidExporter.h"
+
+#include <windows.h>
+#include <fstream>
+#include <sstream>
+#include <filesystem>
+#include <algorithm>
+#include <cctype>
+#include <string>
+
+namespace
+{
+    static bool isExcludedDir(const std::string& name)
+    {
+        return name == ".gradle" || name == "build" || name == ".cxx";
+    }
+
+    bool copyDirectoryRecursive(const std::string& srcPath, const std::string& dstPath,
+                                std::vector<std::string>& logs)
+    {
+        std::error_code ec;
+        std::filesystem::path src(srcPath);
+        std::filesystem::path dst(dstPath);
+
+        if (!std::filesystem::exists(src, ec))
+        {
+            logs.push_back("ERROR: Directorio fuente no existe: " + srcPath);
+            return false;
+        }
+
+        std::filesystem::create_directories(dst, ec);
+        if (ec)
+        {
+            logs.push_back("ERROR: No se pudo crear el directorio destino: " + dstPath);
+            return false;
+        }
+
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(src, ec))
+        {
+            if (ec)
+            {
+                logs.push_back("ERROR: No se pudo recorrer el directorio: " + srcPath);
+                return false;
+            }
+
+            auto rel = std::filesystem::relative(entry.path(), src, ec);
+            if (ec)
+            {
+                logs.push_back("ERROR: No se pudo calcular la ruta relativa: " + srcPath);
+                return false;
+            }
+
+            bool skip = false;
+            for (const auto& component : rel)
+            {
+                if (isExcludedDir(component.string()))
+                {
+                    skip = true;
+                    break;
+                }
+            }
+            if (skip)
+                continue;
+
+            auto target = dst / rel;
+
+            if (entry.is_directory())
+            {
+                std::filesystem::create_directories(target, ec);
+                if (ec)
+                {
+                    logs.push_back("ERROR: No se pudo crear el directorio: " + target.string());
+                    return false;
+                }
+            }
+            else if (entry.is_regular_file())
+            {
+                std::filesystem::create_directories(target.parent_path(), ec);
+                if (ec)
+                {
+                    logs.push_back("ERROR: No se pudo crear el directorio destino: " + target.string());
+                    return false;
+                }
+                std::filesystem::copy_file(entry.path(), target,
+                                           std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec)
+                {
+                    logs.push_back("ERROR: No se pudo copiar el archivo: " + entry.path().string());
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    std::string sanitizeIdentifier(const std::string& input)
+    {
+        std::string result;
+        result.reserve(input.size());
+        for (char c : input)
+        {
+            if (std::isalnum(static_cast<unsigned char>(c)))
+            {
+                result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            }
+        }
+        if (result.empty())
+            result = "game";
+        return result;
+    }
+
+    std::string replaceGameId(const std::string& templateContent, const std::string& safePackage)
+    {
+        std::string result = templateContent;
+        std::string placeholder = "com.n64recomp.port";
+        size_t pos = 0;
+        while ((pos = result.find(placeholder, pos)) != std::string::npos)
+        {
+            result.replace(pos, placeholder.size(), safePackage);
+            pos += safePackage.size();
+        }
+        return result;
+    }
+
+    bool updateGradleFiles(const std::string& androidOutDir, const std::string& safeGameId,
+                           std::vector<std::string>& logs)
+    {
+        std::string package = "com.n64recomp." + safeGameId;
+
+        {
+            std::filesystem::path outPath = std::filesystem::path(androidOutDir) / "settings.gradle";
+            std::ifstream in(outPath);
+            if (!in.is_open())
+            {
+                logs.push_back("ERROR: No se pudo abrir settings.gradle para actualizar");
+                return false;
+            }
+            std::stringstream ss;
+            ss << in.rdbuf();
+            std::string content = ss.str();
+            in.close();
+
+            std::ofstream outFile(outPath, std::ios::trunc);
+            if (!outFile.is_open())
+            {
+                logs.push_back("ERROR: No se pudo escribir settings.gradle");
+                return false;
+            }
+            outFile << replaceGameId(content, package);
+            outFile.close();
+        }
+
+        {
+            std::filesystem::path outPath = std::filesystem::path(androidOutDir) / "app" / "build.gradle";
+            std::ifstream in(outPath);
+            if (!in.is_open())
+            {
+                logs.push_back("ERROR: No se pudo abrir app/build.gradle para actualizar");
+                return false;
+            }
+            std::stringstream ss;
+            ss << in.rdbuf();
+            std::string content = ss.str();
+            in.close();
+
+            std::ofstream outFile(outPath, std::ios::trunc);
+            if (!outFile.is_open())
+            {
+                logs.push_back("ERROR: No se pudo escribir app/build.gradle");
+                return false;
+            }
+            outFile << replaceGameId(content, package);
+            outFile.close();
+        }
+
+        return true;
+    }
+
+    bool updateManifestLabel(const std::string& androidOutDir, const std::string& title,
+                             std::vector<std::string>& logs)
+    {
+        std::filesystem::path outPath = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "AndroidManifest.xml";
+        std::ifstream in(outPath);
+        if (!in.is_open())
+        {
+            logs.push_back("ERROR: No se pudo abrir AndroidManifest.xml para actualizar");
+            return false;
+        }
+        std::stringstream ss;
+        ss << in.rdbuf();
+        std::string content = ss.str();
+        in.close();
+
+        std::string safeLabel = title;
+        std::replace(safeLabel.begin(), safeLabel.end(), '"', '\'');
+
+        size_t labelPos = content.find("android:label=\"");
+        if (labelPos != std::string::npos)
+        {
+            size_t valStart = labelPos + 15;
+            size_t valEnd = content.find('"', valStart);
+            if (valEnd != std::string::npos)
+            {
+                content.replace(valStart, valEnd - valStart, safeLabel);
+                logs.push_back("AndroidManifest.xml: label actualizado a " + safeLabel);
+            }
+            else
+            {
+                logs.push_back("AndroidManifest.xml: no se encontro el cierre de android:label");
+                return false;
+            }
+        }
+        else
+        {
+            logs.push_back("AndroidManifest.xml: no se encontro android:label para actualizar");
+            return false;
+        }
+
+        std::ofstream outFile(outPath, std::ios::trunc);
+        if (!outFile.is_open())
+        {
+            logs.push_back("ERROR: No se pudo escribir AndroidManifest.xml");
+            return false;
+        }
+        outFile << content;
+        outFile.close();
+
+        return true;
+    }
+
+    bool writeKeystoreProperties(
+        const std::string& androidProjectDir,
+        const std::string& keystorePath,
+        const std::string& storePassword,
+        const std::string& keyAlias,
+        const std::string& keyPassword,
+        std::vector<std::string>& logs)
+    {
+        std::string normalizedKeystore = keystorePath;
+        std::replace(normalizedKeystore.begin(), normalizedKeystore.end(), '\\', '/');
+
+        std::string props;
+        props += "storeFile=" + normalizedKeystore + "\n";
+        props += "storePassword=" + storePassword + "\n";
+        props += "keyAlias=" + keyAlias + "\n";
+        props += "keyPassword=" + keyPassword + "\n";
+
+        std::filesystem::path ksPropPath = std::filesystem::path(androidProjectDir) / "keystore.properties";
+        std::ofstream out(ksPropPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open())
+        {
+            logs.push_back("ERROR: No se pudo escribir keystore.properties en: " + androidProjectDir);
+            return false;
+        }
+        out << props;
+        out.close();
+        return true;
+    }
+
+    bool copyApk(const std::string& srcApk, const std::string& dstApk,
+                 std::vector<std::string>& logs)
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists(srcApk, ec))
+        {
+            logs.push_back("ERROR: El APK generado no existe: " + srcApk);
+            return false;
+        }
+        std::filesystem::create_directories(std::filesystem::path(dstApk).parent_path(), ec);
+        std::filesystem::copy_file(srcApk, dstApk, std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec)
+        {
+            logs.push_back("ERROR: No se pudo copiar el APK a: " + dstApk);
+            return false;
+        }
+        return true;
+    }
+
+    std::string findCachedGradleBat()
+    {
+        const char* userProfile = std::getenv("USERPROFILE");
+        if (!userProfile)
+            return "";
+
+        std::error_code ec;
+        std::filesystem::path distsDir = std::filesystem::path(userProfile) / ".gradle" / "wrapper" / "dists";
+        if (!std::filesystem::exists(distsDir, ec))
+            return "";
+
+        std::string bestMatch;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(distsDir, ec))
+        {
+            if (ec)
+                break;
+            if (entry.is_regular_file() && entry.path().filename() == "gradle.bat")
+            {
+                bestMatch = entry.path().string();
+if (bestMatch.find("gradle-8.") != std::string::npos)
+return bestMatch;
+}
+}
+return bestMatch;
+}
+}
+bool exportAndroidProject(
+const std::string& templateDir,
+const std::string& recompOutputDir,
+const std::string& androidOutDir,
+const RomHeader& header,
+std::vector<std::string>& logs)
+{
+logs.clear();
+std::error_code ec;
+if (!std::filesystem::exists(templateDir, ec))
+{
+logs.push_back("ERROR: La plantilla no existe: " + templateDir);
+return false;
+}
+if (!std::filesystem::exists(recompOutputDir, ec))
+{
+logs.push_back("ERROR: El directorio de recompilacion no existe: " + recompOutputDir);
+return false;
+}
+logs.push_back("Validando directorios de entrada");
+std::filesystem::remove_all(androidOutDir, ec);
+if (ec)
+{
+logs.push_back("ERROR: No se pudo eliminar el directorio de salida previo: " + androidOutDir);
+return false;
+}
+if (!copyDirectoryRecursive(templateDir, androidOutDir, logs))
+return false;
+logs.push_back("Copiando plantilla a: " + androidOutDir);
+int copiedCount = 0;
+    {
+        std::filesystem::path recompDir = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "cpp" / "recomp";
+std::filesystem::create_directories(recompDir, ec);
+if (ec)
+{
+logs.push_back("ERROR: No se pudo crear el directorio recomp: " + recompDir.string());
+return false;
+}
+for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec))
+{
+if (ec)
+{
+logs.push_back("ERROR: No se pudo recorrer el directorio de recompilacion");
+return false;
+}
+if (!entry.is_regular_file())
+continue;
+std::string fname = entry.path().filename().string();
+bool isC = (fname.rfind("funcs_", 0) == 0 && fname.size() > 2 && fname.substr(fname.size() - 2) == ".c");
+bool isHeader = (fname == "funcs.h" || fname == "recomp_overlays.inl");
+if (isC || isHeader)
+{
+std::filesystem::path targetPath = recompDir / fname;
+std::filesystem::copy_file(entry.path(), targetPath,
+std::filesystem::copy_options::overwrite_existing, ec);
+if (ec)
+{
+logs.push_back("ERROR: No se pudo copiar el archivo: " + fname);
+return false;
+}
+            // Convertir escrituras MEM_W/H/B(...) = expr; a llamadas n64_mem_write* seguras para MMIO
+            if (isC)
+            {
+                std::ifstream inC(targetPath);
+                std::string lineC;
+                std::vector<std::string> patchedLines;
+                while (std::getline(inC, lineC))
+                {
+                    size_t eqPos = lineC.find(") = ");
+                    size_t semiPos = lineC.rfind(';');
+                    if (eqPos != std::string::npos && semiPos != std::string::npos && semiPos > eqPos + 4)
+                    {
+                        size_t trim = 0;
+                        while (trim < lineC.size() && (lineC[trim] == ' ' || lineC[trim] == '\t')) trim++;
+                        const char* tags[] = { "MEM_W(", "MEM_WU(", "MEM_H(", "MEM_HU(", "MEM_B(", "MEM_BU(" };
+                        const char* writers[] = { "n64_mem_write32", "n64_mem_write32", "n64_mem_write16", "n64_mem_write16", "n64_mem_write8", "n64_mem_write8" };
+                        bool replaced = false;
+                        for (int t = 0; t < 6; ++t)
+                        {
+                            size_t tlen = std::strlen(tags[t]);
+                            if (lineC.compare(trim, tlen, tags[t]) == 0)
+                            {
+                                std::string args = lineC.substr(trim + tlen, eqPos - (trim + tlen));
+                                size_t comma = args.find(',');
+                                if (comma != std::string::npos)
+                                {
+                                    std::string offStr = args.substr(0, comma);
+                                    std::string regStr = args.substr(comma + 1);
+                                    std::string rhs = lineC.substr(eqPos + 4, semiPos - (eqPos + 4));
+                                    lineC = lineC.substr(0, trim) + writers[t] + "(rdram, (uint64_t)((" + regStr + ") + (" + offStr + ")), (" + rhs + "));";
+                                    replaced = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    patchedLines.push_back(std::move(lineC));
+                }
+                inC.close();
+                std::ofstream outC(targetPath, std::ios::trunc);
+                for (const auto& pl : patchedLines) outC << pl << "\n";
+            }
+copiedCount++;
+}
+}
+}
+{
+    logs.push_back("Archivos recompilados copiados a recomp/: " + std::to_string(copiedCount));
+    // Generar stubs automaticos para funciones declaradas en funcs.h pero omitidas en funcs_*.c
+    int copiedCount = 0;
+        std::filesystem::path recompDir = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "cpp" / "recomp";
+    {
+        std::unordered_set<std::string> definedFuncs;
+        for (const auto& entry : std::filesystem::directory_iterator(recompDir, ec))
+        {
+            if (!entry.is_regular_file(ec) || entry.path().extension() != ".c") continue;
+            std::ifstream cf(entry.path());
+            std::string cline;
+            while (std::getline(cf, cline))
+            {
+                size_t p = cline.find("void ");
+                size_t b = cline.find("(uint8_t* rdram, recomp_context* ctx)");
+                if (p != std::string::npos && b != std::string::npos && b > p + 5 && cline.find('{', b) != std::string::npos)
+                {
+                    std::string fname = cline.substr(p + 5, b - (p + 5));
+                    while (!fname.empty() && fname.back() == ' ') fname.pop_back();
+                    definedFuncs.insert(fname);
+                }
+            }
+        }
+
+        std::ofstream stubsOut(recompDir / "missing_stubs.c", std::ios::trunc);
+        if (stubsOut.is_open())
+        {
+            stubsOut << "#include \"recomp.h\"\n#include \"funcs.h\"\n\n";
+            int stubCount = 0;
+
+            std::ifstream hf(recompDir / "funcs.h");
+            std::string hline;
+            while (std::getline(hf, hline))
+            {
+                size_t p = hline.find("void ");
+                size_t b = hline.find("(uint8_t* rdram, recomp_context* ctx);");
+                if (p != std::string::npos && b != std::string::npos && b > p + 5)
+                {
+                    std::string fname = hline.substr(p + 5, b - (p + 5));
+                    while (!fname.empty() && fname.back() == ' ') fname.pop_back();
+                    if (!fname.empty() && definedFuncs.find(fname) == definedFuncs.end())
+                    {
+                        definedFuncs.insert(fname);
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; }\n";
+                        stubCount++;
+                    }
+                }
+            }
+
+            // Tambien generar stubs para llamadas static_0_XXXXXXXX(rdram, ctx);
+            for (const auto& entry : std::filesystem::directory_iterator(recompDir, ec))
+            {
+                if (!entry.is_regular_file(ec) || entry.path().extension() != ".c") continue;
+                if (entry.path().filename() == "missing_stubs.c") continue;
+                std::ifstream cf(entry.path());
+                std::string cline;
+                while (std::getline(cf, cline))
+                {
+                    size_t callPos = cline.find("(rdram, ctx);");
+                    if (callPos == std::string::npos || callPos == 0) continue;
+                    size_t start = callPos;
+                    while (start > 0 && (std::isalnum(static_cast<unsigned char>(cline[start - 1])) || cline[start - 1] == '_'))
+                        start--;
+                    std::string fname = cline.substr(start, callPos - start);
+                    if (!fname.empty() && definedFuncs.find(fname) == definedFuncs.end())
+                    {
+                        definedFuncs.insert(fname);
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; }\n";
+                        stubCount++;
+                    }
+                }
+            }
+
+            logs.push_back("Stubs generados para funciones omitidas: " + std::to_string(stubCount));
+    // Generar tabla de despacho de funciones por VRAM (func_table.c)
+    {
+        std::vector<std::pair<uint32_t, std::string>> entries;
+        for (const auto& fn : definedFuncs)
+        {
+            if (fn.rfind("func_", 0) == 0 && fn.size() >= 13)
+            {
+                std::string hexPart = fn.substr(5, 8);
+                char* endp = nullptr;
+                uint32_t addr = static_cast<uint32_t>(std::strtoul(hexPart.c_str(), &endp, 16));
+                if (endp && *endp == '\0' && addr >= 0x80000000u)
+                {
+                    entries.emplace_back(addr, fn);
+                }
+            }
+        }
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        std::ofstream tblOut(recompDir / "func_table.c", std::ios::trunc);
+        if (tblOut.is_open())
+        {
+            tblOut << "#include <stddef.h>\n#include <stdint.h>\n#include \"recomp.h\"\n#include \"funcs.h\"\n\n";
+            for (const auto& kv : entries)
+            {
+                tblOut << "extern void " << kv.second << "(uint8_t* rdram, recomp_context* ctx);\n";
+            }
+            tblOut << "\ntypedef struct { uint32_t vram; recomp_func_t* fn; } FuncEntry;\n";
+            tblOut << "static const FuncEntry kFuncTable[] = {\n";
+            for (const auto& kv : entries)
+            {
+                tblOut << "    { 0x" << std::hex << kv.first << "u, " << kv.second << " },\n";
+            }
+            tblOut << "};\n\n";
+            tblOut << "recomp_func_t* get_function(int32_t vram) {\n";
+            tblOut << "    uint32_t target = (uint32_t)vram;\n";
+            tblOut << "    size_t lo = 0, hi = sizeof(kFuncTable) / sizeof(kFuncTable[0]);\n";
+            tblOut << "    while (lo < hi) {\n";
+            tblOut << "        size_t mid = lo + (hi - lo) / 2;\n";
+            tblOut << "        if (kFuncTable[mid].vram == target) return kFuncTable[mid].fn;\n";
+            tblOut << "        if (kFuncTable[mid].vram < target) lo = mid + 1;\n";
+            tblOut << "        else hi = mid;\n";
+            tblOut << "    }\n";
+            tblOut << "    return NULL;\n";
+            tblOut << "}\n";
+            logs.push_back("Tabla de funciones VRAM generada: " + std::to_string(entries.size()) + " entradas.");
+        }
+    }
+        }
+    }
+
+    std::filesystem::path assetsDir = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "assets";
+std::filesystem::create_directories(assetsDir, ec);
+if (ec)
+{
+logs.push_back("ERROR: No se pudo crear el directorio assets: " + assetsDir.string());
+return false;
+}
+std::filesystem::path sourceFile = std::filesystem::path(recompOutputDir) / "normalized.z64";
+std::filesystem::path targetFile = assetsDir / "normalized.z64";
+std::filesystem::copy_file(sourceFile, targetFile,
+std::filesystem::copy_options::overwrite_existing, ec);
+if (ec)
+{
+logs.push_back("ERROR: No se pudo copiar normalized.z64 a assets/");
+return false;
+}
+logs.push_back("Copiando normalized.z64 a assets/");
+}
+{
+std::string safeGameId = sanitizeIdentifier(header.gameId);
+std::string cleanTitle = header.title;
+while (!cleanTitle.empty() && std::isspace(static_cast<unsigned char>(cleanTitle.back())))
+cleanTitle.pop_back();
+if (cleanTitle.empty())
+cleanTitle = "N64RecompPort";
+logs.push_back("Sanitizando gameId: '" + header.gameId + "' -> '" + safeGameId + "'");
+logs.push_back("Titulo del juego: '" + cleanTitle + "'");
+if (!updateGradleFiles(androidOutDir, safeGameId, logs))
+return false;
+logs.push_back("Actualizando settings.gradle y app/build.gradle");
+if (!updateManifestLabel(androidOutDir, cleanTitle, logs))
+return false;
+logs.push_back("Actualizando AndroidManifest.xml");
+}
+logs.push_back("Proyecto Android generado exitosamente en: " + androidOutDir);
+return true;
+}
+bool buildAndroidApk(
+const std::string& androidProjectDir,
+const std::string& outputApkPath,
+const std::string& keystorePath,
+const std::string& keyAlias,
+const std::string& storePassword,
+const std::string& keyPassword,
+std::vector<std::string>& logs)
+{
+std::error_code ec;
+if (!std::filesystem::exists(androidProjectDir, ec))
+{
+logs.push_back("ERROR: El proyecto Android no existe: " + androidProjectDir);
+return false;
+}
+// Si no se proporcionan credenciales de release, compila automaticamente en modo Debug
+// (firmado con el certificado de desarrollo de Android, sin requerir contrasena).
+bool useReleaseSigning = !keystorePath.empty() && !storePassword.empty() &&
+std::filesystem::exists(keystorePath, ec);
+std::string gradleTask = useReleaseSigning ? "assembleRelease" : "assembleDebug";
+std::string apkSrc = useReleaseSigning
+? (std::filesystem::path(androidProjectDir) / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk").string()
+: (std::filesystem::path(androidProjectDir) / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk").string();
+logs.push_back("Iniciando compilacion Gradle (" + gradleTask + ") en: " + androidProjectDir);
+if (useReleaseSigning)
+{
+if (!writeKeystoreProperties(androidProjectDir, keystorePath, storePassword,
+keyAlias.empty() ? "key0" : keyAlias,
+keyPassword.empty() ? storePassword : keyPassword, logs))
+{
+return false;
+}
+logs.push_back("Escribiendo keystore.properties para firma Release.");
+}
+else
+{
+logs.push_back("Sin contrasena/keystore especificado: usando firma automatica Debug (sin contrasena).");
+}
+std::string cachedGradle = findCachedGradleBat();
+std::string gradleExe = cachedGradle.empty() ? std::string("gradlew.bat") : (std::string(1, (char)34) + cachedGradle + std::string(1, (char)34));
+logs.push_back("Ejecutando: " + gradleExe + " " + gradleTask);
+SECURITY_ATTRIBUTES sa;
+sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+sa.bInheritHandle = TRUE;
+sa.lpSecurityDescriptor = nullptr;
+HANDLE hRead = nullptr;
+HANDLE hWrite = nullptr;
+if (!CreatePipe(&hRead, &hWrite, &sa, 0))
+{
+logs.push_back("ERROR: No se pudo crear el pipe para Gradle (WinError: " + std::to_string(GetLastError()) + ").");
+return false;
+}
+SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+STARTUPINFOA startupInfo;
+ZeroMemory(&startupInfo, sizeof(startupInfo));
+startupInfo.cb = sizeof(startupInfo);
+startupInfo.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+startupInfo.wShowWindow = SW_HIDE;
+startupInfo.hStdOutput = hWrite;
+startupInfo.hStdError = hWrite;
+std::string cmdLine = "cmd.exe /c " + gradleExe + " " + gradleTask + " --no-daemon";
+PROCESS_INFORMATION processInfo;
+ZeroMemory(&processInfo, sizeof(processInfo));
+if (!CreateProcessA(nullptr, cmdLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+androidProjectDir.c_str(), &startupInfo, &processInfo))
+{
+logs.push_back("ERROR: No se pudo lanzar Gradle (WinError: " + std::to_string(GetLastError()) + ").");
+CloseHandle(hWrite);
+CloseHandle(hRead);
+return false;
+}
+CloseHandle(hWrite);
+std::string pending;
+char buffer[4096];
+DWORD bytesRead = 0;
+while (ReadFile(hRead, buffer, sizeof(buffer) - 1, &bytesRead, nullptr) && bytesRead > 0)
+{
+buffer[bytesRead] = '\0';
+pending += buffer;
+size_t pos = 0;
+while ((pos = pending.find('\n')) != std::string::npos)
+{
+std::string line = pending.substr(0, pos);
+if (!line.empty() && line.back() == '\r')
+line.pop_back();
+if (!line.empty())
+logs.push_back(line);
+pending.erase(0, pos + 1);
+}
+}
+if (!pending.empty())
+logs.push_back(pending);
+CloseHandle(hRead);
+WaitForSingleObject(processInfo.hProcess, INFINITE);
+DWORD exitCode = 0;
+GetExitCodeProcess(processInfo.hProcess, &exitCode);
+CloseHandle(processInfo.hProcess);
+CloseHandle(processInfo.hThread);
+if (exitCode != 0)
+{
+logs.push_back("ERROR: Gradle termino con codigo de salida: " + std::to_string(exitCode));
+return false;
+}
+if (!copyApk(apkSrc, outputApkPath, logs))
+{
+return false;
+}
+logs.push_back("APK compilado exitosamente en: " + outputApkPath);
+return true;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
