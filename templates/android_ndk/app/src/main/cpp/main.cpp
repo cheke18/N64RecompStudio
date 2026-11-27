@@ -1,4 +1,5 @@
-﻿#include <unistd.h>
+﻿#include "rcp_hle.h"
+#include <unistd.h>
 #include <android/log.h>
 #include <android/asset_manager.h>
 #include <android/native_activity.h>
@@ -36,12 +37,20 @@ static uint32_t g_f_odd_buf = 0; static uint32_t* g_f_odd = &g_f_odd_buf;
 static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_addr_buf;
 
 static uint32_t g_entryPoint = 0x80000400u;
+struct BootCall { uint32_t target; uint32_t a0, a1, a2, a3; };
+static std::vector<BootCall> g_bootCalls;
+static std::vector<uint32_t> g_threadEntries;
+
 static std::atomic<bool> g_cpuRunning{ false };
 static std::atomic<bool> g_cpuFaulted{ false };
 static std::atomic<uint32_t> g_viOrigin{ 0x00100000u };
 static std::atomic<uint32_t> g_viWidth{ 320u };
 static std::atomic<uint32_t> g_dmaCount{ 0 };
 static std::atomic<uint32_t> g_mmioOps{ 0 };
+static std::atomic<uint32_t> g_lastMmioRead{ 0 };
+static std::atomic<uint32_t> g_lastMmioWrite{ 0 };
+extern "C" std::atomic<uint32_t> g_lastFuncCall{ 0 };
+extern "C" void n64_trace_func(uint32_t vram) { g_lastFuncCall = vram; }
 
 struct PadState {
     std::atomic<uint16_t> buttons{ 0 };
@@ -60,6 +69,183 @@ static void cpuFaultHandler(int sig) {
     _exit(1);
 }
 
+#include <map>
+#include <mutex>
+struct OsThreadInfo { uint32_t id; uint32_t entry; uint32_t arg; uint32_t sp; bool started; };
+static std::mutex g_osThreadMutex;
+static std::map<uint32_t, OsThreadInfo> g_osThreads;
+
+static void runOsThreadEntry(uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
+    struct sigaction sa{};
+    sa.sa_handler = cpuFaultHandler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+
+    recomp_func_t* fn = get_function((int32_t)entry);
+    if (!fn) { LOGE("OSThread id=%u sin funcion en 0x%08X", id, entry); return; }
+
+    recomp_context tctx{};
+    tctx.r4 = (int32_t)arg;
+    tctx.r29 = (sp >= 0x80000400u && sp < 0x80800000u) ? (int64_t)(int32_t)sp : 0xFFFFFFFF807EF000ULL;
+    tctx.f_odd = g_f_odd;
+
+    LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK: lastFn=0x%08X dma=%u sp=%u draws=%u", g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); }).detach(); }
+    if (sigsetjmp(t_jmpBuf, 1) == 0) {
+        t_inCpu = 1;
+        fn(g_rdram, &tctx);
+        t_inCpu = 0;
+    } else {
+        t_inCpu = 0;
+        LOGE("OSThread id=%u detenido por senal", id);
+    }
+    LOGI("OSThread id=%u finalizo", id);
+}
+
+extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
+    (void)rdram;
+    if (entry < 0x80000450u || entry >= 0x80800000u) return;
+    {
+        std::lock_guard<std::mutex> lk(g_osThreadMutex);
+        auto& slot = g_osThreads[tAddr & 0x007FFFFFu];
+        if (slot.started && slot.entry == entry) return;
+        slot = { id, entry, arg, sp, true };
+    }
+    LOGI("osCreateThread -> LANZANDO id=%u entry=0x%08X sp=0x%08X", id, entry, sp);
+    std::thread([id, entry, arg, sp]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        runOsThreadEntry(id, entry, arg, sp);
+    }).detach();
+}
+
+#include <set>
+static std::mutex g_mqMutex;
+static std::set<uint32_t> g_blockingQueues;
+
+static std::vector<uint8_t> g_romCopy;
+extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx);
+extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t mb      = (uint32_t)ctx->r4;
+    int32_t  dir     = (int32_t)ctx->r6;
+    uint32_t devAddr = (uint32_t)ctx->r7;
+    uint32_t vAddr   = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10u));
+    uint32_t nbytes  = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x14u));
+    uint32_t mq      = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x18u));
+
+    if (dir == 0 && nbytes > 0 && nbytes <= 0x800000u && vAddr >= 0x80000000u && vAddr < 0x80800000u && !g_romCopy.empty()) {
+        uint32_t dramOff = vAddr & 0x007FFFFFu;
+        uint32_t romOff  = devAddr & 0x0FFFFFFFu;
+        for (uint32_t i = 0; i < nbytes; ++i) {
+            if ((size_t)(romOff + i) < g_romCopy.size() && (dramOff + i) < 0x800000u) {
+                rdram[(dramOff + i) ^ 3u] = g_romCopy[romOff + i];
+            }
+        }
+        uint32_t c = ++g_dmaCount;
+        if (c <= 25 || (c % 50 == 0)) {
+            LOGI("osPiStartDma #%u: rom=0x%08X -> vaddr=0x%08X (%u bytes)", c, romOff, vAddr, nbytes);
+        }
+    }
+
+    if (mq >= 0x80000400u && mq < 0x80800000u) {
+        recomp_context tmp{};
+        tmp.r4 = (int32_t)mq;
+        tmp.r5 = (int32_t)mb;
+        n64_os_send_mesg(rdram, &tmp);
+    }
+    ctx->r2 = 0;
+}
+extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t mq = (uint32_t)ctx->r4;
+    uint32_t msg = (uint32_t)ctx->r5;
+    if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
+
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
+    int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
+    int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
+    uint32_t msgArr    = (uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u));
+
+    if (msgCount <= 0) msgCount = 1;
+    if (validCount >= msgCount) { ctx->r2 = -1; return; }
+
+    int32_t slot = (first + validCount) % msgCount;
+    if (msgArr >= 0x80000400u && msgArr < 0x80800000u) {
+        n64_mem_write32(rdram, (uint64_t)(msgArr + (uint32_t)(slot * 4)), msg);
+    }
+    n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount + 1));
+    ctx->r2 = 0;
+}
+
+extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t mq = (uint32_t)ctx->r4;
+    uint32_t msgOutPtr = (uint32_t)ctx->r5;
+    int32_t flag = (int32_t)ctx->r6;
+    if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
+
+    if (flag == 1) {
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        g_blockingQueues.insert(mq);
+    }
+
+    for (int spins = 0; spins < 5000; ++spins) {
+        {
+            std::lock_guard<std::mutex> lk(g_mqMutex);
+            int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
+            int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
+            int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
+            uint32_t msgArr    = (uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u));
+            if (msgCount <= 0) msgCount = 1;
+
+            if (validCount > 0) {
+                uint32_t val = (msgArr >= 0x80000400u && msgArr < 0x80800000u)
+                    ? (uint32_t)n64_mem_read32(rdram, (uint64_t)(msgArr + (uint32_t)(first * 4)))
+                    : 0u;
+                if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) {
+                    n64_mem_write32(rdram, (uint64_t)msgOutPtr, val);
+                }
+                n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)((first + 1) % msgCount));
+                n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount - 1));
+                ctx->r2 = 0;
+                return;
+            }
+        }
+        if (flag != 1) { ctx->r2 = -1; return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ctx->r2 = -1;
+}
+
+static void pulseOsEventQueues(uint8_t* rdram) {
+    std::vector<uint32_t> qs;
+    {
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        qs.assign(g_blockingQueues.begin(), g_blockingQueues.end());
+    }
+    for (uint32_t mq : qs) {
+        recomp_context tmp{};
+        tmp.r4 = (int32_t)mq;
+        tmp.r5 = 0;
+        n64_os_send_mesg(rdram, &tmp);
+    }
+}
+extern "C" void n64_on_os_start_thread(uint8_t* rdram, uint32_t tAddr) {
+    (void)rdram;
+    OsThreadInfo info{};
+    bool shouldLaunch = false;
+    {
+        std::lock_guard<std::mutex> lk(g_osThreadMutex);
+        auto it = g_osThreads.find(tAddr & 0x007FFFFFu);
+        if (it != g_osThreads.end() && !it->second.started) {
+            it->second.started = true;
+            info = it->second;
+            shouldLaunch = true;
+        }
+    }
+    if (shouldLaunch) {
+        std::thread(runOsThreadEntry, info.id, info.entry, info.arg, info.sp).detach();
+    }
+}
+
 extern "C" {
     int32_t* section_addresses = g_section_addresses;
     void cop0_status_write(recomp_context* ctx, gpr value) { if (ctx) ctx->status_reg = (uint32_t)value; }
@@ -74,7 +260,7 @@ static uint32_t readBE32(const uint8_t* p) {
     return ((uint32_t)(*(p + 0)) << 24) | ((uint32_t)(*(p + 1)) << 16) | ((uint32_t)(*(p + 2)) << 8) | (uint32_t)(*(p + 3));
 }
 
-static std::vector<uint8_t> g_romCopy;
+
 static uint32_t g_piDramAddr = 0;
 static uint32_t g_piCartAddr = 0;
 static uint32_t g_siDramAddr = 0;
@@ -86,6 +272,7 @@ extern "C" void n64_mmio_init(const uint8_t* romData, size_t romSize, uint8_t* r
 }
 
 extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
+    g_lastMmioRead = paddr;
     g_mmioOps++;
     if (paddr == 0x04400010u) {
         uint32_t ticks = getN64TickCount();
@@ -95,6 +282,7 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     if (paddr == 0x04400008u) return g_viWidth.load();
     if (paddr == 0x04300008u) return g_miIntr.load();
     if (paddr == 0x0430000Cu) return g_miMask.load();
+    if (paddr >= 0x04000000u && paddr < 0x04001000u) return rcp_hle_read_dmem(paddr);
     if (paddr == 0x04040010u) return 0x0001; // SP_STATUS_HALT (tarea RCP lista)
     if (paddr == 0x0410000Cu || paddr == 0x04600010u || paddr == 0x04800018u) return 0;
     if (paddr >= 0x10000000u && paddr < 0x1FC00000u) {
@@ -105,12 +293,35 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
 }
 
 extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
+    g_lastMmioWrite = paddr;
     g_mmioOps++;
     if (paddr == 0x04400004u) { g_viOrigin = val & 0x007FFFFFu; return; }
     if (paddr == 0x04400010u) { g_miIntr.fetch_and(~0x08u); return; }
-    if (paddr == 0x04040010u) { g_spTasks++; g_miIntr.fetch_or(0x21u); return; }
+    if (paddr >= 0x04000000u && paddr < 0x04001000u) { rcp_hle_write_dmem(paddr, val); return; }
+    static uint32_t s_spMemAddr = 0, s_spDramAddr = 0;
+    if (paddr == 0x04040000u) { s_spMemAddr = val & 0x1FFFu; return; }
+    if (paddr == 0x04040004u) { s_spDramAddr = val & 0x007FFFFFu; return; }
+    if (paddr == 0x04040008u) {
+        uint32_t len = (val & 0xFFFu) + 1u;
+        for (uint32_t i = 0; i + 4 <= len && (s_spDramAddr + i + 4) <= 0x800000u; i += 4) {
+            uint32_t w = *(uint32_t*)(g_rdram + s_spDramAddr + i);
+            rcp_hle_write_dmem(0x04000000u + ((s_spMemAddr + i) & 0xFFCu), w);
+        }
+        return;
+    }
+    if (paddr == 0x04040010u) {
+        if ((val & 0x01u) != 0u) { // SP_STATUS_CLEAR_HALT -> ejecutar tarea RSP
+            uint32_t t = ++g_spTasks;
+            rcp_hle_submit_task(g_rdram, 0x00800000u);
+            if (t <= 10 || (t % 60 == 0)) {
+                LOGI("RSP Task #%u ejecutada (dmem=0x%04X dram=0x%08X draws=%u)", t, s_spMemAddr, s_spDramAddr, rcp_hle_get_draw_calls());
+            }
+            g_miIntr.fetch_or(0x21u);
+        }
+        return;
+    }
     if (paddr == 0x04400008u && val > 0 && val <= 640) { g_viWidth = val; return; }
-    if (paddr == 0x04600000u) { g_piDramAddr = val & 0x007FFFFFu; return; }
+    if (paddr >= 0x04600000u && paddr <= 0x04600014u) { LOGI("PI_REG W: addr=0x%08X val=0x%08X", paddr, val); } if (paddr == 0x04600000u) { g_piDramAddr = val & 0x007FFFFFu; return; }
     if (paddr == 0x04600004u) { g_piCartAddr = val; return; }
     if (paddr == 0x0460000Cu) {
         uint32_t len = (val & 0x00FFFFFFu) + 1u;
@@ -139,9 +350,66 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
     off_t size = AAsset_getLength(asset);
     const uint8_t* buf = (const uint8_t*)AAsset_getBuffer(asset);
     if (buf && size > 0x1000) {
-        g_entryPoint = readBE32(buf + 0x08);
+        uint32_t rawEp = readBE32(buf + 0x08);
+        g_entryPoint = rawEp;
+        for (size_t i = 0; i < 64 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
+            uint32_t insn = readBE32(buf + 0x1000 + i * 4);
+            if ((insn >> 26) == 3u) {
+                uint32_t target = (rawEp & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+                if (target >= 0x80000400u && target < 0x80800000u) {
+                    g_entryPoint = target;
+                    LOGI("JAL de arranque detectado -> bootproc=0x%08X", target);
+                    break;
+                }
+            }
+        }
         n64_mmio_init(buf, (size_t)size, g_rdram);
-        uint32_t off = (g_entryPoint >= 0x80000000u && g_entryPoint < 0x80800000u) ? (g_entryPoint - 0x80000000u) : 0x400u;
+                        uint32_t rawEp2 = g_entryPoint;
+        std::vector<uint32_t> regs(32, 0);
+        for (size_t i = 0; i < 32 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
+            uint32_t insn = readBE32(buf + 0x1000 + i * 4);
+            uint32_t op = insn >> 26;
+            uint32_t rs = (insn >> 21) & 0x1Fu;
+            uint32_t rt = (insn >> 16) & 0x1Fu;
+            uint16_t imm = (uint16_t)(insn & 0xFFFFu);
+            if (op == 0x0Fu && rt > 0) regs.at(rt) = (uint32_t)imm << 16;
+            else if ((op == 0x08u || op == 0x09u) && rt > 0) regs.at(rt) = regs.at(rs) + (int32_t)(int16_t)imm;
+            else if (op == 0x0Du && rt > 0) regs.at(rt) = regs.at(rs) | (uint32_t)imm;
+            else if (op == 0x03u) {
+                uint32_t target = (rawEp2 & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+                if (target >= 0x80000400u && target < 0x80800000u) { g_entryPoint = target; LOGI("BOOTPROC (JAL) = 0x%08X", target); break; }
+            } else if (op == 0u && (insn & 0x3Fu) == 0x08u) {
+                uint32_t target = regs.at(rs);
+                if (target >= 0x80000400u && target < 0x80800000u) { g_entryPoint = target; LOGI("BOOTPROC (JR r%u) = 0x%08X", rs, target); break; }
+            }
+        }
+        
+                // Escanear el cuerpo de bootproc (g_entryPoint) para extraer sus JAL y entrypoints de osCreateThread ($a2 = r6)
+        g_bootCalls.clear();
+        g_threadEntries.clear();
+        if (g_entryPoint >= 0x80000400u && g_entryPoint < 0x80800000u) {
+            size_t bpOff = 0x1000 + (size_t)(g_entryPoint - 0x80000400u);
+            std::vector<uint32_t> bregs(32, 0);
+            for (size_t k = 0; k < 80 && (bpOff + k * 4 + 4) <= (size_t)size; ++k) {
+                uint32_t insn = readBE32(buf + bpOff + k * 4);
+                uint32_t op = insn >> 26;
+                uint32_t rs = (insn >> 21) & 0x1Fu;
+                uint32_t rt = (insn >> 16) & 0x1Fu;
+                uint16_t imm = (uint16_t)(insn & 0xFFFFu);
+                if (op == 0x0Fu && rt > 0) bregs.at(rt) = (uint32_t)imm << 16;
+                else if ((op == 0x08u || op == 0x09u) && rt > 0) bregs.at(rt) = bregs.at(rs) + (int32_t)(int16_t)imm;
+                else if (op == 0x0Du && rt > 0) bregs.at(rt) = bregs.at(rs) | (uint32_t)imm;
+                else if (op == 0x03u) {
+                    uint32_t tgt = (g_entryPoint & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+                    g_bootCalls.push_back({ tgt, bregs.at(4), bregs.at(5), bregs.at(6), bregs.at(7) });
+                    if (bregs.at(6) >= 0x80000450u && bregs.at(6) < 0x80800000u) {
+                        g_threadEntries.push_back(bregs.at(6));
+                        LOGI("Hilo OS detectado en bootproc -> entry=0x%08X", bregs.at(6));
+                    }
+                } else if (insn == 0x03E00008u) break; // jr $ra
+            }
+        }
+        uint32_t off = (rawEp2 >= 0x80000000u && rawEp2 < 0x80800000u) ? (rawEp2 - 0x80000000u) : 0x400u;
         size_t payload = std::min<size_t>((size_t)(size - 0x1000), (8 * 1024 * 1024) - off);
         std::memcpy(g_rdram + off, buf + 0x1000, payload);
     }
@@ -161,11 +429,44 @@ static void cpuThreadMain() {
     ctx.f_odd = g_f_odd;
 
     recomp_func_t* entryFn = get_function((int32_t)g_entryPoint);
-    for (uint32_t a = 0x80000400u; !entryFn && a < 0x80400000u; a += 4) entryFn = get_function((int32_t)a);
-    if (!entryFn) return;
-
     g_cpuRunning = true;
-    if (sigsetjmp(t_jmpBuf, 1) == 0) { t_inCpu = 1; entryFn(g_rdram, &ctx); t_inCpu = 0; }
+    if (sigsetjmp(t_jmpBuf, 1) == 0) {
+        t_inCpu = 1;
+        if (entryFn) {
+            LOGI("Ejecutando bootproc recompilado en 0x%08X", g_entryPoint);
+            entryFn(g_rdram, &ctx);
+        } else {
+            for (const auto& bc : g_bootCalls) {
+                recomp_func_t* fn = get_function((int32_t)bc.target);
+                if (fn) {
+                    ctx.r4 = (int32_t)bc.a0; ctx.r5 = (int32_t)bc.a1;
+                    ctx.r6 = (int32_t)bc.a2; ctx.r7 = (int32_t)bc.a3;
+                    LOGI("BootCall -> 0x%08X (a2=0x%08X)", bc.target, bc.a2);
+                    fn(g_rdram, &ctx);
+                }
+            }
+            bool ranAny = false;
+            for (const auto& bc : g_bootCalls) {
+                LOGI("BootCall scan: target=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X", bc.target, bc.a0, bc.a1, bc.a2);
+            }
+            for (uint32_t thEntry : g_threadEntries) {
+                recomp_func_t* thFn = get_function((int32_t)thEntry);
+                if (thFn) {
+                    ranAny = true;
+                    g_entryPoint = thEntry;
+                    ctx.r4 = 0;
+                    LOGI("Arrancando hilo principal OS en 0x%08X", thEntry);
+                    thFn(g_rdram, &ctx);
+                }
+            }            if (!ranAny) {
+                for (uint32_t a = 0x80000450u; a < 0x80400000u; a += 4) {
+                    recomp_func_t* f = get_function((int32_t)a);
+                    if (f) { g_entryPoint = a; LOGI("Fallback entry -> 0x%08X", a); f(g_rdram, &ctx); break; }
+                }
+            }
+        }
+        t_inCpu = 0;
+    }
     else { t_inCpu = 0; g_cpuFaulted = true; }
     g_cpuRunning = false;
 }
@@ -233,7 +534,7 @@ static void drawCircle(EglState& e, float cx, float cy, float rPx, float r, floa
 }
 
 static void renderFrame(EglState& e, uint32_t frameIdx) {
-    g_miIntr.fetch_or(0x08u);
+    g_miIntr.fetch_or(0x08u); pulseOsEventQueues(g_rdram);
     if (e.display == EGL_NO_DISPLAY || e.width <= 0 || e.height <= 0) return;
     const uint32_t fbW = 320, fbH = 240;
     uint32_t orig = g_viOrigin.load() & 0x007FFFFFu;
@@ -264,6 +565,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); glDeleteBuffers(1, &vbo);
 
+    rcp_hle_render_gl(e.width, e.height);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     float u = std::min((float)e.width, (float)e.height), bx = u * 0.24f, by = e.height - u * 0.24f, r = u * 0.14f;
     drawCircle(e, bx, by, r, 1, 1, 1, 0.18f);
@@ -308,10 +610,39 @@ extern "C" void android_main(struct android_app* state) {
     while (state && !state->destroyRequested) {
         int ev = 0; struct android_poll_source* src = nullptr;
         while (ALooper_pollOnce(0, nullptr, &ev, (void**)&src) >= 0) { if (src) src->process(state, src); if (state->destroyRequested) break; }
+                if (f % 120 == 1) {
+            LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u",
+                 g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(),
+                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load());
+        }
         renderFrame(g_egl, f++); std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
     destroyEgl(g_egl);
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

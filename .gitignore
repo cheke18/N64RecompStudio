@@ -3,3 +3,13 @@
 *.o
 *.obj
 
+
+.vs/
+roms/
+keystore/
+*.bin
+*.z64
+*.n64
+*.v64
+imgui.ini
+

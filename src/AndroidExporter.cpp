@@ -374,6 +374,12 @@ return false;
                 std::vector<std::string> patchedLines;
                 while (std::getline(inC, lineC))
                 {
+                                        size_t fnTag = lineC.find("void func_");
+                    if (fnTag != std::string::npos && lineC.find("(uint8_t* rdram, recomp_context* ctx) {") != std::string::npos && fnTag + 18 <= lineC.size())
+                    {
+                        std::string hexAddr = lineC.substr(fnTag + 10, 8);
+                        lineC += " n64_trace_func(0x" + hexAddr + "u);";
+                    }
                     size_t eqPos = lineC.find(") = ");
                     size_t semiPos = lineC.rfind(';');
                     if (eqPos != std::string::npos && semiPos != std::string::npos && semiPos > eqPos + 4)
@@ -409,6 +415,87 @@ return false;
                 for (const auto& pl : patchedLines) outC << pl << "\n";
             }
 copiedCount++;
+            // Detectar osCreateThread / osStartThread en funcs_*.c para lanzar hilos OSThread en paralelo
+            if (isC && fname.rfind("funcs_", 0) == 0)
+            {
+                std::ifstream inOs(targetPath);
+                std::string fullC((std::istreambuf_iterator<char>(inOs)), std::istreambuf_iterator<char>());
+                inOs.close();
+                bool modifiedOs = false;
+
+                size_t pos = 0;
+                while ((pos = fullC.find("RECOMP_FUNC void func_", pos)) != std::string::npos)
+                {
+                    size_t bodyStart = fullC.find('{', pos);
+                    size_t bodyEnd = fullC.find("\n;}", bodyStart);
+                    if (bodyStart == std::string::npos || bodyEnd == std::string::npos) break;
+                    std::string body = fullC.substr(bodyStart, bodyEnd - bodyStart);
+
+                    // Firma de osCreateThread: guarda a0..a3 en 0x20..0x2C($sp) y lee 0x30($sp)
+                    if (body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
+                        body.find("sw          $a2, 0x30($sp)") != std::string::npos &&
+                        body.find("(0X14)), (ctx->r14))") != std::string::npos &&
+                        body.find("n64_on_os_create_thread") == std::string::npos)
+                    {
+                        std::string hook = "\n    n64_on_os_create_thread(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7, (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    // Firma universal de osPiStartDma: stack -0x28, guarda a0..a3 en 0x28..0x34($sp) y sin break 7
+                    else if (body.find("addiu       $sp, $sp, -0x28") != std::string::npos &&
+                             body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
+                             body.find("sw          $a3, 0x34($sp)") != std::string::npos &&
+                             body.find("break       7") == std::string::npos &&
+                             body.find("n64_os_pi_start_dma") == std::string::npos)
+                    {
+                        std::string hook = "\n    n64_os_pi_start_dma(rdram, ctx); return;";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    // Firma universal de osRecvMesg: stack -0x28, guarda a0..a2 en 0x28..0x30($sp) y tiene break 7
+                    else if (body.find("addiu       $sp, $sp, -0x28") != std::string::npos &&
+                             body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
+                             body.find("sw          $a2, 0x30($sp)") != std::string::npos &&
+                             body.find("break       7") != std::string::npos &&
+                             body.find("n64_os_recv_mesg") == std::string::npos)
+                    {
+                        std::string hook = "\n    n64_os_recv_mesg(rdram, ctx); return;";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    // Firma universal de osSendMesg: stack -0x38, guarda a0..a2 en 0x38..0x40($sp) y tiene break 7
+                    else if (body.find("addiu       $sp, $sp, -0x38") != std::string::npos &&
+                             body.find("sw          $a0, 0x38($sp)") != std::string::npos &&
+                             body.find("sw          $a2, 0x40($sp)") != std::string::npos &&
+                             body.find("break       7") != std::string::npos &&
+                             body.find("n64_os_send_mesg") == std::string::npos)
+                    {
+                        std::string hook = "\n    n64_os_send_mesg(rdram, ctx); return;";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    // Firma de osStartThread: lee state en 0x10($a0) con MEM_H/MEM_HU
+                    else if ((body.find("MEM_H(ctx->r4, 0X10)") != std::string::npos || body.find("MEM_HU(ctx->r4, 0X10)") != std::string::npos) &&
+                             body.size() < 2600 &&
+                             body.find("n64_on_os_start_thread") == std::string::npos)
+                    {
+                        std::string hook = "\n    n64_on_os_start_thread(rdram, (uint32_t)ctx->r4);";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    pos = bodyEnd + 3;
+                }
+                if (modifiedOs)
+                {
+                    std::ofstream outOs(targetPath, std::ios::trunc);
+                    outOs << fullC;
+                }
+            }
 }
 }
 }
@@ -476,7 +563,7 @@ copiedCount++;
                     size_t start = callPos;
                     while (start > 0 && (std::isalnum(static_cast<unsigned char>(cline[start - 1])) || cline[start - 1] == '_'))
                         start--;
-                    std::string fname = cline.substr(start, callPos - start);
+                    std::string fname = cline.substr(start, callPos - start); if (fname.rfind("n64_", 0) == 0 || fname.rfind("rcp_", 0) == 0) continue; if (fname.rfind("n64_", 0) == 0 || fname.rfind("rcp_", 0) == 0) continue;
                     if (!fname.empty() && definedFuncs.find(fname) == definedFuncs.end())
                     {
                         definedFuncs.insert(fname);
@@ -684,6 +771,17 @@ return false;
 logs.push_back("APK compilado exitosamente en: " + outputApkPath);
 return true;
 }
+
+
+
+
+
+
+
+
+
+
+
 
 
 

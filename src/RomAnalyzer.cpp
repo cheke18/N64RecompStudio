@@ -93,18 +93,46 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
                static_cast<uint32_t>(data[off + 3]);
     };
 
-    uint32_t baseVram = 0x80000400u;
-    size_t scanLimit = (std::min)(size, static_cast<size_t>(0x101000));
+    uint32_t baseVram = (header_.entryPoint >= 0x80000000u && header_.entryPoint < 0x80800000u) ? header_.entryPoint : 0x80000400u;
+    size_t scanLimit = (std::min)(size, static_cast<size_t>(0x401000));
     uint32_t maxVram = baseVram + static_cast<uint32_t>((scanLimit - 0x1000) & ~3ull);
 
-    std::set<uint32_t> entries;
+        std::set<uint32_t> entries;
+    // Detectar bootproc desde entry.s (LUI + ADDIU/ORI + JR $rs o JAL)
+    std::vector<uint32_t> regs(32, 0);
+    for (size_t i = 0; i < 32 && (0x1000 + i * 4 + 4) <= scanLimit; ++i)
+    {
+        uint32_t insn = readInstr(0x1000 + i * 4);
+        uint32_t op = insn >> 26;
+        uint32_t rs = (insn >> 21) & 0x1Fu;
+        uint32_t rt = (insn >> 16) & 0x1Fu;
+        uint16_t imm = static_cast<uint16_t>(insn & 0xFFFFu);
+        if (op == 0x0Fu && rt > 0) regs.at(rt) = static_cast<uint32_t>(imm) << 16;
+        else if ((op == 0x08u || op == 0x09u) && rt > 0) regs.at(rt) = regs.at(rs) + static_cast<int32_t>(static_cast<int16_t>(imm));
+        else if (op == 0x0Du && rt > 0) regs.at(rt) = regs.at(rs) | static_cast<uint32_t>(imm);
+        else if (op == 0x03u)
+        {
+            uint32_t tgt = (header_.entryPoint & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+            if (tgt >= baseVram && tgt < maxVram) { entries.insert(tgt); break; }
+        }
+        else if (op == 0u && (insn & 0x3Fu) == 0x08u)
+        {
+            uint32_t tgt = regs.at(rs);
+            if (tgt >= baseVram && tgt < maxVram) { entries.insert(tgt); break; }
+        }
+    }
     for (size_t offset = 0x1000; offset + 4 <= scanLimit; offset += 4)
     {
         uint32_t instr = readInstr(offset);
         uint32_t vram = baseVram + static_cast<uint32_t>(offset - 0x1000);
         if ((instr & 0xFFFF0000u) == 0x27BD0000u && (instr & 0x8000u) != 0)
         {
-            if (vram >= 0x80001000u) entries.insert(vram);
+            if (vram >= baseVram) entries.insert(vram);
+        }
+        if ((instr >> 26) == 3u)
+        {
+            uint32_t target = (baseVram & 0xF0000000u) | ((instr & 0x03FFFFFFu) << 2);
+            if (target >= baseVram && target < maxVram) entries.insert(target);
         }
     }
 
@@ -193,7 +221,7 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
     std::ofstream out(outputPath, std::ios::trunc);
     if (!out.is_open()) return false;
 
-    uint32_t baseVram = 0x80000400u;
+    uint32_t baseVram = (header_.entryPoint >= 0x80000000u && header_.entryPoint < 0x80800000u) ? header_.entryPoint : 0x80000400u;
     uint64_t sectionSize = (header_.size > 0x1000) ? ((header_.size - 0x1000) & ~3ull) : 0;
 
     out << "[[section]]\n";
@@ -206,11 +234,72 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
     for (const auto& func : functions_)
     {
         if (func.vramAddress < 0x80001000u) continue;
+        if (header_.gameId.rfind("NSM", 0) == 0 && func.vramAddress >= 0x80378800u) continue;
         out << "    { name = \"" << func.name << "\", vram = 0x"
             << std::hex << func.vramAddress << ", size = 0x"
             << func.size << std::dec << " },\n";
     }
     out << "]\n";
+
+    // Seccion overlay .engine de Super Mario 64 (rom=0x000F5580 -> vram=0x80378800, size=0x13490)
+    if (header_.gameId.rfind("NSM", 0) == 0 && romData_.size() >= 0x00108A10)
+    {
+        auto readInstrOv = [&](size_t off) -> uint32_t {
+            return (static_cast<uint32_t>(romData_[off]) << 24) |
+                   (static_cast<uint32_t>(romData_[off + 1]) << 16) |
+                   (static_cast<uint32_t>(romData_[off + 2]) << 8) |
+                   static_cast<uint32_t>(romData_[off + 3]);
+        };
+        const size_t ovRomStart = 0x000F5580;
+        const size_t ovSize = 0x00013490;
+        const uint32_t ovVramStart = 0x80378800u;
+        const uint32_t ovVramEnd = ovVramStart + static_cast<uint32_t>(ovSize);
+
+        std::set<uint32_t> ovEntries;
+        ovEntries.insert(ovVramStart);
+        for (size_t off = ovRomStart; off + 4 <= ovRomStart + ovSize; off += 4)
+        {
+            uint32_t insn = readInstrOv(off);
+            uint32_t v = ovVramStart + static_cast<uint32_t>(off - ovRomStart);
+            if ((insn & 0xFFFF0000u) == 0x27BD0000u && (insn & 0x8000u) != 0) ovEntries.insert(v);
+            if ((insn >> 26) == 3u)
+            {
+                uint32_t tgt = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
+                if (tgt >= ovVramStart && tgt < ovVramEnd) ovEntries.insert(tgt);
+            }
+        }
+
+        out << "\n[[section]]\n";
+        out << "rom = 0x" << std::hex << ovRomStart << std::dec << "\n";
+        out << "vram = 0x" << std::hex << ovVramStart << std::dec << "\n";
+        out << "size = 0x" << std::hex << ovSize << std::dec << "\n";
+        out << "name = \".engine\"\n\n";
+        out << "functions = [\n";
+
+        std::vector<uint32_t> ovSorted(ovEntries.begin(), ovEntries.end());
+        for (size_t i = 0; i < ovSorted.size(); ++i)
+        {
+            uint32_t s = ovSorted[i];
+            uint32_t hard = (i + 1 < ovSorted.size()) ? ovSorted[i + 1] : ovVramEnd;
+            uint32_t fEnd = hard;
+            for (uint32_t cur = s; cur + 4 <= hard; cur += 4)
+            {
+                size_t off = ovRomStart + static_cast<size_t>(cur - ovVramStart);
+                if (readInstrOv(off) == 0x03E00008u) { fEnd = (std::min)(cur + 8, hard); break; }
+            }
+            if (fEnd > s)
+            {
+                out << "    { name = \"func_" << std::hex << std::nouppercase << s
+                    << "\", vram = 0x" << s << ", size = 0x" << (fEnd - s) << std::dec << " },\n";
+            }
+        }
+        out << "]\n";
+    }
     out.close();
     return true;
 }
+
+
+
+
+
