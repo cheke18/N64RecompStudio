@@ -1,4 +1,4 @@
-﻿#include "RomAnalyzer.h"
+#include "RomAnalyzer.h"
 
 #include <mutex>
 #include <fstream>
@@ -239,6 +239,8 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
             << std::hex << func.vramAddress << ", size = 0x"
             << func.size << std::dec << " },\n";
     }
+    if (header_.gameId.rfind("NSM", 0) == 0) out << "    { name = \"func_80248824\", vram = 0x80248824, size = 0x140 },\n";
+    if (header_.gameId.rfind("NSM", 0) == 0) out << "    { name = \"func_80248824\", vram = 0x80248824, size = 0x140 },\n";
     out << "]\n";
 
     // Seccion overlay .engine de Super Mario 64 (rom=0x000F5580 -> vram=0x80378800, size=0x13490)

@@ -1,4 +1,4 @@
-﻿#include "n64_mmio.h"
+#include "n64_mmio.h"
 #ifndef __RECOMP_H__
 #define __RECOMP_H__
 
@@ -463,8 +463,14 @@ typedef void (recomp_func_ext_t)(uint8_t* rdram, recomp_context* ctx, uintptr_t 
 
 recomp_func_t* get_function(int32_t vram);
 
-#define LOOKUP_FUNC(val) \
-    get_function((int32_t)(val))
+void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx);
+void n64_log_jalr(uint32_t vram, int found);
+static inline recomp_func_t* n64_lookup_safe(int32_t vram) {
+    recomp_func_t* fn = get_function(vram);
+    n64_log_jalr((uint32_t)vram, fn != 0);
+    return fn ? fn : n64_missing_func_stub;
+}
+#define LOOKUP_FUNC(val) n64_lookup_safe((int32_t)(val))
 
 extern int32_t* section_addresses;
 

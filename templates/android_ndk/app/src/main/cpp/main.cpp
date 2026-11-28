@@ -1,4 +1,4 @@
-﻿#include "rcp_hle.h"
+#include "rcp_hle.h"
 #include <unistd.h>
 #include <android/log.h>
 #include <android/asset_manager.h>
@@ -8,6 +8,11 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <atomic>
+static std::atomic<uint32_t> g_lastThread5Fn{ 0 };
+static const uint32_t s_engDataWords[] = { 0x00000000u, 0x00000000u, 0xFFFF0000u, 0x8038BDA0u, 0x00000000u, 0x8037E2C4u, 0x8037E388u, 0x8037E404u, 0x8037E47Cu, 0x8037E4FCu, 0x8037E580u, 0x8037E5B8u, 0x8037E620u, 0x8037E650u, 0x8037E6D4u, 0x8037E780u, 0x8037E7F8u, 0x8037E878u, 0x8037E8E8u, 0x8037E988u, 0x8037EA18u, 0x8037EA70u, 0x8037EA98u, 0x8037EB04u, 0x8037EB98u, 0x8037EBD4u, 0x8037EC14u, 0x8037EC54u, 0x8037ECA4u, 0x8037ECF8u, 0x8037ED48u, 0x8037EDF8u, 0x8037EE48u, 0x8037EEA8u, 0x8037EF00u, 0x8037EF70u, 0x8037F010u, 0x8037F130u, 0x8037F164u, 0x8037F214u, 0x8037F2A4u, 0x8037F45Cu, 0x8037F36Cu, 0x8037F67Cu, 0x8037F994u, 0x8037F790u, 0x80380014u, 0x8038007Cu, 0x803800BCu, 0x80380160u, 0x803801A0u, 0x8037FE94u, 0x8037FF14u, 0x80380274u, 0x8037F920u, 0x8038024Cu, 0x803801E0u, 0x8037FDE4u, 0x8037FE2Cu, 0x80380300u, 0x8038039Cu, 0x803803ECu, 0x8037FF94u, 0x8037FB18u, 0x8037FC38u, 0x80380434u, 0x00000000u, 0x803854CCu, 0x8038425Cu, 0x803841B8u, 0x80384224u, 0x8038438Cu, 0x80384450u, 0x803844C0u, 0x80384554u, 0x803845E8u, 0x80384634u, 0x80384188u, 0x803841A0u, 0x80384678u, 0x80384C5Cu, 0x803846D0u, 0x80384CF0u, 0x8038475Cu, 0x80384D70u, 0x80384E04u, 0x803849F8u, 0x80384854u, 0x80384928u, 0x80384AB4u, 0x80384B90u, 0x8038503Cu, 0x803850CCu, 0x80385084u, 0x80383F24u, 0x80383F94u, 0x80384164u, 0x80384F8Cu, 0x80385114u, 0x803851D0u, 0x80383EE4u, 0x80383E5Cu, 0x8038528Cu, 0x8038546Cu, 0x803842E4u, 0x803843E0u, 0x80384E9Cu, 0x80384F08u, 0x803840B4u, 0x803856A0u, 0x803853ACu, 0x8038401Cu, 0x80385700u, 0x8038531Cu, 0x8038575Cu, 0x8038586Cu, 0x803857A0u, 0x803857E4u, 0x80385A60u, 0x80385B4Cu, 0x80383EA0u, 0x803847D4u, 0x80385AF0u, 0x400921FBu, 0x54442D18u, 0x8037AC74u, 0x8037AD04u, 0x8037ADC0u, 0x8037AE5Cu, 0x8037AF18u, 0x3F6AAAABu, 0x3E2AAAABu, 0x3F155555u, 0x3F155555u, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3F2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3F155555u, 0x3F155555u, 0x3E2AAAABu, 0x3F6AAAABu, 0x00000000u, 0x8037E1D4u, 0x8037E1ECu, 0x8037E20Cu, 0x8037E228u, 0x8037E244u, 0x8037E25Cu, 0x8037E278u, 0x8037E290u, 0x80380478u, 0x80380490u, 0x803804A8u, 0x803804C0u, 0x803804D8u, 0x80380528u, 0x80380540u, 0x80380558u, 0x80380570u, 0x80380588u, 0x00000000u, 0x00000000u, 0x61726561u, 0x20202025u, 0x78000000u, 0x64672025u, 0x64000000u, 0x64772025u, 0x64000000u, 0x64722025u, 0x64000000u, 0x25640000u, 0x25640000u, 0x25640000u, 0x6C697374u, 0x616C2025u, 0x64000000u, 0x73746174u, 0x62672025u, 0x64000000u, 0x6D6F7665u, 0x62672025u, 0x64000000u, 0x469C4000u, 0x469C4000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0x3F847AE1u, 0x47AE147Bu, 0xBF847AE1u, 0x47AE147Bu, 0xBFE69FBEu, 0x76C8B439u, 0x3FE69FBEu, 0x76C8B439u, 0x3F1A36E2u, 0xEB1C432Du, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FBCu, 0x80382FCCu, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FBCu, 0x46947000u, 0x00000000u };
+
+static uint8_t s_engineData[0x3E4] = {0}; static bool s_hasEngineData = false;
+static thread_local uint32_t tl_threadId = 0;
 #include <csignal>
 #include <csetjmp>
 #include <cstring>
@@ -16,6 +21,8 @@
 #include <chrono>
 static auto g_bootTime = std::chrono::steady_clock::now();
 static std::atomic<uint32_t> g_miIntr{ 0 };
+static std::atomic<uint32_t> g_viEventQueue{ 0 };
+static std::atomic<uint32_t> g_viEventMsg{ 0 };
 static std::atomic<uint32_t> g_miMask{ 0 };
 static std::atomic<uint32_t> g_spTasks{ 0 };
 
@@ -90,14 +97,14 @@ static void runOsThreadEntry(uint32_t id, uint32_t entry, uint32_t arg, uint32_t
     tctx.r29 = (sp >= 0x80000400u && sp < 0x80800000u) ? (int64_t)(int32_t)sp : 0xFFFFFFFF807EF000ULL;
     tctx.f_odd = g_f_odd;
 
-    LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK: lastFn=0x%08X dma=%u sp=%u draws=%u", g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); }).detach(); }
+    tl_threadId = id; LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); for(int i=0;i<5;++i){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK #%d: t5Fn=0x%08X lastFn=0x%08X dma=%u sp=%u draws=%u", i+1, g_lastThread5Fn.load(), g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); } }).detach(); }
     if (sigsetjmp(t_jmpBuf, 1) == 0) {
         t_inCpu = 1;
         fn(g_rdram, &tctx);
         t_inCpu = 0;
     } else {
         t_inCpu = 0;
-        LOGE("OSThread id=%u detenido por senal", id);
+        LOGE("OSThread id=%u detenido por senal en lastFn=0x%08X", id, g_lastFuncCall.load());
     }
     LOGI("OSThread id=%u finalizo", id);
 }
@@ -124,6 +131,54 @@ static std::set<uint32_t> g_blockingQueues;
 
 static std::vector<uint8_t> g_romCopy;
 extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx);
+static void pulseOsEventQueues(uint8_t* rdram);
+static uint32_t g_loadedSpTaskAddr = 0;
+
+extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t taskVaddr = (uint32_t)ctx->r4;
+    g_loadedSpTaskAddr = taskVaddr;
+    uint32_t phys = taskVaddr & 0x007FFFFFu;
+    if (phys + 0x40u <= 0x00800000u) {
+        for (uint32_t i = 0; i < 0x40u; i += 4u) {
+            uint32_t w = (uint32_t)n64_mem_read32(rdram, (uint64_t)(taskVaddr + i));
+            rcp_hle_write_dmem(0x04000FC0u + i, w);
+        }
+    }
+}
+
+extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
+    static int s_dbgSp = 0;
+    if (++s_dbgSp <= 10) {
+        uint32_t ta = (uint32_t)ctx->r4;
+        uint32_t w0 = (ta >= 0x80000400u && ta < 0x80800000u) ? (uint32_t)n64_mem_read32(rdram, ta) : 0u;
+        uint32_t dp = (ta >= 0x80000400u && ta < 0x80800000u) ? (uint32_t)n64_mem_read32(rdram, ta + 0x30u) : 0u;
+        LOGI("DBG_SPTASK #%d: r4=0x%08X w0=0x%08X data_ptr=0x%08X", s_dbgSp, ta, w0, dp);
+    }
+    uint32_t taskVaddr = (ctx->r4 >= 0x80000400u && ctx->r4 < 0x80800000u)
+        ? (uint32_t)ctx->r4
+        : g_loadedSpTaskAddr;
+
+    uint32_t taskType = 0;
+    if (taskVaddr >= 0x80000400u && taskVaddr + 0x40u < 0x80800000u) {
+        taskType = (uint32_t)n64_mem_read32(rdram, (uint64_t)taskVaddr);
+        for (uint32_t i = 0; i < 0x40u; i += 4u) {
+            uint32_t w = (uint32_t)n64_mem_read32(rdram, (uint64_t)(taskVaddr + i));
+            rcp_hle_write_dmem(0x04000FC0u + i, w);
+        }
+    }
+
+    uint32_t t = ++g_spTasks;
+    if (taskType == 1u) {
+        rcp_hle_submit_task(rdram, 0x00800000u);
+    }
+    if (t <= 15 || (t % 60 == 0)) {
+        LOGI("osSpTaskStartGo #%u: task=0x%08X type=%u draws=%u",
+             t, taskVaddr, taskType, rcp_hle_get_draw_calls());
+    }
+    g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x68u); }
+    pulseOsEventQueues(rdram);
+}
+
 extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
     uint32_t mb      = (uint32_t)ctx->r4;
     int32_t  dir     = (int32_t)ctx->r6;
@@ -182,9 +237,32 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     int32_t flag = (int32_t)ctx->r6;
     if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
 
+    if (mq == 0x8033AF78u) {
+        for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(rdram, 0x8038B800u + k*4u, s_engDataWords[k]);
+        static bool s_loggedEng = false; if (!s_loggedEng) { s_loggedEng = true; LOGI("ENGINE .data restaurado: 0x8038B8B8=0x%08X", (uint32_t)n64_mem_read32(rdram, 0x8038B8B8u)); } 
+    }
+    if (mq == 0x8033B010u) {
+        uint32_t p68 = (uint32_t)n64_mem_read32(rdram, 0x8033B068u);
+        uint32_t c0 = 0x80207D50u, c1 = 0x80220D90u, c2 = 0x80214550u;
+        for (int ci = 0; ci < 3; ++ci) {
+            uint32_t dlStart = (ci == 0) ? c0 : ((ci == 1) ? c1 : c2);
+            uint32_t w0 = (uint32_t)n64_mem_read32(rdram, dlStart);
+            if ((w0 >> 24) >= 0xB0u || (w0 >> 24) == 0x01u || (w0 >> 24) == 0x04u || (w0 >> 24) == 0x06u || (w0 >> 24) == 0xDAu || (w0 >> 24) == 0xDEu) {
+                if (p68 >= 0x80200000u && p68 < 0x80260000u) {
+                    for (uint32_t k = 0; k < 0x40u; k += 4u)
+                        rcp_hle_write_dmem(0xFC0u + k, (uint32_t)n64_mem_read32(rdram, p68 + k));
+                }
+                rcp_hle_write_dmem(0xFC0u, 1u);
+                rcp_hle_write_dmem(0xFF0u, dlStart);
+                g_spTasks.fetch_add(1u);
+                rcp_hle_submit_task(rdram, 0x00800000u);
+                break;
+            }
+        }
+    }
     if (flag == 1) {
         std::lock_guard<std::mutex> lk(g_mqMutex);
-        g_blockingQueues.insert(mq);
+        if (g_blockingQueues.insert(mq).second) LOGI("osRecvMesg BLOCKING en mq=0x%08X", mq);
     }
 
     for (int spins = 0; spins < 5000; ++spins) {
@@ -210,6 +288,13 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             }
         }
         if (flag != 1) { ctx->r2 = -1; return; }
+        if (spins == 16 && (mq == 0x8033B010u || mq == 0x8033B028u || mq == 0x8033AE08u)) {
+            static uint32_t s_viAlt = 0;
+            uint32_t ev = (mq == 0x8033B010u) ? 2u : ((mq == 0x8033B028u) ? 1u : (((s_viAlt++ & 1u) == 0u) ? 0x66u : 0x68u));
+            if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, ev);
+            ctx->r2 = 0;
+            return;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ctx->r2 = -1;
@@ -253,6 +338,18 @@ extern "C" {
     void switch_error(const char* f, uint32_t v, uint32_t j) { LOGE("switch_error %s 0x%08X 0x%08X", f ? f : "?", v, j); }
     void do_break(uint32_t v) { LOGE("do_break 0x%08X", v); }
     void recomp_syscall_handler(uint8_t* r, recomp_context* c, int32_t v) { (void)r; (void)c; (void)v; }
+extern "C" void n64_log_jalr(uint32_t vram, int found) {
+    static int s_j = 0;
+    if (g_dmaCount.load() >= 22 && s_j < 20) { ++s_j;
+        if (vram == 0u) { for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(g_rdram, 0x8038B800u + k*4u, s_engDataWords[k]); } uint32_t spc = (uint32_t)n64_mem_read32(g_rdram, 0x8038BE28u); uint32_t scmd = (spc >= 0x80000400u && spc < 0x80800000u) ? (uint32_t)(uint8_t)n64_mem_read8(g_rdram, spc) : 0xFFu; LOGI("JALR #%d: target=0x%08X caller=0x%08X pc=0x%08X cmd=0x%02X", s_j, vram, g_lastFuncCall.load(), spc, scmd);
+    }
+}
+void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    static int s_miss = 0;
+    if (++s_miss <= 25) LOGI("LOOKUP_FUNC fallback #%d -> r2=1 (t5Fn=0x%08X)", s_miss, g_lastThread5Fn.load());
+    ctx->r2 = 1;
+}
     void pause_self(uint8_t* r) { (void)r; std::this_thread::sleep_for(std::chrono::milliseconds(16)); }
 }
 
@@ -313,10 +410,10 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
         if ((val & 0x01u) != 0u) { // SP_STATUS_CLEAR_HALT -> ejecutar tarea RSP
             uint32_t t = ++g_spTasks;
             rcp_hle_submit_task(g_rdram, 0x00800000u);
-            if (t <= 10 || (t % 60 == 0)) {
+            if (t <= 25 || (t % 120 == 0)) {
                 LOGI("RSP Task #%u ejecutada (dmem=0x%04X dram=0x%08X draws=%u)", t, s_spMemAddr, s_spDramAddr, rcp_hle_get_draw_calls());
             }
-            g_miIntr.fetch_or(0x21u);
+            g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x68u); }
         }
         return;
     }
@@ -605,15 +702,40 @@ static void handleCmd(struct android_app* app, int32_t cmd) {
 extern "C" void android_main(struct android_app* state) {
     state->onAppCmd = handleCmd; state->onInputEvent = handleInput;
     if (state && state->activity && state->activity->assetManager) loadRomFromAssets(state->activity->assetManager);
+    rcp_hle_init();
     std::thread(cpuThreadMain).detach();
     uint32_t f = 0;
     while (state && !state->destroyRequested) {
         int ev = 0; struct android_poll_source* src = nullptr;
         while (ALooper_pollOnce(0, nullptr, &ev, (void**)&src) >= 0) { if (src) src->process(state, src); if (state->destroyRequested) break; }
-                if (f % 120 == 1) {
+                {
+            uint32_t p68 = (uint32_t)n64_mem_read32(g_rdram, 0x8033B068u);
+            if (p68 >= 0x80200000u && p68 < 0x80260000u) {
+                uint32_t c0=0x80214550u, c1=0x80207D50u, c2=0x80220D90u; uint32_t* cands = &c0; for (int ci=0; ci<3; ++ci) { uint32_t dlStart = (ci==0)?c0:((ci==1)?c1:c2);
+                
+                    uint32_t w0 = (uint32_t)n64_mem_read32(g_rdram, dlStart);
+                    if ((w0 >> 24) >= 0xB0u || (w0 >> 24) == 0x01u || (w0 >> 24) == 0x04u || (w0 >> 24) == 0x06u || (w0 >> 24) == 0xDAu || (w0 >> 24) == 0xDEu) {
+                        for (uint32_t k = 0; k < 0x40u; k += 4u)
+                            rcp_hle_write_dmem(0xFC0u + k, (uint32_t)n64_mem_read32(g_rdram, p68 + k));
+                        rcp_hle_write_dmem(0xFC0u, 1u);
+                        rcp_hle_write_dmem(0xFF0u, dlStart);
+                        g_spTasks.fetch_add(1u);
+                        rcp_hle_submit_task(g_rdram, sizeof(g_rdram));
+                        break;
+                    }
+                }
+            }
+        }
+        if (f % 120 == 1) {
             LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u",
                  g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(),
-                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load());
+                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load()); {
+            uint32_t p68=(uint32_t)n64_mem_read32(g_rdram,0x8033B068u), p6c=(uint32_t)n64_mem_read32(g_rdram,0x8033B06Cu);
+            uint32_t g0=(uint32_t)n64_mem_read32(g_rdram,0x80207D50u), g1=(uint32_t)n64_mem_read32(g_rdram,0x80207D54u);
+            uint32_t e0=(p6c>=0x80207D70u && p6c<0x80250000u)?(uint32_t)n64_mem_read32(g_rdram,p6c-0x10u):0u;
+            uint32_t e1=(p6c>=0x80207D70u && p6c<0x80250000u)?(uint32_t)n64_mem_read32(g_rdram,p6c-0x08u):0u;
+            LOGI("GFX_PTRS: 68=0x%08X 6C=0x%08X | start=[%08X %08X] end=[%08X %08X]", p68, p6c, g0, g1, e0, e1);
+        }
         }
         renderFrame(g_egl, f++); std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }

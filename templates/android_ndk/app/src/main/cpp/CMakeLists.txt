@@ -1,4 +1,9 @@
-﻿cmake_minimum_required(VERSION 3.22.1)
+set_property(GLOBAL PROPERTY JOB_POOLS compile=3 link=1)
+set(CMAKE_JOB_POOL_COMPILE compile)
+set(CMAKE_JOB_POOL_LINK link)
+set(ENV{CMAKE_BUILD_PARALLEL_LEVEL} "4")
+add_compile_options(-O1 -g0)
+cmake_minimum_required(VERSION 3.22.1)
 project(n64recomp_port C CXX)
 
 set(CMAKE_CXX_STANDARD 20)

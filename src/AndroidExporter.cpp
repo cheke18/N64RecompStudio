@@ -1,4 +1,4 @@
-﻿#include <cstdlib>
+#include <cstdlib>
 #include <unordered_set>
 #define NOMINMAX
 #include "AndroidExporter.h"
@@ -478,6 +478,36 @@ copiedCount++;
                         bodyEnd += hook.size();
                         modifiedOs = true;
                     }
+                    // Firma universal de osSpTaskLoad: escribe en SP_MEM_ADDR_REG (0x04040000) y lee 0x10($a0)
+                    else if (body.find("0x404") != std::string::npos &&
+                             body.find("0x10($a0)") != std::string::npos &&
+                             body.find("n64_os_sp_task_load") == std::string::npos)
+                    {
+                        std::string hook = "\n    n64_os_sp_task_load(rdram, ctx); return;";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    // Firma universal de osSpTaskStartGo: escribe en SP_STATUS_REG (0x04040010)
+                    else if ((body.find("0x404") != std::string::npos || body.find("0X404") != std::string::npos) &&
+                             body.find("0x10($") != std::string::npos &&
+                             body.size() < 1200 &&
+                             body.find("n64_os_sp_task_start_go") == std::string::npos)
+                    {
+                        std::string hook = "\n    n64_os_sp_task_start_go(rdram, ctx); return;";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    if (body.find("(0X48)), (0)") != std::string::npos &&
+                        true &&
+                        body.find("n64_os_sp_task_start_go") == std::string::npos)
+                    {
+                        std::string hook = "\n    if (ctx->r4 >= 0x80000400u && ctx->r4 < 0x80800000u) n64_os_sp_task_start_go(rdram, ctx);";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
                     // Firma de osStartThread: lee state en 0x10($a0) con MEM_H/MEM_HU
                     else if ((body.find("MEM_H(ctx->r4, 0X10)") != std::string::npos || body.find("MEM_HU(ctx->r4, 0X10)") != std::string::npos) &&
                              body.size() < 2600 &&
@@ -543,6 +573,15 @@ copiedCount++;
                     if (!fname.empty() && definedFuncs.find(fname) == definedFuncs.end())
                     {
                         definedFuncs.insert(fname);
+                        if (fname.rfind("static_0_", 0) == 0 && fname.size() == 17) {
+                            std::string low = "func_";
+                            for (size_t k = 9; k < 17; ++k) low.push_back((char)std::tolower((unsigned char)fname[k]));
+                            if (definedFuncs.find(low) != definedFuncs.end()) {
+                                stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { " << low << "(rdram, ctx); }\n";
+                                stubCount++;
+                                continue;
+                            }
+                        }
                         stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; }\n";
                         stubCount++;
                     }
@@ -567,6 +606,15 @@ copiedCount++;
                     if (!fname.empty() && definedFuncs.find(fname) == definedFuncs.end())
                     {
                         definedFuncs.insert(fname);
+                        if (fname.rfind("static_0_", 0) == 0 && fname.size() == 17) {
+                            std::string low = "func_";
+                            for (size_t k = 9; k < 17; ++k) low.push_back((char)std::tolower((unsigned char)fname[k]));
+                            if (definedFuncs.find(low) != definedFuncs.end()) {
+                                stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { " << low << "(rdram, ctx); }\n";
+                                stubCount++;
+                                continue;
+                            }
+                        }
                         stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; }\n";
                         stubCount++;
                     }
@@ -607,7 +655,7 @@ copiedCount++;
                 tblOut << "    { 0x" << std::hex << kv.first << "u, " << kv.second << " },\n";
             }
             tblOut << "};\n\n";
-            tblOut << "recomp_func_t* get_function(int32_t vram) {\n";
+            tblOut << "static void missing_lookup(uint8_t* r, recomp_context* c) { (void)r; (void)c; }\nrecomp_func_t* get_function(int32_t vram) {\n";
             tblOut << "    uint32_t target = (uint32_t)vram;\n";
             tblOut << "    size_t lo = 0, hi = sizeof(kFuncTable) / sizeof(kFuncTable[0]);\n";
             tblOut << "    while (lo < hi) {\n";
@@ -616,7 +664,7 @@ copiedCount++;
             tblOut << "        if (kFuncTable[mid].vram < target) lo = mid + 1;\n";
             tblOut << "        else hi = mid;\n";
             tblOut << "    }\n";
-            tblOut << "    return NULL;\n";
+            tblOut << "    void missing_lookup(uint8_t* r, recomp_context* c); return missing_lookup;\n";
             tblOut << "}\n";
             logs.push_back("Tabla de funciones VRAM generada: " + std::to_string(entries.size()) + " entradas.");
         }
@@ -680,7 +728,7 @@ return false;
 // (firmado con el certificado de desarrollo de Android, sin requerir contrasena).
 bool useReleaseSigning = !keystorePath.empty() && !storePassword.empty() &&
 std::filesystem::exists(keystorePath, ec);
-std::string gradleTask = useReleaseSigning ? "assembleRelease" : "assembleDebug";
+std::string gradleTask = useReleaseSigning ? "assembleRelease" : "assembleDebug --build-cache -Dorg.gradle.workers.max=4";
 std::string apkSrc = useReleaseSigning
 ? (std::filesystem::path(androidProjectDir) / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk").string()
 : (std::filesystem::path(androidProjectDir) / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk").string();
