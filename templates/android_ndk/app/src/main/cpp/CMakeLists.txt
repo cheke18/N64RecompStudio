@@ -19,6 +19,7 @@ add_library(n64recomp_port SHARED
     audio_hle.cpp
     menu_overlay.cpp
     savestate.cpp
+    guest_sched.cpp
     ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c
     ${RECOMP_SOURCES}
 )

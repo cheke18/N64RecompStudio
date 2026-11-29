@@ -1,0 +1,41 @@
+// Planificador de los hilos del juego, como el de libultra.
+//
+// Cada OSThread corre en su propio hilo nativo, pero solo ejecuta el que tiene el turno: el de mayor prioridad
+// (OSThread + 4) entre los listos. El turno cambia al bloquearse en una cola, al ceder y cuando algo despierta
+// a uno mas prioritario; en ese caso el que corre lo entrega en su siguiente entrada a una funcion
+// (n64_trace_func). Solo se activa en proyectos exportados con el gancho de osStartThread.
+//
+// Salvo `active`, `isGuest` y `preemptPoint`, todo se llama con el mutex de las colas de mensajes tomado.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+
+namespace gsched {
+
+enum class Wait { None, Recv, Send, Sleep };
+
+extern std::atomic<bool> g_preempt;  // hay un hilo mas prioritario esperando el turno
+
+void init(std::mutex* queues, uint8_t* rdram);
+bool active();
+bool isGuest();         // el hilo nativo actual es un OSThread del planificador
+uint32_t currentKey();  // direccion fisica de su OSThread, 0 si no lo es
+
+// Alta (o reanudacion) de un OSThread al llamar a osStartThread. Devuelve true si hay que lanzar su hilo nativo
+bool start(uint32_t key);
+void adopt(uint32_t key, std::unique_lock<std::mutex>& lk);  // el hilo nativo recien creado espera su primer turno
+void exit();                                                  // el hilo actual termina
+
+bool holds();  // el hilo actual tiene el turno
+// Cede el turno y espera (como mucho 4 ms) a recibirlo cuando la cola `queue` tenga datos (Recv) o hueco (Send)
+void waitSlice(std::unique_lock<std::mutex>& lk, Wait kind, uint32_t queue);
+void signal();                                      // cambiaron las colas o las prioridades
+void checkpoint(std::unique_lock<std::mutex>& lk);  // entrega el turno si hay uno mas prioritario listo
+void yield(std::unique_lock<std::mutex>& lk);       // osYieldThread
+void sleep(std::unique_lock<std::mutex>& lk, uint32_t ms);  // bucle ocioso
+void watchdog();      // quita el turno a quien no lo entrega (bucle sin llamadas) para no bloquear el juego
+void preemptPoint();  // toma el mutex
+
+}  // namespace gsched

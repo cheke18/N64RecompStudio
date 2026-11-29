@@ -3,6 +3,7 @@
 #include "n64_boot.h"
 #include "menu_overlay.h"
 #include "savestate.h"
+#include "guest_sched.h"
 #include <sys/stat.h>
 #include <ctime>
 #include <cstdio>
@@ -78,6 +79,7 @@ static void waitWhileBackground() {
 extern "C" void n64_trace_func(uint32_t vram) {  // se llama en cada funcion recompilada: sin barreras de memoria
     // Detiene tambien a los hilos del juego que dan vueltas sin esperar ningun mensaje
     if (__builtin_expect(g_background.load(std::memory_order_relaxed), 0)) waitWhileBackground();
+    if (__builtin_expect(gsched::g_preempt.load(std::memory_order_relaxed), 0)) gsched::preemptPoint();
     g_lastFuncCall.store(vram, std::memory_order_relaxed); if (tl_threadId == 5) g_lastThread5Fn.store(vram, std::memory_order_relaxed);
 }
 
@@ -114,6 +116,9 @@ struct OsThreadInfo { uint32_t id; uint32_t entry; uint32_t arg; uint32_t sp; bo
 static std::mutex g_osThreadMutex;
 static std::map<uint32_t, OsThreadInfo> g_osThreads;
 
+static void adoptScheduledThread(uint32_t key);  // con el planificador activo (definidas mas abajo)
+static void leaveScheduledThread();
+
 static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
     struct sigaction sa{};
     sa.sa_handler = cpuFaultHandler;
@@ -131,6 +136,7 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
 
     tl_threadId = id; LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); for(int i=0;i<5;++i){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK #%d: t5Fn=0x%08X lastFn=0x%08X dma=%u sp=%u draws=%u", i+1, g_lastThread5Fn.load(), g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); } }).detach(); }
     savestate::threadBegin(key, &tctx);
+    adoptScheduledThread(key);
     if (sigsetjmp(t_jmpBuf, 1) == 0) {
         t_inCpu = 1;
         fn(g_rdram, &tctx);
@@ -140,6 +146,7 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
         LOGE("OSThread id=%u detenido por senal en lastFn=0x%08X", id, g_lastFuncCall.load());
     }
     savestate::threadEnd();
+    leaveScheduledThread();
     LOGI("OSThread id=%u finalizo", id);
 }
 
@@ -150,7 +157,11 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
         std::lock_guard<std::mutex> lk(g_osThreadMutex);
         auto& slot = g_osThreads[tAddr & 0x007FFFFFu];
         if (slot.started && slot.entry == entry) return;
-        slot = { id, entry, arg, sp, true };
+        slot = { id, entry, arg, sp, !gsched::active() };
+    }
+    if (gsched::active()) {  // corre cuando el juego llame a osStartThread
+        LOGI("osCreateThread -> id=%u entry=0x%08X sp=0x%08X", id, entry, sp);
+        return;
     }
     LOGI("osCreateThread -> LANZANDO id=%u entry=0x%08X sp=0x%08X", id, entry, sp);
     const uint32_t key = tAddr & 0x007FFFFFu;
@@ -179,6 +190,16 @@ static RenderPerf g_renderPerf;  // solo el hilo de render
 // ---- VBlank a 60 Hz y entrega de eventos ----
 #include <condition_variable>
 static std::condition_variable g_mqCv;  // se avisa al encolar un mensaje y en cada VBlank
+static void adoptScheduledThread(uint32_t key) {
+    if (!gsched::active()) return;
+    std::unique_lock<std::mutex> lk(g_mqMutex);
+    gsched::adopt(key, lk);
+}
+static void leaveScheduledThread() {
+    if (!gsched::active()) return;
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    gsched::exit();
+}
 static uint32_t g_vblankTick = 0;       // protegido por g_mqMutex
 // Una cola atendida por pulsos periodicos guarda, como en la consola, el evento que llego mientras nadie
 // esperaba: la siguiente espera lo recibe sin aguardar otro VBlank. Protegido por g_mqMutex.
@@ -564,18 +585,33 @@ extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
     uint32_t mq = (uint32_t)ctx->r4;
     uint32_t msg = (uint32_t)ctx->r5;
     if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
-
+    // Envio bloqueante (OS_MESG_BLOCK) a una cola llena: el hilo espera hueco, como en la consola
+    const bool block = (int32_t)ctx->r6 == 1 && gsched::isGuest();
     {
-        std::lock_guard<std::mutex> lk(g_mqMutex);
-        ctx->r2 = enqueueMesgLocked(rdram, mq, msg);
-        if (ctx->r2 == 0) { QueueHistory& h = g_queueHistory[mq]; h.pulsed = false; h.sentNs = perfNowNs(); }
+        std::unique_lock<std::mutex> lk(g_mqMutex);
+        bool waited = false;
+        for (;;) {
+            if (!waited || gsched::holds()) {
+                ctx->r2 = enqueueMesgLocked(rdram, mq, msg);
+                if (ctx->r2 == 0 || !block) break;
+            }
+            waited = true;
+            if (g_background.load()) g_mqCv.wait(lk, [] { return !g_background.load(); });
+            else gsched::waitSlice(lk, gsched::Wait::Send, mq);
+        }
+        if (ctx->r2 == 0) {
+            QueueHistory& h = g_queueHistory[mq]; h.pulsed = false; h.sentNs = perfNowNs();
+            if (gsched::active()) gsched::signal();
+        }
+        g_mqCv.notify_all();
+        if (gsched::isGuest()) gsched::checkpoint(lk);
     }
-    g_mqCv.notify_all();
 }
 
 static bool postEventLocked(uint8_t* rdram, const OsEvent& ev) {
     if (ev.mq < 0x80000400u || ev.mq >= 0x80800000u || enqueueMesgLocked(rdram, ev.mq, ev.msg) != 0) return false;
     QueueHistory& h = g_queueHistory[ev.mq]; h.pulsed = false; h.sentNs = perfNowNs();
+    if (gsched::active()) gsched::signal();
     return true;
 }
 
@@ -651,7 +687,9 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         uint32_t msgArr    = (uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u));
         if (msgCount <= 0) msgCount = 1;
 
-        if (validCount > 0) {
+        const bool scheduled = gsched::isGuest();
+        // Con planificador, un hilo que espera solo recoge el mensaje cuando le toca el turno
+        if (validCount > 0 && (!scheduled || flag != 1 || gsched::holds())) {
             uint32_t val = (msgArr >= 0x80000400u && msgArr < 0x80800000u)
                 ? (uint32_t)n64_mem_read32(rdram, (uint64_t)(msgArr + (uint32_t)(first * 4)))
                 : 0u;
@@ -661,13 +699,14 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)((first + 1) % msgCount));
             n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount - 1));
             if (flag == 1) { QueueHistory& h = g_queueHistory[mq]; h.tick = g_vblankTick; h.periodic = h.pulsed; }
-            if (waitMark.on) yieldToHigherPriority(rdram, lk);
+            if (gsched::active()) { gsched::signal(); if (scheduled) gsched::checkpoint(lk); }
+            else if (waitMark.on) yieldToHigherPriority(rdram, lk);
             ctx->r2 = 0;
             return;
         }
         if (flag != 1) { ctx->r2 = -1; return; }
         auto h = g_queueHistory.find(mq);
-        if (h != g_queueHistory.end() && h->second.periodic && g_vblankTick != h->second.tick && g_vblankTick - h->second.tick <= 8u) {
+        if (!gsched::active() && h != g_queueHistory.end() && h->second.periodic && g_vblankTick != h->second.tick && g_vblankTick - h->second.tick <= 8u) {
             if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, 0u);
             h->second.tick = g_vblankTick;
             ctx->r2 = 0;
@@ -677,11 +716,12 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         const bool paused = g_emuPaused.load();
         if (paused) start = perfNowNs();  // la pausa no cuenta para el plazo
         const uint64_t waited = perfNowNs() - start;
-        if (waited >= 5000000000ull) break;
+        if (waited >= 5000000000ull && !gsched::active()) break;  // en la consola una espera no caduca
         const bool firstWait = !waitMark.on;
         savestate::waitEnter(mq, msgOutPtr, paused); waitMark.on = true;
         if (firstWait) g_mqCv.notify_all();
         if (g_background.load()) g_mqCv.wait(lk, [] { return !g_background.load(); });
+        else if (scheduled) gsched::waitSlice(lk, gsched::Wait::Recv, mq);
         else g_mqCv.wait_for(lk, std::chrono::milliseconds(4));  // el plazo cubre escrituras que no pasan por send
     }
     ctx->r2 = -1;
@@ -692,6 +732,8 @@ static void pulseOsEventQueues(uint8_t* rdram, bool vblank) {
     {
         std::lock_guard<std::mutex> lk(g_mqMutex);
         if (vblank) ++g_vblankTick;
+        // Con planificador y eventos reales cada cola tiene remitente: un mensaje inventado rompe el juego
+        if (gsched::active() && g_nativeEvents.load()) { g_mqCv.notify_all(); return; }
         const uint64_t now = perfNowNs();
         for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it)) {
             const auto h = g_queueHistory.find(*it);
@@ -796,6 +838,7 @@ static void vblankThreadMain() {
             pulseOsEventQueues(g_rdram, true);  // avisa tambien a quien espera (colas sin remitente, p. ej. temporizadores)
             if (g_stepVblanks.load() > 0) --g_stepVblanks;
         }
+        gsched::watchdog();
         static uint32_t s_flush = 0;
         if (++s_flush >= 30) { s_flush = 0; flushSaves(); }
     }
@@ -816,6 +859,48 @@ extern "C" void n64_on_os_start_thread(uint8_t* rdram, uint32_t tAddr) {
     if (shouldLaunch) {
         std::thread(runOsThreadEntry, tAddr & 0x007FFFFFu, info.id, info.entry, info.arg, info.sp).detach();
     }
+}
+
+// ---- Hilos de libultra con planificador (ganchos que sustituyen a la funcion original) --------
+extern "C" void n64_os_start_thread(uint8_t* rdram, recomp_context* ctx) {  // (OSThread*)
+    const uint32_t thread = (uint32_t)ctx->r4;
+    if (thread < 0x80000400u || thread >= 0x807FFFE0u || !gsched::active()) return;
+    const uint32_t key = thread & 0x007FFFFFu;
+    OsThreadInfo info{};
+    {
+        std::lock_guard<std::mutex> lk(g_osThreadMutex);
+        auto it = g_osThreads.find(key);
+        if (it == g_osThreads.end()) { LOGE("osStartThread: hilo 0x%08X sin crear", thread); return; }
+        info = it->second;
+    }
+    std::unique_lock<std::mutex> lk(g_mqMutex);
+    n64_mem_write16(rdram, thread + 0x10u, 2u);  // OS_STATE_RUNNABLE
+    if (gsched::start(key)) std::thread(runOsThreadEntry, key, info.id, info.entry, info.arg, info.sp).detach();
+    gsched::signal();
+    if (gsched::isGuest()) gsched::checkpoint(lk);
+}
+
+extern "C" void n64_os_set_thread_pri(uint8_t* rdram, recomp_context* ctx) {  // (OSThread* o NULL, prioridad)
+    uint32_t thread = (uint32_t)ctx->r4;
+    std::unique_lock<std::mutex> lk(g_mqMutex);
+    if (!thread && gsched::currentKey()) thread = 0x80000000u | gsched::currentKey();
+    if (thread < 0x80000400u || thread >= 0x807FFFE0u) return;
+    n64_mem_write32(rdram, thread + 4u, (uint32_t)ctx->r5);
+    if (!gsched::active()) return;
+    gsched::signal();
+    if (gsched::isGuest()) gsched::checkpoint(lk);
+}
+
+extern "C" void n64_os_yield_thread(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram; (void)ctx;
+    std::unique_lock<std::mutex> lk(g_mqMutex);
+    gsched::yield(lk);
+}
+
+extern "C" void n64_os_get_count(uint8_t* rdram, recomp_context* ctx) {  // registro Count: 46,875 MHz
+    (void)rdram;
+    static const uint64_t s_start = perfNowNs();
+    ctx->r2 = (int32_t)(uint32_t)((perfNowNs() - s_start) * 3u / 64u);
 }
 
 extern "C" {
@@ -846,6 +931,10 @@ void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx) {
     void pause_self(uint8_t* r) {
         (void)r;
         if (g_background.load()) waitWhileBackground();
+        else if (gsched::isGuest()) {  // bucle ocioso: no retiene el turno
+            std::unique_lock<std::mutex> lk(g_mqMutex);
+            gsched::sleep(lk, 16);
+        }
         else std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
 }
@@ -1088,6 +1177,9 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
     AAsset_close(asset);
     return true;
 }
+
+// Lo define func_table.c cuando el proyecto lleva el gancho de osStartThread
+extern "C" const int n64_guest_scheduler __attribute__((weak));
 
 static void cpuThreadMain() {
     struct sigaction sa{};
@@ -2004,6 +2096,7 @@ extern "C" void android_main(struct android_app* state) {
     releaseControllers();
     if (!s_gameStarted) {
         s_gameStarted = true;
+        if (&n64_guest_scheduler && n64_guest_scheduler) { gsched::init(&g_mqMutex, g_rdram); LOGI("Planificador de hilos por prioridad activo"); }
         std::thread(cpuThreadMain).detach();
         std::thread(vblankThreadMain).detach();
         std::thread(timerThreadMain).detach();

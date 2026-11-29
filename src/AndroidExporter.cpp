@@ -140,6 +140,7 @@ namespace
             const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
                                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
             const uint32_t op = insn >> 26, rt = (insn >> 16) & 0x1Fu;
+            if (off == start && insn == 0x40024800u) return "n64_os_get_count";           // mfc0 v0, Count
             if (insn == 0x42000002u) writes = true;                                      // tlbwi
             else if (insn == 0x42000008u) probes = true;                                 // tlbp
             else if ((insn & 0xFFE007FFu) == 0x40800000u)                                // mtc0
@@ -460,6 +461,7 @@ if (!copyDirectoryRecursive(templateDir, androidOutDir, logs))
 return false;
 logs.push_back("Copiando plantilla a: " + androidOutDir);
 int copiedCount = 0;
+    bool hasThreadScheduler = false;  // se engancho osStartThread: el runtime planifica los hilos por prioridad
     {
         std::filesystem::path recompDir = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "cpp" / "recomp";
 std::filesystem::create_directories(recompDir, ec);
@@ -680,6 +682,41 @@ copiedCount++;
                         bodyEnd += hook.size();
                         modifiedOs = true;
                     }
+                    // Hilos de libultra (planificador por prioridad del runtime). Se reconocen por lo que hacen con
+                    // OSThread: prioridad en 0x4 y estado (halfword) en 0x10. __osEnqueueAndYield no se recompila
+                    {
+                        const auto has = [&body](const char* pattern) { return std::regex_search(body, std::regex(pattern)); };
+                        size_t lines = 0;  // instrucciones (aprox.: las de los huecos de retardo salen repetidas)
+                        for (size_t at = body.find("// 0x"); at != std::string::npos; at = body.find("// 0x", at + 5)) ++lines;
+                        const bool frame = lines < 130 && has(R"(addiu\s+\$sp, \$sp, -0x28)");
+                        const char* threadHook = nullptr;
+                        // osStartThread: segun el estado (STOPPED 1 / WAITING 8) pasa el hilo a RUNNABLE 2
+                        if (frame && lines > 20 && has(R"(sw\s+\$a0, 0x28\(\$sp\))") && !has(R"(\$a2, 0x30\(\$sp\))") &&
+                            has(R"(lhu\s+\$\w+, 0x10\(\$)") && has(R"(addiu\s+\$at, \$zero, 0x1\n)") &&
+                            has(R"(addiu\s+\$at, \$zero, 0x8\n)") && has(R"(addiu\s+\$t\d, \$zero, 0x2\n)") &&
+                            has(R"(sh\s+\$t\d, 0x10\(\$)") && has(R"(slt\s+\$at, \$t\d, \$t\d)") && has(R"(lw\s+\$t\d, 0x4\(\$)"))
+                            threadHook = "n64_os_start_thread";
+                        // osSetThreadPri(hilo, prioridad)
+                        else if (frame && lines > 20 && has(R"(sw\s+\$a0, 0x28\(\$sp\))") && has(R"(sw\s+\$a1, 0x2C\(\$sp\))") &&
+                                 !has(R"(\$a2, 0x30\(\$sp\))") && has(R"(sw\s+\$t\d, 0x4\(\$t\d\))") &&
+                                 has(R"(lhu\s+\$t\d, 0x10\(\$)") && has(R"(addiu\s+\$at, \$zero, 0x1\n)") &&
+                                 has(R"(slt\s+\$at, \$t\d, \$t\d)"))
+                            threadHook = "n64_os_set_thread_pri";
+                        // osYieldThread: sin argumentos, marca el hilo actual RUNNABLE y cede
+                        else if (lines > 8 && lines <= 26 && has(R"(addiu\s+\$t\d, \$zero, 0x2\n)") &&
+                                 has(R"(sh\s+\$t\d, 0x10\(\$t\d\))") && has(R"(lw\s+\$t\d, 0x[0-9A-F]+\(\$t\d\))") &&
+                                 !has(R"(\$a0, 0x\w+\(\$sp\))") && has(R"(jal[\s\S]*jal[\s\S]*jal)"))
+                            threadHook = "n64_os_yield_thread";
+                        if (threadHook && body.find(threadHook) == std::string::npos)
+                        {
+                            const std::string hook = std::string("\n    ") + threadHook + "(rdram, ctx); return;";
+                            fullC.insert(bodyStart + 1, hook);
+                            bodyEnd += hook.size();
+                            modifiedOs = true;
+                            if (std::string(threadHook) == "n64_os_start_thread") hasThreadScheduler = true;
+                            logs.push_back(std::string("Gancho de hilos: ") + threadHook);
+                        }
+                    }
                     // osSetEventMesg / osViSetEvent: el runtime necesita saber a que cola avisar en cada
                     // interrupcion. La funcion original sigue ejecutandose.
                     if (const char* hookName = libultraEventHook(body))
@@ -851,6 +888,7 @@ copiedCount++;
             }
             tblOut << "};\n\n";
             tblOut << "static void missing_lookup(uint8_t* r, recomp_context* c) { (void)r; (void)c; }\n";
+            if (hasThreadScheduler) tblOut << "const int n64_guest_scheduler = 1;  // osStartThread enganchado\n";
             if (!shared.empty())
             {
                 tblOut << "// Overlays que comparten VRAM: se elige la funcion cuyas instrucciones estan en RDRAM\n";
