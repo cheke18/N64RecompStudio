@@ -1,0 +1,385 @@
+#include "audio_hle.h"
+#include <aaudio/AAudio.h>
+#include <android/log.h>
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+
+#define AUD_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
+
+namespace {
+
+// ---- Estado del "RSP de audio" ---------------------------------------------------------------
+constexpr uint32_t kRdramMask = 0x007FFFFFu;
+constexpr uint32_t kDmemMask = 0xFFFFu;
+
+// Banderas de los comandos
+constexpr uint32_t A_INIT = 0x01, A_LOOP = 0x02, A_LEFT = 0x02, A_VOL = 0x04, A_AUX = 0x08;
+
+struct AudioState {
+    uint32_t segment[16] = {};
+    uint16_t in = 0, out = 0, count = 0;                 // A_SETBUFF
+    uint16_t dryRight = 0, wetLeft = 0, wetRight = 0;    // A_SETBUFF con A_AUX
+    int16_t volume[2] = {}, target[2] = {}, dry = 0, wet = 0;  // A_SETVOL
+    int32_t rate[2] = {};
+    uint32_t loop = 0;                                   // A_SETLOOP
+    int16_t book[16 * 8 * 2] = {};                       // A_LOADADPCM
+};
+AudioState g_au;
+uint8_t g_dmem[0x10000];  // memoria de trabajo, en orden big-endian
+std::mutex g_taskMutex;
+
+std::atomic<uint32_t> g_tasks{ 0 }, g_commands{ 0 }, g_unknown{ 0 };
+
+inline int16_t clamp16(int64_t v) { return (int16_t)std::max<int64_t>(-32768, std::min<int64_t>(32767, v)); }
+
+inline int16_t dmemRead(uint32_t at) { return (int16_t)((g_dmem[at & kDmemMask] << 8) | g_dmem[(at + 1) & kDmemMask]); }
+inline void dmemWrite(uint32_t at, int16_t v) { g_dmem[at & kDmemMask] = (uint8_t)((uint16_t)v >> 8); g_dmem[(at + 1) & kDmemMask] = (uint8_t)v; }
+
+inline uint8_t ramRead8(const uint8_t* r, uint32_t a) { return r[(a & kRdramMask) ^ 3u]; }
+inline void ramWrite8(uint8_t* r, uint32_t a, uint8_t v) { r[(a & kRdramMask) ^ 3u] = v; }
+inline int16_t ramRead16(const uint8_t* r, uint32_t a) { return (int16_t)((ramRead8(r, a) << 8) | ramRead8(r, a + 1)); }
+inline void ramWrite16(uint8_t* r, uint32_t a, int16_t v) { ramWrite8(r, a, (uint8_t)((uint16_t)v >> 8)); ramWrite8(r, a + 1, (uint8_t)v); }
+inline int32_t ramRead32(const uint8_t* r, uint32_t a) { return (int32_t)(((uint32_t)(uint16_t)ramRead16(r, a) << 16) | (uint16_t)ramRead16(r, a + 2)); }
+inline void ramWrite32(uint8_t* r, uint32_t a, int32_t v) { ramWrite16(r, a, (int16_t)(v >> 16)); ramWrite16(r, a + 2, (int16_t)v); }
+
+uint32_t resolve(uint32_t address) { return (g_au.segment[(address >> 24) & 0x0Fu] + (address & 0x00FFFFFFu)) & kRdramMask; }
+
+inline uint32_t alignUp(uint32_t v, uint32_t to) { return (v + to - 1) & ~(to - 1); }
+
+// ---- Comandos ----------------------------------------------------------------------------------
+void clearBuffer(uint32_t dmem, uint32_t count) {
+    for (uint32_t i = 0; i < alignUp(count, 16); ++i) g_dmem[(dmem + i) & kDmemMask] = 0;
+}
+
+void loadBuffer(const uint8_t* r, uint32_t address) {
+    for (uint32_t i = 0; i < alignUp(g_au.count, 8); ++i) g_dmem[(g_au.in + i) & kDmemMask] = ramRead8(r, address + i);
+}
+
+void saveBuffer(uint8_t* r, uint32_t address) {
+    for (uint32_t i = 0; i < alignUp(g_au.count, 8); ++i) ramWrite8(r, address + i, g_dmem[(g_au.out + i) & kDmemMask]);
+}
+
+void dmemMove(uint32_t from, uint32_t to, uint32_t count) {
+    for (uint32_t i = 0; i < alignUp(count, 4); ++i) g_dmem[(to + i) & kDmemMask] = g_dmem[(from + i) & kDmemMask];
+}
+
+// VADPCM: cada trama de 9 bytes (cabecera escala/predictor + 16 residuos de 4 bits) produce 16 muestras
+void adpcm(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
+    int16_t history[16] = {};
+    if (!(flags & A_INIT)) {
+        const uint32_t from = (flags & A_LOOP) ? g_au.loop : stateAddr;
+        for (int i = 0; i < 16; ++i) history[i] = ramRead16(r, from + i * 2u);
+    }
+    uint32_t in = g_au.in, out = g_au.out;
+    for (int i = 0; i < 16; ++i, out += 2) dmemWrite(out, history[i]);  // primero la trama anterior
+    int32_t previous2 = history[14], previous1 = history[15];
+    for (uint32_t done = 0; done < alignUp(g_au.count, 32); done += 32) {
+        const uint8_t header = g_dmem[in++ & kDmemMask];
+        const int shift = std::min(header >> 4, 12);
+        const int16_t* book1 = g_au.book + (header & 0x0F) * 16;
+        const int16_t* book2 = book1 + 8;
+        int32_t residual[16];
+        for (int i = 0; i < 16; i += 2) {
+            const uint8_t byte = g_dmem[in++ & kDmemMask];
+            residual[i] = (((byte >> 4) ^ 8) - 8) * (1 << shift);
+            residual[i + 1] = (((byte & 15) ^ 8) - 8) * (1 << shift);
+        }
+        for (int half = 0; half < 2; ++half) {
+            const int32_t* res = residual + half * 8;
+            int16_t decoded[8];
+            for (int i = 0; i < 8; ++i) {
+                int64_t acc = (int64_t)book1[i] * previous2 + (int64_t)book2[i] * previous1 + (int64_t)res[i] * 2048;
+                for (int k = 0; k < i; ++k) acc += (int64_t)book2[i - 1 - k] * res[k];
+                decoded[i] = clamp16(acc >> 11);
+            }
+            previous2 = decoded[6]; previous1 = decoded[7];
+            for (int i = 0; i < 8; ++i, out += 2) { dmemWrite(out, decoded[i]); history[half * 8 + i] = decoded[i]; }
+        }
+    }
+    for (int i = 0; i < 16; ++i) ramWrite16(r, stateAddr + i * 2u, history[i]);
+}
+
+// Cambio de velocidad (tono): interpolacion cubica de 4 puntos; `pitch` en Q1.15
+void resample(uint8_t* r, uint32_t flags, uint32_t pitch, uint32_t stateAddr) {
+    uint32_t in = g_au.in - 8u;  // cuatro muestras de historia antes de la entrada
+    uint32_t out = g_au.out;
+    uint32_t position = 0;
+    if (flags & A_INIT) {
+        for (int i = 0; i < 4; ++i) dmemWrite(in + i * 2u, 0);
+    } else {
+        for (int i = 0; i < 4; ++i) dmemWrite(in + i * 2u, ramRead16(r, stateAddr + i * 2u));
+        position = (uint16_t)ramRead16(r, stateAddr + 8u);
+    }
+    for (uint32_t n = 0; n < alignUp(g_au.count, 16) / 2; ++n, out += 2) {
+        const float p0 = dmemRead(in), p1 = dmemRead(in + 2), p2 = dmemRead(in + 4), p3 = dmemRead(in + 6);
+        const float t = position / 65536.f;
+        const float v = p1 + 0.5f * t * ((p2 - p0) + t * ((2.f * p0 - 5.f * p1 + 4.f * p2 - p3) + t * (3.f * (p1 - p2) + p3 - p0)));
+        dmemWrite(out, clamp16((int64_t)v));
+        position += pitch << 1;
+        in += (position >> 16) * 2u;
+        position &= 0xFFFFu;
+    }
+    for (int i = 0; i < 4; ++i) ramWrite16(r, stateAddr + i * 2u, dmemRead(in + i * 2u));
+    ramWrite16(r, stateAddr + 8u, (int16_t)position);
+}
+
+// Mezcla con volumen: rampas exponenciales (factor Q16.16 cada 8 muestras) hacia los canales seco y humedo
+void envMixer(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
+    int32_t value[2], rate[2];  // value en Q16.16
+    int32_t target[2];
+    int32_t dry, wet;
+    if (flags & A_INIT) {
+        for (int c = 0; c < 2; ++c) { value[c] = g_au.volume[c] * 65536; target[c] = g_au.target[c] * 65536; rate[c] = g_au.rate[c]; }
+        dry = g_au.dry; wet = g_au.wet;
+    } else {
+        for (int c = 0; c < 2; ++c) {
+            value[c] = ramRead32(r, stateAddr + c * 4u);
+            target[c] = ramRead32(r, stateAddr + 8u + c * 4u);
+            rate[c] = ramRead32(r, stateAddr + 16u + c * 4u);
+        }
+        dry = ramRead32(r, stateAddr + 24u); wet = ramRead32(r, stateAddr + 28u);
+    }
+    const bool aux = (flags & A_AUX) != 0;
+    const uint32_t samples = alignUp(g_au.count, 16) / 2;
+    for (uint32_t base = 0; base < samples; base += 8) {
+        int32_t step[2];
+        int32_t next[2];
+        for (int c = 0; c < 2; ++c) {
+            int64_t n = ((int64_t)value[c] * rate[c]) >> 16;
+            if (rate[c] >= 0x10000 ? n > target[c] : n < target[c]) n = target[c];
+            next[c] = (int32_t)std::max<int64_t>(-0x7FFF0000ll, std::min<int64_t>(0x7FFF0000ll, n));
+            step[c] = (int32_t)(((int64_t)next[c] - value[c]) / 8);
+        }
+        for (uint32_t i = base; i < base + 8; ++i) {
+            const int32_t sample = dmemRead(g_au.in + i * 2u);
+            const uint32_t dryOut[2] = { g_au.out, g_au.dryRight }, wetOut[2] = { g_au.wetLeft, g_au.wetRight };
+            for (int c = 0; c < 2; ++c) {
+                value[c] += step[c];
+                const int32_t volume = value[c] >> 16;
+                const int32_t dryGain = (int32_t)(((int64_t)volume * dry + 0x4000) >> 15);
+                const uint32_t at = dryOut[c] + i * 2u;
+                dmemWrite(at, clamp16(dmemRead(at) + (((int64_t)sample * dryGain) >> 15)));
+                if (aux) {
+                    const int32_t wetGain = (int32_t)(((int64_t)volume * wet + 0x4000) >> 15);
+                    const uint32_t wetAt = wetOut[c] + i * 2u;
+                    dmemWrite(wetAt, clamp16(dmemRead(wetAt) + (((int64_t)sample * wetGain) >> 15)));
+                }
+            }
+        }
+        value[0] = next[0]; value[1] = next[1];
+    }
+    for (int c = 0; c < 2; ++c) {
+        ramWrite32(r, stateAddr + c * 4u, value[c]);
+        ramWrite32(r, stateAddr + 8u + c * 4u, target[c]);
+        ramWrite32(r, stateAddr + 16u + c * 4u, rate[c]);
+    }
+    ramWrite32(r, stateAddr + 24u, dry); ramWrite32(r, stateAddr + 28u, wet);
+}
+
+void mixer(int32_t gain, uint32_t from, uint32_t to) {
+    for (uint32_t i = 0; i < alignUp(g_au.count, 32); i += 2)
+        dmemWrite(to + i, clamp16(dmemRead(to + i) + ((dmemRead(from + i) * gain) >> 15)));
+}
+
+// Intercala dos canales mono en la salida estereo; `count` son los bytes de cada canal
+void interleave(uint32_t left, uint32_t right) {
+    for (uint32_t i = 0; i < alignUp(g_au.count, 4) / 2; ++i) {
+        const int16_t l = dmemRead(left + i * 2u), rr = dmemRead(right + i * 2u);
+        dmemWrite(g_au.out + i * 4u, l);
+        dmemWrite(g_au.out + i * 4u + 2u, rr);
+    }
+}
+
+// Filtro de polos (reverberacion de algunos juegos) con el libro cargado
+void poleFilter(uint8_t* r, uint32_t flags, int32_t gain, uint32_t stateAddr) {
+    const int16_t* book1 = g_au.book;
+    const int16_t* book2 = g_au.book + 8;
+    int32_t previous2 = 0, previous1 = 0;
+    if (!(flags & A_INIT)) { previous2 = ramRead16(r, stateAddr + 4u); previous1 = ramRead16(r, stateAddr + 6u); }
+    for (uint32_t done = 0; done < alignUp(g_au.count, 16); done += 16) {
+        int32_t frame[8], scaled[8];
+        for (int i = 0; i < 8; ++i) { frame[i] = dmemRead(g_au.in + done + i * 2u); scaled[i] = (frame[i] * gain) >> 14; }
+        int16_t result[8];
+        for (int i = 0; i < 8; ++i) {
+            int64_t acc = (int64_t)frame[i] * gain + (int64_t)book1[i] * previous2 + (int64_t)book2[i] * previous1;
+            for (int k = 0; k < i; ++k) acc += (int64_t)book2[i - 1 - k] * scaled[k];
+            result[i] = clamp16(acc >> 14);
+        }
+        previous2 = result[6]; previous1 = result[7];
+        for (int i = 0; i < 8; ++i) dmemWrite(g_au.out + done + i * 2u, result[i]);
+    }
+    ramWrite16(r, stateAddr + 4u, (int16_t)previous2); ramWrite16(r, stateAddr + 6u, (int16_t)previous1);
+}
+
+// ---- Salida: anillo sin bloqueos (un productor, un consumidor) y AAudio ----------------------
+constexpr uint32_t kRingFrames = 1u << 14;     // ~0,5 s a 32 kHz
+constexpr uint32_t kCushionFrames = 1024;      // colchon que no se le cuenta al juego (~32 ms)
+uint32_t g_ring[kRingFrames];                  // trama = izquierdo (bajo) | derecho (alto)
+std::atomic<uint32_t> g_head{ 0 }, g_tail{ 0 };
+std::atomic<uint32_t> g_rate{ 32000 }, g_deviceRate{ 0 }, g_peak{ 0 };
+std::atomic<uint64_t> g_framesIn{ 0 }, g_framesOut{ 0 }, g_silent{ 0 }, g_dropped{ 0 };
+std::atomic<bool> g_restart{ false }, g_paused{ false };
+std::mutex g_streamMutex;
+AAudioStream* g_stream = nullptr;
+uint32_t g_streamRate = 0;
+uint64_t g_retryAt = 0;
+
+aaudio_data_callback_result_t dataCallback(AAudioStream*, void*, void* audio, int32_t frames) {
+    static double s_phase = 0.0;   // solo este hilo
+    static bool s_started = false;
+    auto* out = static_cast<uint32_t*>(audio);
+    const uint32_t device = g_deviceRate.load(std::memory_order_relaxed);
+    const double step = device ? (double)g_rate.load(std::memory_order_relaxed) / device : 1.0;
+    uint32_t tail = g_tail.load(std::memory_order_relaxed);
+    const uint32_t head = g_head.load(std::memory_order_acquire);
+    if (!s_started && head - tail >= kCushionFrames) s_started = true;
+    int32_t i = 0;
+    for (; i < frames && s_started && head != tail; ++i) {
+        out[i] = g_ring[tail & (kRingFrames - 1)];
+        s_phase += step;
+        while (s_phase >= 1.0 && tail != head) { s_phase -= 1.0; ++tail; }
+    }
+    g_tail.store(tail, std::memory_order_release);
+    g_framesOut.fetch_add((uint64_t)i, std::memory_order_relaxed);
+    if (i < frames) {
+        std::memset(out + i, 0, (size_t)(frames - i) * 4);
+        g_silent.fetch_add((uint64_t)(frames - i), std::memory_order_relaxed);
+        s_started = false;  // volver a acumular el colchon
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+void errorCallback(AAudioStream*, void*, aaudio_result_t) { g_restart.store(true); }  // p. ej. cambio de auriculares
+
+uint64_t nowMs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+// Abre (o reabre) el flujo. Requiere g_streamMutex; nunca se llama desde un callback de AAudio.
+void ensureStreamLocked() {
+    const uint32_t rate = g_rate.load();
+    if (g_stream && !g_restart.load() && g_streamRate == rate) return;
+    if (nowMs() < g_retryAt) return;
+    if (g_stream) { AAudioStream_requestStop(g_stream); AAudioStream_close(g_stream); g_stream = nullptr; }
+    g_restart.store(false);
+    AAudioStreamBuilder* builder = nullptr;
+    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) { g_retryAt = nowMs() + 2000; return; }
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setChannelCount(builder, 2);
+    AAudioStreamBuilder_setSampleRate(builder, (int32_t)rate);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setDataCallback(builder, dataCallback, nullptr);
+    AAudioStreamBuilder_setErrorCallback(builder, errorCallback, nullptr);
+    const aaudio_result_t opened = AAudioStreamBuilder_openStream(builder, &g_stream);
+    AAudioStreamBuilder_delete(builder);
+    if (opened != AAUDIO_OK) {
+        AUD_LOGI("AAudio: no se pudo abrir el flujo (%s)", AAudio_convertResultToText(opened));
+        g_stream = nullptr; g_retryAt = nowMs() + 2000; return;
+    }
+    g_streamRate = rate;
+    g_deviceRate.store((uint32_t)AAudioStream_getSampleRate(g_stream));
+    const aaudio_result_t started = g_paused.load() ? AAUDIO_OK : AAudioStream_requestStart(g_stream);
+    AUD_LOGI("AAudio: flujo abierto a %u Hz (pedido %u Hz), inicio=%s", g_deviceRate.load(), rate, AAudio_convertResultToText(started));
+}
+
+}  // namespace
+
+void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
+    std::lock_guard<std::mutex> lock(g_taskMutex);
+    const uint32_t list = dataPtr & kRdramMask;
+    if (!rdram || !dataSize || dataSize > 0x20000u || list + dataSize > 0x00800000u) return;
+    ++g_tasks;
+    for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {
+        const uint32_t w0 = (uint32_t)ramRead32(rdram, list + off), w1 = (uint32_t)ramRead32(rdram, list + off + 4);
+        const uint32_t op = w0 >> 24, flags = (w0 >> 16) & 0xFFu;
+        ++g_commands;
+        switch (op) {
+            case 0x00: break;                                                              // A_SPNOOP
+            case 0x01: adpcm(rdram, flags, resolve(w1)); break;                            // A_ADPCM
+            case 0x02: clearBuffer(w0 & 0xFFFFu, w1 & 0xFFFFu); break;                     // A_CLEARBUFF
+            case 0x03: envMixer(rdram, flags, resolve(w1)); break;                         // A_ENVMIXER
+            case 0x04: loadBuffer(rdram, resolve(w1)); break;                              // A_LOADBUFF
+            case 0x05: resample(rdram, flags, w0 & 0xFFFFu, resolve(w1)); break;           // A_RESAMPLE
+            case 0x06: saveBuffer(rdram, resolve(w1)); break;                              // A_SAVEBUFF
+            case 0x07: g_au.segment[(w1 >> 24) & 0x0Fu] = w1 & 0x00FFFFFFu; break;         // A_SEGMENT
+            case 0x08:                                                                     // A_SETBUFF
+                if (flags & A_AUX) { g_au.dryRight = (uint16_t)w0; g_au.wetLeft = (uint16_t)(w1 >> 16); g_au.wetRight = (uint16_t)w1; }
+                else { g_au.in = (uint16_t)w0; g_au.out = (uint16_t)(w1 >> 16); g_au.count = (uint16_t)w1; }
+                break;
+            case 0x09:                                                                     // A_SETVOL
+                if (flags & A_AUX) { g_au.dry = (int16_t)w0; g_au.wet = (int16_t)w1; }
+                else {
+                    const int c = (flags & A_LEFT) ? 0 : 1;
+                    if (flags & A_VOL) g_au.volume[c] = (int16_t)w0;
+                    else { g_au.target[c] = (int16_t)w0; g_au.rate[c] = (int32_t)w1; }
+                }
+                break;
+            case 0x0A: dmemMove(w0 & 0xFFFFu, w1 >> 16, w1 & 0xFFFFu); break;              // A_DMEMMOVE
+            case 0x0B: {                                                                   // A_LOADADPCM
+                const uint32_t bytes = std::min<uint32_t>(w0 & 0xFFFFu, sizeof(g_au.book)), from = resolve(w1);
+                for (uint32_t i = 0; i < bytes / 2; ++i) g_au.book[i] = ramRead16(rdram, from + i * 2u);
+                break;
+            }
+            case 0x0C: mixer((int16_t)w0, w1 >> 16, w1 & 0xFFFFu); break;                  // A_MIXER
+            case 0x0D: interleave(w1 >> 16, w1 & 0xFFFFu); break;                          // A_INTERLEAVE
+            case 0x0E: poleFilter(rdram, flags, (int16_t)w0, resolve(w1)); break;          // A_POLEF
+            case 0x0F: g_au.loop = resolve(w1); break;                                     // A_SETLOOP
+            default:                                                                       // otro microcodigo de audio
+                if (g_unknown++ == 0) AUD_LOGI("Audio HLE: comando 0x%02X no pertenece a la ABI1; tarea omitida", op);
+                return;
+        }
+    }
+}
+
+void audio_out_set_rate(uint32_t hz) {
+    if (hz >= 4000 && hz <= 96000) g_rate.store(hz);
+}
+
+void audio_out_push(const uint8_t* rdram, uint32_t paddr, uint32_t bytes) {
+    const uint32_t start = paddr & kRdramMask;
+    if (!rdram || !bytes || bytes > 0x40000u || start + bytes > 0x00800000u) return;
+    { std::lock_guard<std::mutex> lock(g_streamMutex); ensureStreamLocked(); }
+    uint32_t head = g_head.load(std::memory_order_relaxed);
+    const uint32_t tail = g_tail.load(std::memory_order_acquire);
+    uint32_t peak = g_peak.load(std::memory_order_relaxed);
+    const uint32_t frames = bytes / 4;
+    uint32_t written = 0;
+    for (; written < frames && head - tail < kRingFrames; ++written, ++head) {
+        const int16_t l = ramRead16(rdram, start + written * 4u), rr = ramRead16(rdram, start + written * 4u + 2u);
+        g_ring[head & (kRingFrames - 1)] = (uint32_t)(uint16_t)l | ((uint32_t)(uint16_t)rr << 16);
+        peak = std::max<uint32_t>(peak, (uint32_t)std::max(l < 0 ? -(int)l : (int)l, rr < 0 ? -(int)rr : (int)rr));
+    }
+    g_head.store(head, std::memory_order_release);
+    g_peak.store(peak, std::memory_order_relaxed);
+    g_framesIn += written;
+    g_dropped += frames - written;
+}
+
+// Como el registro AI_LEN: el juego lo usa para decidir cuantas muestras generar, asi se ajusta al altavoz
+uint32_t audio_out_pending_bytes(void) {
+    const uint32_t queued = g_head.load(std::memory_order_acquire) - g_tail.load(std::memory_order_acquire);
+    return queued > kCushionFrames ? std::min<uint32_t>((queued - kCushionFrames) * 4u, 0x3FFF8u) : 0u;
+}
+
+void audio_out_set_paused(bool paused) {
+    std::lock_guard<std::mutex> lock(g_streamMutex);
+    g_paused.store(paused);
+    if (!g_stream) return;
+    if (paused) AAudioStream_requestPause(g_stream);
+    else {  // lo acumulado en segundo plano sonaria con retraso: se descarta (el consumidor esta detenido)
+        g_tail.store(g_head.load(std::memory_order_acquire), std::memory_order_release);
+        AAudioStream_requestStart(g_stream);
+    }
+}
+
+void audio_hle_take_perf(AudioPerf* out) {
+    out->tasks = g_tasks.exchange(0); out->commands = g_commands.exchange(0); out->unknownCommands = g_unknown.load();
+    out->framesIn = g_framesIn.exchange(0); out->framesOut = g_framesOut.exchange(0);
+    out->silentFrames = g_silent.exchange(0); out->droppedFrames = g_dropped.exchange(0);
+    out->peak = g_peak.exchange(0); out->rate = g_rate.load(); out->deviceRate = g_deviceRate.load();
+}

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <regex>
 #include <vector>
 
 namespace
@@ -98,9 +99,9 @@ namespace
         return true;
     }
 
-    // ---- Funciones TLB de libultra -------------------------------------------------------------
-    // Usan cop0 y N64Recomp no las traduce: se reconocen por sus instrucciones en la ROM (en cualquier juego)
-    // y su stub llama a la TLB del runtime.
+    // ---- Funciones de hardware de libultra ------------------------------------------------------
+    // No se recompilan (TLB: usan cop0; frecuencia de audio: toca registros): se reconocen por sus
+    // instrucciones en la ROM (en cualquier juego) y su stub llama al runtime.
     struct RomSection { uint32_t rom = 0, vram = 0, size = 0; };
 
     std::vector<RomSection> readRomSections(const std::filesystem::path& symbols)
@@ -121,7 +122,7 @@ namespace
     }
 
     // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
-    const char* tlbHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom)
+    const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom)
     {
         if (fname.size() < 13) return nullptr;
         const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + fname.size() - 8, nullptr, 16));
@@ -130,8 +131,9 @@ namespace
             if (vram >= s.vram && vram - s.vram < s.size) { start = static_cast<size_t>(s.rom) + (vram - s.vram); break; }
         if (start == 0) return nullptr;
 
-        bool writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false;
-        for (size_t off = start; off + 4 <= rom.size() && off < start + 64 * 4; off += 4)
+        bool writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false, dacRate = false;
+        uint32_t aiRegisters = 0;  // registros que contienen la base de la interfaz de audio (0xA4500000)
+        for (size_t off = start; off + 4 <= rom.size() && off < start + 128 * 4; off += 4)
         {
             const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
                                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
@@ -145,15 +147,35 @@ namespace
                 if (reg == 0 && rt == 4) indexFromA0 = true;
             }
             else if (op == 0x23 && ((insn >> 21) & 0x1Fu) == 29 && (insn & 0xFFFFu) == 0x10) stackArg = true;
+            else if (op == 0x0F && (insn & 0xFFFFu) == 0xA450u) aiRegisters |= 1u << rt;   // lui reg, 0xA450
+            else if (op == 0x2B && (aiRegisters & (1u << ((insn >> 21) & 0x1Fu))) && (insn & 0xFFFFu) == 0x10) dacRate = true;
             else if ((op == 0x05 || op == 0x15) && (insn & 0x8000u)) loops = true;     // bne / bnel hacia atras
             if (insn == 0x03E00008u) break;
         }
+        if (dacRate) return "n64_os_ai_set_frequency";
         if (probes) return "n64_os_probe_tlb";
         if (!writes) return nullptr;
         if (pageMask && stackArg) return "n64_os_map_tlb";
         if (loops) return "n64_os_unmap_tlb_all";
         if (indexFromA0 && !pageMask) return "n64_os_unmap_tlb";
         return nullptr;  // p. ej. osMapTLBRdb: solo depuracion
+    }
+
+    // Reconoce por su codigo (libultra compilada con IDO) las dos funciones que registran colas de eventos
+    const char* libultraEventHook(const std::string& body)
+    {
+        if (body.size() > 6000 || body.find("addiu       $sp, $sp, -0x28") == std::string::npos ||
+            body.find("sw          $a2, 0x30($sp)") == std::string::npos || body.find("$a3") != std::string::npos ||
+            body.find("break       7") != std::string::npos || body.find("n64_on_os_") != std::string::npos)
+            return nullptr;
+        auto has = [&body](const char* pattern) { return std::regex_search(body, std::regex(pattern)); };
+        // osSetEventMesg: indexa la tabla de eventos (evento * 8) y guarda cola y mensaje
+        if (has(R"(sll\s+\$t\d, \$t\d, 3\n)") && has(R"(sw\s+\$t\d, 0x0\(\$t\d\))") && has(R"(sw\s+\$t\d, 0x4\(\$t\d\))"))
+            return "n64_on_os_set_event_mesg";
+        // osViSetEvent: guarda cola (0x10), mensaje (0x14) y periodo (0x2) en el contexto de video siguiente
+        if (has(R"(sw\s+\$t\d, 0x10\(\$t\d\))") && has(R"(sw\s+\$t\d, 0x14\(\$t\d\))") && has(R"(sh\s+\$t\d, 0x2\(\$t\d\))"))
+            return "n64_on_os_vi_set_event";
+        return nullptr;
     }
 
     std::string sanitizeIdentifier(const std::string& input)
@@ -590,9 +612,10 @@ copiedCount++;
                     // send_display_list: spTask->state = 0 y envia MESG_START_GFX_SPTASK (0x67)
                     if (body.find("(0X48)), (0)") != std::string::npos &&
                         body.find("addiu       $a1, $zero, 0x67") != std::string::npos &&
-                        body.find("n64_os_sp_task_start_go") == std::string::npos)
+                        body.find("n64_os_sp_task_start_go") == std::string::npos &&
+                        body.find("n64_on_send_display_list") == std::string::npos)
                     {
-                        std::string hook = "\n    n64_os_sp_task_start_go(rdram, ctx);";
+                        std::string hook = "\n    n64_on_send_display_list(rdram, ctx);";
                         fullC.insert(bodyStart + 1, hook);
                         bodyEnd += hook.size();
                         modifiedOs = true;
@@ -603,6 +626,15 @@ copiedCount++;
                              body.find("n64_on_os_start_thread") == std::string::npos)
                     {
                         std::string hook = "\n    n64_on_os_start_thread(rdram, (uint32_t)ctx->r4);";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    // osSetEventMesg / osViSetEvent: el runtime necesita saber a que cola avisar en cada
+                    // interrupcion. La funcion original sigue ejecutandose.
+                    if (const char* hookName = libultraEventHook(body))
+                    {
+                        const std::string hook = std::string("\n    ") + hookName + "(rdram, ctx);";
                         fullC.insert(bodyStart + 1, hook);
                         bodyEnd += hook.size();
                         modifiedOs = true;
@@ -646,11 +678,11 @@ copiedCount++;
         const std::vector<RomSection> romSections = readRomSections(std::filesystem::path(recompOutputDir) / "symbols.toml");
         std::ifstream romIn(std::filesystem::path(recompOutputDir) / "normalized.z64", std::ios::binary);
         const std::vector<uint8_t> romBytes((std::istreambuf_iterator<char>(romIn)), std::istreambuf_iterator<char>());
-        // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones TLB
+        // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones de hardware reconocidas
         auto stubBody = [&](const std::string& fname) -> std::string {
-            if (const char* hook = tlbHookFor(fname, romSections, romBytes))
+            if (const char* hook = hardwareHookFor(fname, romSections, romBytes))
             {
-                logs.push_back("TLB: " + fname + " -> " + hook);
+                logs.push_back("Hardware HLE: " + fname + " -> " + hook);
                 return std::string("{ ") + hook + "(rdram, ctx); }";
             }
             return "{ (void)rdram; ctx->r2 = 0; }";

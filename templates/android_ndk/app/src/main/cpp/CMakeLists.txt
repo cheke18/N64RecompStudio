@@ -14,6 +14,7 @@ file(GLOB RECOMP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/recomp/*.c")
 add_library(n64recomp_port SHARED
     main.cpp
     rcp_hle.cpp
+    audio_hle.cpp
     ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c
     ${RECOMP_SOURCES}
 )
@@ -39,6 +40,7 @@ target_link_libraries(n64recomp_port
     log
     EGL
     GLESv3
+    aaudio
 )
 
 

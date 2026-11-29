@@ -1,4 +1,7 @@
 #include "rcp_hle.h"
+#include "audio_hle.h"
+#include <cstdio>
+#include <string>
 #include <unistd.h>
 #include <android/log.h>
 #include <android/asset_manager.h>
@@ -21,8 +24,6 @@ static thread_local uint32_t tl_threadId = 0;
 #include <chrono>
 static auto g_bootTime = std::chrono::steady_clock::now();
 static std::atomic<uint32_t> g_miIntr{ 0 };
-static std::atomic<uint32_t> g_viEventQueue{ 0 };
-static std::atomic<uint32_t> g_viEventMsg{ 0 };
 static std::atomic<uint32_t> g_miMask{ 0 };
 static std::atomic<uint32_t> g_spTasks{ 0 };
 
@@ -139,7 +140,7 @@ static std::multiset<uint32_t> g_waitingQueues; // colas con un hilo bloqueado a
 static uint64_t perfNowNs() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-struct WaitPerf { uint32_t waits = 0, forced = 0, pending = 0; uint64_t ns = 0; };
+struct WaitPerf { uint32_t waits = 0, pending = 0; uint64_t ns = 0; };
 static std::map<uint64_t, WaitPerf> g_waitPerf;  // (hilo << 32) | cola; protegido por g_mqMutex
 struct RenderPerf { uint64_t blitNs = 0, rcpNs = 0, hudNs = 0, swapNs = 0, idleNs = 0; uint32_t frames = 0; };
 static RenderPerf g_renderPerf;  // solo el hilo de render
@@ -150,11 +151,21 @@ static std::condition_variable g_mqCv;  // se avisa al encolar un mensaje y en c
 static uint32_t g_vblankTick = 0;       // protegido por g_mqMutex
 // Una cola atendida por pulsos periodicos guarda, como en la consola, el evento que llego mientras nadie
 // esperaba: la siguiente espera lo recibe sin aguardar otro VBlank. Protegido por g_mqMutex.
-struct QueueHistory { uint32_t tick = 0; bool periodic = false, pulsed = false; };
+struct QueueHistory { uint32_t tick = 0; bool periodic = false, pulsed = false; uint64_t sentNs = 0; };  // sentNs: ultimo mensaje real
 static std::map<uint32_t, QueueHistory> g_queueHistory;
 static std::atomic<bool> g_padDirty{ true };  // el mando cambio: redibujar sin esperar un cuadro del juego
 
 static std::vector<uint8_t> g_romCopy;
+
+// ---- Eventos de libultra ---------------------------------------------------------------------
+// El exportador avisa de cada osSetEventMesg / osViSetEvent: el runtime envia esos mensajes como lo harian
+// las interrupciones, y el planificador propio del juego (graficos, audio) funciona sin trucos por juego.
+enum { OS_EVENT_SP = 4, OS_EVENT_SI = 5, OS_EVENT_AI = 6, OS_EVENT_PI = 8, OS_EVENT_DP = 9, OS_EVENT_COUNT = 16 };
+struct OsEvent { uint32_t mq = 0, msg = 0; };
+static OsEvent g_osEvents[OS_EVENT_COUNT], g_viEvent;  // protegidos por g_mqMutex
+static uint32_t g_viRetrace = 1;
+static std::atomic<bool> g_nativeEvents{ false };      // el juego registro VI y SP
+static void postOsEvent(uint8_t* rdram, int event);
 extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx);
 static void pulseOsEventQueues(uint8_t* rdram, bool vblank);
 static uint32_t g_loadedSpTaskAddr = 0;
@@ -171,36 +182,31 @@ extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
     }
 }
 
+// Ejecuta la tarea cuya cabecera esta en DMEM (0xFC0) y avisa como las interrupciones SP y DP
+static void runRspTask(uint8_t* rdram) {
+    const uint32_t type = rcp_hle_read_dmem(0xFC0u);
+    const uint32_t count = ++g_spTasks;
+    if (type == 1u) rcp_hle_submit_task(rdram, 0x00800000u);                                            // M_GFXTASK
+    else if (type == 2u) audio_hle_run_task(rdram, rcp_hle_read_dmem(0xFF0u), rcp_hle_read_dmem(0xFF4u));  // M_AUDTASK
+    if (count <= 12 || count % 600 == 0) LOGI("Tarea RSP #%u: tipo=%u datos=0x%08X bytes=%u", count, type, rcp_hle_read_dmem(0xFF0u), rcp_hle_read_dmem(0xFF4u));
+    g_miIntr.fetch_or(0x01u);
+    postOsEvent(rdram, OS_EVENT_SP);
+    if (type == 1u) { g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP); }
+}
+
 extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
-    static int s_dbgSp = 0;
-    if (++s_dbgSp <= 10) {
-        uint32_t ta = (uint32_t)ctx->r4;
-        uint32_t w0 = (ta >= 0x80000400u && ta < 0x80800000u) ? (uint32_t)n64_mem_read32(rdram, ta) : 0u;
-        uint32_t dp = (ta >= 0x80000400u && ta < 0x80800000u) ? (uint32_t)n64_mem_read32(rdram, ta + 0x30u) : 0u;
-        LOGI("DBG_SPTASK #%d: r4=0x%08X w0=0x%08X data_ptr=0x%08X", s_dbgSp, ta, w0, dp);
-    }
     const uint32_t a0 = (uint32_t)ctx->r4;  // r4 llega extendido en signo a 64 bits
-    uint32_t taskVaddr = (a0 >= 0x80000400u && a0 < 0x80800000u) ? a0 : g_loadedSpTaskAddr;
+    const uint32_t taskVaddr = (a0 >= 0x80000400u && a0 < 0x80800000u) ? a0 : g_loadedSpTaskAddr;
+    if (taskVaddr >= 0x80000400u && taskVaddr + 0x40u < 0x80800000u)
+        for (uint32_t i = 0; i < 0x40u; i += 4u)
+            rcp_hle_write_dmem(0x04000FC0u + i, (uint32_t)n64_mem_read32(rdram, (uint64_t)(taskVaddr + i)));
+    runRspTask(rdram);
+    if (!g_nativeEvents.load()) pulseOsEventQueues(rdram, false);
+}
 
-    uint32_t taskType = 0;
-    if (taskVaddr >= 0x80000400u && taskVaddr + 0x40u < 0x80800000u) {
-        taskType = (uint32_t)n64_mem_read32(rdram, (uint64_t)taskVaddr);
-        for (uint32_t i = 0; i < 0x40u; i += 4u) {
-            uint32_t w = (uint32_t)n64_mem_read32(rdram, (uint64_t)(taskVaddr + i));
-            rcp_hle_write_dmem(0x04000FC0u + i, w);
-        }
-    }
-
-    uint32_t t = ++g_spTasks;
-    if (taskType == 1u) {
-        rcp_hle_submit_task(rdram, 0x00800000u);
-    }
-    if (t <= 15 || (t % 60 == 0)) {
-        LOGI("osSpTaskStartGo #%u: task=0x%08X type=%u draws=%u",
-             t, taskVaddr, taskType, rcp_hle_get_draw_calls());
-    }
-    g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x66u); }
-    pulseOsEventQueues(rdram, false);
+// Gancho en la funcion del juego que envia la display list: solo la ejecuta si su planificador no recibe eventos
+extern "C" void n64_on_send_display_list(uint8_t* rdram, recomp_context* ctx) {
+    if (!g_nativeEvents.load()) n64_os_sp_task_start_go(rdram, ctx);
 }
 
 // ---- Mando (HLE de libultra: osContInit / osContStartReadData / osContGetReadData) ----
@@ -249,6 +255,116 @@ extern "C" void n64_os_cont_get_read_data(uint8_t* rdram, recomp_context* ctx) {
     s_lastButtons = buttons; s_lastZone = zone;
 }
 
+// ---- Guardado persistente: EEPROM (4/16 Kbit) y SRAM en internalDataPath ---------------------
+struct SaveStore { const char* name; std::vector<uint8_t> data; bool dirty; };
+static std::mutex g_saveMutex;
+static SaveStore g_eeprom{ "eeprom.bin", std::vector<uint8_t>(2048, 0xFF), false };
+static SaveStore g_sram{ "sram.bin", std::vector<uint8_t>(0x20000, 0x00), false };
+static std::string g_saveDir;
+static bool g_eeprom16k = false;
+
+static void loadSaves(const char* dir) {
+    std::lock_guard<std::mutex> lk(g_saveMutex);
+    g_saveDir = dir ? dir : "";
+    // Juegos conocidos con EEPROM de 16 Kbit; el resto se declara de 4 Kbit (se guardan 2 KB en ambos casos)
+    static const char* const k16k[] = { "NB7", "NDO", "NFU", "NPD", "NMV", "NMX" };
+    for (const char* id : k16k)
+        if (g_romCopy.size() > 0x3E && std::memcmp(g_romCopy.data() + 0x3B, id, 3) == 0) g_eeprom16k = true;
+    for (SaveStore* store : { &g_eeprom, &g_sram }) {
+        const std::string path = g_saveDir + "/" + store->name;
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            const size_t read = std::fread(store->data.data(), 1, store->data.size(), f);
+            std::fclose(f);
+            LOGI("Guardado cargado: %s (%zu bytes)", path.c_str(), read);
+        }
+    }
+}
+
+// Escribe lo modificado en un archivo temporal y lo renombra: un cierre a medias no corrompe la partida
+static void flushSaves() {
+    std::lock_guard<std::mutex> lk(g_saveMutex);
+    if (g_saveDir.empty()) return;
+    for (SaveStore* store : { &g_eeprom, &g_sram }) {
+        if (!store->dirty) continue;
+        const std::string path = g_saveDir + "/" + store->name, temp = path + ".tmp";
+        FILE* f = std::fopen(temp.c_str(), "wb");
+        if (!f) { LOGE("Guardado: no se pudo crear %s", temp.c_str()); continue; }
+        bool ok = std::fwrite(store->data.data(), 1, store->data.size(), f) == store->data.size();
+        ok = std::fflush(f) == 0 && fsync(fileno(f)) == 0 && ok;
+        std::fclose(f);
+        if (ok && std::rename(temp.c_str(), path.c_str()) == 0) { store->dirty = false; LOGI("Guardado escrito: %s", path.c_str()); }
+        else LOGE("Guardado: fallo al escribir %s", path.c_str());
+    }
+}
+
+static bool isSramAddress(uint32_t device) { return device >= 0x08000000u && device < 0x08100000u; }
+
+static void sramTransfer(uint8_t* rdram, bool toRdram, uint32_t device, uint32_t dram, uint32_t bytes) {
+    std::lock_guard<std::mutex> lk(g_saveMutex);
+    uint32_t offset = device - 0x08000000u;
+    if (offset >= 0x40000u) offset = (offset >> 18) * 0x8000u + (offset & 0x7FFFu);  // juegos con bancos de 32 KB
+    for (uint32_t i = 0; i < bytes && offset + i < g_sram.data.size() && dram + i < 0x00800000u; ++i) {
+        if (toRdram) rdram[(dram + i) ^ 3u] = g_sram.data[offset + i];
+        else if (g_sram.data[offset + i] != rdram[(dram + i) ^ 3u]) { g_sram.data[offset + i] = rdram[(dram + i) ^ 3u]; g_sram.dirty = true; }
+    }
+    static int s_logs = 0;
+    if (s_logs < 12) { ++s_logs; LOGI("SRAM %s: 0x%08X %u bytes", toRdram ? "lectura" : "escritura", device, bytes); }
+}
+
+// PIF: ejecuta los comandos joybus que libultra deja en su RAM (mandos y EEPROM)
+static uint8_t g_pifRam[64];
+
+static bool joybusCommand(int channel, const uint8_t* cmd, int tx, uint8_t* res, int rx) {
+    if (tx < 1) return false;
+    if (channel == 0) {  // mando en el puerto 1
+        if (cmd[0] == 0x00 || cmd[0] == 0xFF) { if (rx >= 3) { res[0] = 0x05; res[1] = 0x00; res[2] = 0x02; } return true; }
+        if (cmd[0] == 0x01 && rx >= 4) {
+            const uint16_t buttons = (uint16_t)(g_pad1.buttons.load() | g_pad1.latched.exchange(0));
+            res[0] = (uint8_t)(buttons >> 8); res[1] = (uint8_t)buttons; res[2] = (uint8_t)g_pad1.stickX.load(); res[3] = (uint8_t)g_pad1.stickY.load();
+            return true;
+        }
+        return false;
+    }
+    if (channel != 4) return false;  // puertos 2-4 vacios
+    std::lock_guard<std::mutex> lk(g_saveMutex);
+    static int s_logs = 0;
+    if (cmd[0] == 0x00 || cmd[0] == 0xFF) {  // estado: tipo de EEPROM
+        if (rx >= 3) { res[0] = 0x00; res[1] = g_eeprom16k ? 0xC0 : 0x80; res[2] = 0x00; }
+        if (s_logs < 40) { ++s_logs; LOGI("EEPROM estado: %s", g_eeprom16k ? "16 Kbit" : "4 Kbit"); }
+        return true;
+    }
+    if (tx < 2) return false;
+    const size_t offset = (size_t)cmd[1] * 8u;
+    if (cmd[0] == 0x04 && rx >= 8) {
+        std::memcpy(res, g_eeprom.data.data() + offset, 8);
+        if (s_logs < 40) { ++s_logs; LOGI("EEPROM lectura: bloque %u", cmd[1]); }
+        return true;
+    }
+    if (cmd[0] == 0x05 && tx >= 10) {
+        if (std::memcmp(g_eeprom.data.data() + offset, cmd + 2, 8) != 0) { std::memcpy(g_eeprom.data.data() + offset, cmd + 2, 8); g_eeprom.dirty = true; }
+        if (rx >= 1) res[0] = 0x00;
+        static int s_writes = 0;
+        if (s_writes < 40) { ++s_writes; LOGI("EEPROM escritura: bloque %u", cmd[1]); }
+        return true;
+    }
+    return false;
+}
+
+static void pifRunCommands() {
+    int channel = 0;
+    for (int i = 0; i < 63;) {
+        const uint8_t t = g_pifRam[i];
+        if (t == 0xFE) break;
+        if (t == 0x00) { ++channel; ++i; continue; }
+        if (t == 0xFF || t == 0xFD) { ++i; continue; }
+        const int tx = t & 0x3F, rx = g_pifRam[i + 1] & 0x3F;
+        if (i + 2 + tx + rx > 64) break;
+        if (!joybusCommand(channel, g_pifRam + i + 2, tx, g_pifRam + i + 2 + tx, rx)) g_pifRam[i + 1] |= 0x80;  // sin respuesta
+        i += 2 + tx + rx;
+        ++channel;
+    }
+}
+
 extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
     uint32_t mb      = (uint32_t)ctx->r4;
     int32_t  dir     = (int32_t)ctx->r6;
@@ -257,7 +373,10 @@ extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
     uint32_t nbytes  = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x14u));
     uint32_t mq      = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x18u));
 
-    if (dir == 0 && nbytes > 0 && nbytes <= 0x800000u && vAddr >= 0x80000000u && vAddr < 0x80800000u && !g_romCopy.empty()) {
+    const uint32_t device = devAddr & 0x1FFFFFFFu;
+    if (isSramAddress(device) && nbytes > 0 && nbytes <= 0x20000u && vAddr >= 0x80000000u && vAddr < 0x80800000u) {
+        sramTransfer(rdram, dir == 0, device, vAddr & 0x007FFFFFu, nbytes);
+    } else if (dir == 0 && nbytes > 0 && nbytes <= 0x800000u && vAddr >= 0x80000000u && vAddr < 0x80800000u && !g_romCopy.empty()) {
         uint32_t dramOff = vAddr & 0x007FFFFFu;
         uint32_t romOff  = devAddr & 0x0FFFFFFFu;
         for (uint32_t i = 0; i < nbytes; ++i) {
@@ -305,9 +424,43 @@ extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
     {
         std::lock_guard<std::mutex> lk(g_mqMutex);
         ctx->r2 = enqueueMesgLocked(rdram, mq, msg);
-        if (ctx->r2 == 0) g_queueHistory[mq].pulsed = false;
+        if (ctx->r2 == 0) { QueueHistory& h = g_queueHistory[mq]; h.pulsed = false; h.sentNs = perfNowNs(); }
     }
     g_mqCv.notify_all();
+}
+
+static bool postEventLocked(uint8_t* rdram, const OsEvent& ev) {
+    if (ev.mq < 0x80000400u || ev.mq >= 0x80800000u || enqueueMesgLocked(rdram, ev.mq, ev.msg) != 0) return false;
+    QueueHistory& h = g_queueHistory[ev.mq]; h.pulsed = false; h.sentNs = perfNowNs();
+    return true;
+}
+
+static void postOsEvent(uint8_t* rdram, int event) {
+    bool sent;
+    { std::lock_guard<std::mutex> lk(g_mqMutex); sent = postEventLocked(rdram, g_osEvents[event]); }
+    if (sent) g_mqCv.notify_all();
+}
+
+static void updateNativeEventsLocked() {
+    const bool native = g_viEvent.mq != 0 && g_osEvents[OS_EVENT_SP].mq != 0;
+    if (native && !g_nativeEvents.exchange(true)) LOGI("Eventos libultra activos: VI -> 0x%08X, SP -> 0x%08X", g_viEvent.mq, g_osEvents[OS_EVENT_SP].mq);
+}
+
+extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) {  // (evento, cola, mensaje)
+    (void)rdram;
+    const uint32_t event = (uint32_t)ctx->r4;
+    if (event >= OS_EVENT_COUNT) return;
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    g_osEvents[event] = { (uint32_t)ctx->r5, (uint32_t)ctx->r6 };
+    updateNativeEventsLocked();
+}
+
+extern "C" void n64_on_os_vi_set_event(uint8_t* rdram, recomp_context* ctx) {  // (cola, mensaje, cada cuantos VBlank)
+    (void)rdram;
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    g_viEvent = { (uint32_t)ctx->r4, (uint32_t)ctx->r5 };
+    g_viRetrace = std::max(1u, (uint32_t)ctx->r6 & 0xFFFFu);
+    updateNativeEventsLocked();
 }
 
 extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
@@ -326,17 +479,16 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     }
     // Una cola puede vivir en la pila: solo es valido escribir en ella mientras su duenio espera
     struct WaitScope {
-        uint32_t q; bool on; bool forced = false, pending = false; uint64_t t0 = 0;
+        uint32_t q; bool on; bool pending = false; uint64_t t0 = 0;
         WaitScope(uint32_t queue, bool active) : q(queue), on(active) { if (on) { t0 = perfNowNs(); std::lock_guard<std::mutex> lk(g_mqMutex); g_waitingQueues.insert(q); } }
         ~WaitScope() {
             if (!on) return;
             std::lock_guard<std::mutex> lk(g_mqMutex);
             auto it = g_waitingQueues.find(q); if (it != g_waitingQueues.end()) g_waitingQueues.erase(it);
-            WaitPerf& p = g_waitPerf[((uint64_t)tl_threadId << 32) | q]; ++p.waits; p.forced += forced; p.pending += pending; p.ns += perfNowNs() - t0;
+            WaitPerf& p = g_waitPerf[((uint64_t)tl_threadId << 32) | q]; ++p.waits; p.pending += pending; p.ns += perfNowNs() - t0;
         }
     } waitScope(mq, flag == 1);
 
-    const bool special = mq == 0x8033B010u || mq == 0x8033B028u || mq == 0x8033AE08u || mq == 0x8033B140u;
     const uint64_t start = perfNowNs();
     std::unique_lock<std::mutex> lk(g_mqMutex);  // se libera antes de que se destruya waitScope
     for (;;) {
@@ -369,14 +521,6 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             return;
         }
         const uint64_t waited = perfNowNs() - start;
-        if (special && waited >= 18000000ull) {
-            uint32_t ev = (mq == 0x8033B140u) ? 0u : (mq == 0x8033B010u) ? 2u : ((mq == 0x8033B028u) ? 1u : 0x66u);  // solo vblank: 0x68 es MESG_NMI_REQUEST (boton reset)
-            if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, ev);
-            g_queueHistory[mq] = { g_vblankTick, true, true };
-            ctx->r2 = 0;
-            waitScope.forced = true;
-            return;
-        }
         if (waited >= 5000000000ull) break;
         g_mqCv.wait_for(lk, std::chrono::milliseconds(4));  // el plazo cubre escrituras que no pasan por send
     }
@@ -388,11 +532,17 @@ static void pulseOsEventQueues(uint8_t* rdram, bool vblank) {
     {
         std::lock_guard<std::mutex> lk(g_mqMutex);
         if (vblank) ++g_vblankTick;
-        for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it))
+        const uint64_t now = perfNowNs();
+        for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it)) {
+            const auto h = g_queueHistory.find(*it);
+            if (h != g_queueHistory.end() && h->second.sentNs && now - h->second.sentNs < 500000000ull) continue;  // tiene remitente real
             if (n64_mem_read32(rdram, (uint64_t)(*it + 0x08u)) <= 0 && enqueueMesgLocked(rdram, *it, 0) == 0) g_queueHistory[*it].pulsed = true;
+        }
     }
     g_mqCv.notify_all();
 }
+
+static void flushSaves();
 
 // Reloj de VBlank independiente del dibujado: 60 Hz sobre un calendario fijo
 static void vblankThreadMain() {
@@ -404,7 +554,14 @@ static void vblankThreadMain() {
         if (next + period * 4 < now) next = now;  // tras una pausa larga no soltar una rafaga
         std::this_thread::sleep_until(next);
         g_miIntr.fetch_or(0x08u);
-        pulseOsEventQueues(g_rdram, true);
+        static uint32_t s_retrace = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mqMutex);
+            if (++s_retrace >= g_viRetrace) { s_retrace = 0; postEventLocked(g_rdram, g_viEvent); }
+        }
+        pulseOsEventQueues(g_rdram, true);  // avisa tambien a quien espera (colas sin remitente, p. ej. temporizadores)
+        static uint32_t s_flush = 0;
+        if (++s_flush >= 30) { s_flush = 0; flushSaves(); }
     }
 }
 extern "C" void n64_on_os_start_thread(uint8_t* rdram, uint32_t tAddr) {
@@ -505,6 +662,21 @@ extern "C" void n64_mmio_init(const uint8_t* romData, size_t romSize, uint8_t* r
     if (romData && romSize > 0) g_romCopy.assign(romData, romData + romSize);
 }
 
+// Reloj de video (NTSC o PAL segun el pais de la ROM), del que sale la frecuencia de audio
+static uint32_t videoClock() {
+    const bool pal = g_romCopy.size() > 0x3E && g_romCopy[0x3E] != 0 && std::strchr("DFIPSUXY", g_romCopy[0x3E]) != nullptr;
+    return pal ? 49656530u : 48681812u;
+}
+static void setAudioRate(uint32_t hz) { audio_out_set_rate(hz); LOGI("AI: frecuencia %u Hz", hz); }
+
+extern "C" void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx) {  // (Hz) -> frecuencia real
+    (void)rdram;
+    const uint32_t wanted = std::max(1u, (uint32_t)ctx->r4);
+    const uint32_t divider = std::max(1u, (videoClock() + wanted / 2) / wanted);
+    setAudioRate(videoClock() / divider);
+    ctx->r2 = (int32_t)(videoClock() / divider);
+}
+
 extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     g_lastMmioRead = paddr;
     g_mmioOps++;
@@ -518,7 +690,8 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     if (paddr == 0x0430000Cu) return g_miMask.load();
     if (paddr >= 0x04000000u && paddr < 0x04001000u) return rcp_hle_read_dmem(paddr);
     if (paddr == 0x04040010u) return 0x0001; // SP_STATUS_HALT (tarea RCP lista)
-    if (paddr == 0x0410000Cu || paddr == 0x04600010u || paddr == 0x04800018u) return 0;
+    if (paddr == 0x04500004u) return audio_out_pending_bytes();  // AI_LEN
+    if (paddr == 0x0410000Cu || paddr == 0x0450000Cu || paddr == 0x04600010u || paddr == 0x04800018u) return 0;
     if (paddr >= 0x10000000u && paddr < 0x1FC00000u) {
         uint32_t romOff = paddr - 0x10000000u;
         if (romOff + 4 <= g_romCopy.size()) return readBE32(g_romCopy.data() + romOff);
@@ -536,6 +709,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     if (paddr == 0x04040000u) { s_spMemAddr = val & 0x1FFFu; return; }
     if (paddr == 0x04040004u) { s_spDramAddr = val & 0x007FFFFFu; return; }
     if (paddr == 0x04040008u) {
+        if (s_spMemAddr & 0x1000u) return;  // carga del microcodigo en IMEM: no se ejecuta
         uint32_t len = (val & 0xFFFu) + 1u;
         for (uint32_t i = 0; i + 4 <= len && (s_spDramAddr + i + 4) <= 0x800000u; i += 4) {
             uint32_t w = *(uint32_t*)(g_rdram + s_spDramAddr + i);
@@ -544,37 +718,44 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
         return;
     }
     if (paddr == 0x04040010u) {
-        if ((val & 0x01u) != 0u) { // SP_STATUS_CLEAR_HALT -> ejecutar tarea RSP
-            uint32_t t = ++g_spTasks;
-            rcp_hle_submit_task(g_rdram, 0x00800000u);
-            if (t <= 25 || (t % 120 == 0)) {
-                LOGI("RSP Task #%u ejecutada (dmem=0x%04X dram=0x%08X draws=%u)", t, s_spMemAddr, s_spDramAddr, rcp_hle_get_draw_calls());
-            }
-            g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x66u); }
-        }
+        if ((val & 0x01u) != 0u) runRspTask(g_rdram);  // SP_CLR_HALT: ejecutar la tarea del RSP
         return;
     }
+    static uint32_t s_aiDramAddr = 0;
+    if (paddr == 0x04500000u) { s_aiDramAddr = val & 0x00FFFFF8u; return; }
+    if (paddr == 0x04500004u) { audio_out_push(g_rdram, s_aiDramAddr, val & 0x3FFF8u); return; }
+    if (paddr == 0x04500010u) {  // AI_DACRATE: frecuencia = reloj de video / (valor + 1)
+        setAudioRate(videoClock() / ((val & 0x3FFFu) + 1u)); return;
+    }
     if (paddr == 0x04400008u && val > 0 && val <= 640) { g_viWidth = val; return; }
-    if (paddr >= 0x04600000u && paddr <= 0x04600014u) { LOGI("PI_REG W: addr=0x%08X val=0x%08X", paddr, val); } if (paddr == 0x04600000u) { g_piDramAddr = val & 0x007FFFFFu; return; }
+    if (paddr == 0x04600000u) { g_piDramAddr = val & 0x007FFFFFu; return; }
     if (paddr == 0x04600004u) { g_piCartAddr = val; return; }
-    if (paddr == 0x0460000Cu) {
-        uint32_t len = (val & 0x00FFFFFFu) + 1u;
-        uint32_t cartOff = (g_piCartAddr >= 0x10000000u) ? (g_piCartAddr - 0x10000000u) : (g_piCartAddr & 0x0FFFFFFFu);
-        if (cartOff < g_romCopy.size() && g_piDramAddr < 0x00800000u) {
-            size_t n = std::min<size_t>(len, std::min(g_romCopy.size() - cartOff, (size_t)(0x00800000u - g_piDramAddr)));
-            std::memcpy(g_rdram + g_piDramAddr, g_romCopy.data() + cartOff, n);
-            g_dmaCount++; g_miIntr.fetch_or(0x10u);
-            LOGI("PI DMA #%u: cart=0x%X -> rdram=0x%X (%zu bytes)", g_dmaCount.load(), cartOff, g_piDramAddr, n);
+    if (paddr == 0x04600008u || paddr == 0x0460000Cu) {  // PI_RD_LEN (RDRAM -> cartucho) / PI_WR_LEN (cartucho -> RDRAM)
+        const bool toRdram = paddr == 0x0460000Cu;
+        const uint32_t len = (val & 0x00FFFFFFu) + 1u, device = g_piCartAddr & 0x1FFFFFFFu;
+        if (isSramAddress(device)) sramTransfer(g_rdram, toRdram, device, g_piDramAddr, len);
+        else if (toRdram) {
+            const uint32_t cartOff = (device >= 0x10000000u) ? device - 0x10000000u : device;
+            if (cartOff < g_romCopy.size() && g_piDramAddr < 0x00800000u) {
+                const size_t n = std::min<size_t>(len, std::min(g_romCopy.size() - cartOff, (size_t)(0x00800000u - g_piDramAddr)));
+                for (size_t i = 0; i < n; ++i) g_rdram[(g_piDramAddr + i) ^ 3u] = g_romCopy[cartOff + i];
+                g_dmaCount++;
+            }
         }
+        g_miIntr.fetch_or(0x10u);
+        postOsEvent(g_rdram, OS_EVENT_PI);
         return;
     }
     if (paddr == 0x04800000u) { g_siDramAddr = val & 0x007FFFFFu; return; }
-    if (paddr == 0x04800004u && g_siDramAddr + 64 <= 0x00800000u) {
-        uint16_t btns = g_pad1.buttons.load();
-        g_rdram[g_siDramAddr + 4] = (uint8_t)(btns >> 8);
-        g_rdram[g_siDramAddr + 5] = (uint8_t)(btns & 0xFF);
-        g_rdram[g_siDramAddr + 6] = (uint8_t)g_pad1.stickX.load();
-        g_rdram[g_siDramAddr + 7] = (uint8_t)g_pad1.stickY.load();
+    if ((paddr == 0x04800004u || paddr == 0x04800010u) && g_siDramAddr + 64 <= 0x00800000u) {
+        if (paddr == 0x04800010u) {  // SI_PIF_ADDR_WR64B: RDRAM -> PIF
+            for (uint32_t i = 0; i < 64; ++i) g_pifRam[i] = g_rdram[(g_siDramAddr + i) ^ 3u];
+        } else {                     // SI_PIF_ADDR_RD64B: ejecutar y devolver PIF -> RDRAM
+            pifRunCommands();
+            for (uint32_t i = 0; i < 64; ++i) g_rdram[(g_siDramAddr + i) ^ 3u] = g_pifRam[i];
+        }
+        postOsEvent(g_rdram, OS_EVENT_SI);
+        return;
     }
 }
 static bool loadRomFromAssets(AAssetManager* mgr) {
@@ -1038,7 +1219,11 @@ static void drawPad(EglState& e) {
 }
 
 static void renderFrame(EglState& e, uint32_t frameIdx) {
-    if (e.display == EGL_NO_DISPLAY || e.width <= 0 || e.height <= 0) return;
+    if (e.display == EGL_NO_DISPLAY) return;
+    // La ventana puede cambiar de tamano tras crearse la superficie (rotacion al volver de segundo plano)
+    eglQuerySurface(e.display, e.surface, EGL_WIDTH, &e.width);
+    eglQuerySurface(e.display, e.surface, EGL_HEIGHT, &e.height);
+    if (e.width <= 0 || e.height <= 0) return;
     const uint64_t t0 = perfNowNs();
     const uint32_t fbW = 320, fbH = 240;
     uint32_t orig = g_viOrigin.load() & 0x007FFFFFu;
@@ -1092,13 +1277,17 @@ static void logPerf() {
     LOGI("PERF juego=%.1f fps pantalla=%.1f fps | parser=%.2f ms/tarea | render(ms/cuadro): blit=%.2f rcp=%.2f (subida=%.2f) hud=%.2f swap=%.2f reposo=%.2f | glDraw=%.0f",
          rcp.tasks / secs, r.frames / secs, rcp.submitNs / 1e6 / nt, r.blitNs / 1e6 / nr, r.rcpNs / 1e6 / nr, rcp.uploadNs / 1e6 / nr,
          r.hudNs / 1e6 / nr, r.swapNs / 1e6 / nr, r.idleNs / 1e6 / nr, rcp.glDraws / ng);
+    AudioPerf audio{}; audio_hle_take_perf(&audio);
+    LOGI("PERF audio: %.0f tareas/s %u comandos (desconocidos %u) | entrada %.0f muestras/s, salida %.0f/s, silencio %llu, descartadas %llu | pico %u | %u Hz -> %u Hz",
+         audio.tasks / secs, audio.commands, audio.unknownCommands, audio.framesIn / secs, audio.framesOut / secs,
+         (unsigned long long)audio.silentFrames, (unsigned long long)audio.droppedFrames, audio.peak, audio.rate, audio.deviceRate);
     std::vector<std::pair<uint64_t, WaitPerf>> waits;
     { std::lock_guard<std::mutex> lk(g_mqMutex); waits.assign(g_waitPerf.begin(), g_waitPerf.end()); g_waitPerf.clear(); }
     std::sort(waits.begin(), waits.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
     for (size_t i = 0; i < waits.size() && i < 8; ++i) {
         const WaitPerf& w = waits[i].second;
-        LOGI("PERF espera hilo=%u cola=0x%08X: %u (forzadas %u, pendientes %u) media=%.2f ms, %.1f ms por cuadro de juego", (uint32_t)(waits[i].first >> 32),
-             (uint32_t)waits[i].first, w.waits, w.forced, w.pending, w.ns / 1e6 / std::max(1u, w.waits), w.ns / 1e6 / nt);
+        LOGI("PERF espera hilo=%u cola=0x%08X: %u (pendientes %u) media=%.2f ms, %.1f ms por cuadro de juego", (uint32_t)(waits[i].first >> 32),
+             (uint32_t)waits[i].first, w.waits, w.pending, w.ns / 1e6 / std::max(1u, w.waits), w.ns / 1e6 / nt);
     }
 }
 
@@ -1156,6 +1345,8 @@ static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
 static void handleCmd(struct android_app* app, int32_t cmd) {
     if (cmd == APP_CMD_INIT_WINDOW && app->window) initEgl(app->window, g_egl);
     else if (cmd == APP_CMD_TERM_WINDOW) destroyEgl(g_egl);
+    else if (cmd == APP_CMD_PAUSE) { flushSaves(); audio_out_set_paused(true); }
+    else if (cmd == APP_CMD_RESUME) audio_out_set_paused(false);
 }
 
 extern "C" void android_main(struct android_app* state) {
@@ -1163,6 +1354,7 @@ extern "C" void android_main(struct android_app* state) {
     if (state && state->activity && state->activity->assetManager) loadRomFromAssets(state->activity->assetManager);
     if (state && state->activity && state->activity->assetManager) loadControlsAtlas(state);
     rcp_hle_init();
+    if (state && state->activity) loadSaves(state->activity->internalDataPath);
     std::thread(cpuThreadMain).detach();
     static std::once_flag s_vblankOnce;
     std::call_once(s_vblankOnce, [] { std::thread(vblankThreadMain).detach(); });
