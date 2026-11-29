@@ -57,7 +57,7 @@ static std::atomic<uint32_t> g_mmioOps{ 0 };
 static std::atomic<uint32_t> g_lastMmioRead{ 0 };
 static std::atomic<uint32_t> g_lastMmioWrite{ 0 };
 extern "C" std::atomic<uint32_t> g_lastFuncCall{ 0 };
-extern "C" void n64_trace_func(uint32_t vram) { g_lastFuncCall = vram; }
+extern "C" void n64_trace_func(uint32_t vram) { g_lastFuncCall = vram; if (tl_threadId == 5) g_lastThread5Fn = vram; }
 
 struct PadState {
     std::atomic<uint16_t> buttons{ 0 };
@@ -238,17 +238,17 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
 
     if (mq == 0x8033AF78u) {
-        for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(rdram, 0x8038B800u + k*4u, s_engDataWords[k]);
+        if ((uint32_t)n64_mem_read32(rdram, 0x8038B8B8u) != 0x8037E2C4u) for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(rdram, 0x8038B8A4u + k*4u, s_engDataWords[k]);
         static bool s_loggedEng = false; if (!s_loggedEng) { s_loggedEng = true; LOGI("ENGINE .data restaurado: 0x8038B8B8=0x%08X", (uint32_t)n64_mem_read32(rdram, 0x8038B8B8u)); } 
     }
     if (mq == 0x8033B010u) {
         uint32_t p68 = (uint32_t)n64_mem_read32(rdram, 0x8033B068u);
-        uint32_t taskDl = (p68 >= 0x80200000u && p68 < 0x80400000u) ? (uint32_t)n64_mem_read32(rdram, p68 + 0x30u) : 0u; uint32_t c0 = (taskDl >= 0x80200000u && taskDl < 0x80400000u) ? taskDl : 0x80207D50u, c1 = 0x80220D90u, c2 = 0x80214550u;
+        uint32_t taskDl = (p68 >= 0x80050000u && p68 < 0x80380000u) ? (uint32_t)n64_mem_read32(rdram, p68 + 0x30u) : 0u; uint32_t c0 = (taskDl >= 0x80050000u && taskDl < 0x80380000u) ? taskDl : 0x80207D50u, c1 = 0x80220D90u, c2 = 0x80214550u;
         for (int ci = 0; ci < 3; ++ci) {
             uint32_t dlStart = (ci == 0) ? c0 : ((ci == 1) ? c1 : c2);
             uint32_t w0 = (uint32_t)n64_mem_read32(rdram, dlStart);
             if ((w0 >> 24) >= 0xB0u || (w0 >> 24) == 0x01u || (w0 >> 24) == 0x04u || (w0 >> 24) == 0x06u || (w0 >> 24) == 0xDAu || (w0 >> 24) == 0xDEu) {
-                if (p68 >= 0x80200000u && p68 < 0x80260000u) {
+                if (p68 >= 0x80050000u && p68 < 0x80380000u) {
                     for (uint32_t k = 0; k < 0x40u; k += 4u)
                         rcp_hle_write_dmem(0xFC0u + k, (uint32_t)n64_mem_read32(rdram, p68 + k));
                 }
@@ -288,9 +288,9 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             }
         }
         if (flag != 1) { ctx->r2 = -1; return; }
-        if (spins == 16 && (mq == 0x8033B010u || mq == 0x8033B028u || mq == 0x8033AE08u)) {
+        if (spins == 16 && (mq == 0x8033B010u || mq == 0x8033B028u || mq == 0x8033AE08u || mq == 0x8033B140u)) {
             static uint32_t s_viAlt = 0;
-            uint32_t ev = (mq == 0x8033B010u) ? 2u : ((mq == 0x8033B028u) ? 1u : (((s_viAlt++ & 1u) == 0u) ? 0x66u : 0x68u));
+            uint32_t ev = (mq == 0x8033B140u) ? 0u : (mq == 0x8033B010u) ? 2u : ((mq == 0x8033B028u) ? 1u : (((s_viAlt++ & 1u) == 0u) ? 0x66u : 0x68u));
             if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, ev);
             ctx->r2 = 0;
             return;
@@ -341,7 +341,7 @@ extern "C" {
 extern "C" void n64_log_jalr(uint32_t vram, int found) {
     static int s_j = 0;
     if (g_dmaCount.load() >= 22 && s_j < 20) { ++s_j;
-        if (vram == 0u) { for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(g_rdram, 0x8038B800u + k*4u, s_engDataWords[k]); } uint32_t spc = (uint32_t)n64_mem_read32(g_rdram, 0x8038BE28u); uint32_t scmd = (spc >= 0x80000400u && spc < 0x80800000u) ? (uint32_t)(uint8_t)n64_mem_read8(g_rdram, spc) : 0xFFu; LOGI("JALR #%d: target=0x%08X caller=0x%08X pc=0x%08X cmd=0x%02X", s_j, vram, g_lastFuncCall.load(), spc, scmd);
+        if (vram == 0u) { for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(g_rdram, 0x8038B8A4u + k*4u, s_engDataWords[k]); } uint32_t spc = (uint32_t)n64_mem_read32(g_rdram, 0x8038BE28u); uint32_t scmd = (spc >= 0x80000400u && spc < 0x80800000u) ? (uint32_t)(uint8_t)n64_mem_read8(g_rdram, spc) : 0xFFu; LOGI("JALR #%d: target=0x%08X caller=0x%08X pc=0x%08X cmd=0x%02X", s_j, vram, g_lastFuncCall.load(), spc, scmd);
     }
 }
 void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx) {
@@ -710,7 +710,7 @@ extern "C" void android_main(struct android_app* state) {
         while (ALooper_pollOnce(0, nullptr, &ev, (void**)&src) >= 0) { if (src) src->process(state, src); if (state->destroyRequested) break; }
                 {
             uint32_t p68 = (uint32_t)n64_mem_read32(g_rdram, 0x8033B068u);
-            if (p68 >= 0x80200000u && p68 < 0x80260000u) {
+            if (p68 >= 0x80050000u && p68 < 0x80380000u) {
                 uint32_t c0=0x80214550u, c1=0x80207D50u, c2=0x80220D90u; uint32_t* cands = &c0; for (int ci=0; ci<3; ++ci) { uint32_t dlStart = (ci==0)?c0:((ci==1)?c1:c2);
                 
                     uint32_t w0 = (uint32_t)n64_mem_read32(g_rdram, dlStart);
@@ -729,7 +729,7 @@ extern "C" void android_main(struct android_app* state) {
         if (f % 120 == 1) {
             LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u",
                  g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(),
-                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load()); {
+                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); { static bool s_d26 = false; if (!s_d26 && g_dmaCount.load() >= 26u) { s_d26 = true; uint32_t p68 = (uint32_t)n64_mem_read32(g_rdram, 0x8033B068u); uint32_t tdl = (p68 >= 0x80050000u && p68 < 0x80380000u) ? (uint32_t)n64_mem_read32(g_rdram, p68 + 0x30u) : 0u; LOGI("DMA26_PROBE: p68=0x%08X taskDl=0x%08X t5Fn=0x%08X", p68, tdl, g_lastThread5Fn.load()); } } LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load()); {
             uint32_t p68=(uint32_t)n64_mem_read32(g_rdram,0x8033B068u), p6c=(uint32_t)n64_mem_read32(g_rdram,0x8033B06Cu);
             uint32_t g0=(uint32_t)n64_mem_read32(g_rdram,0x80207D50u), g1=(uint32_t)n64_mem_read32(g_rdram,0x80207D54u);
             uint32_t e0=(p6c>=0x80207D70u && p6c<0x80250000u)?(uint32_t)n64_mem_read32(g_rdram,p6c-0x10u):0u;

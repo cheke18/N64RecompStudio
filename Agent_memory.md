@@ -13,7 +13,7 @@
   - `n64_os_recv_mesg` desbloquea colas criticas a 60 Hz (`spins == 16`): `0x8033B010` (`gSPTaskDoneQueue` -> `2u`), `0x8033B028` (`gGfxVblankQueue` -> `1u`), `0x8033AE08` (`gIntrMesgQueue` -> `0x66`/`0x68`), y `0x8033AF78` (`gDmaMesgQueue`).
 - **Segmento `.engine` y `LevelCommandTable`:**
   - `func_80248824` (`load_engine_code_segment`) recompilado nativamente en `funcs_70.c`.
-  - Tabla `.data` de `.engine` (`0x00108624`..`0x00108A08`, `0x3E4` bytes) restaurada en `0x8038B800` para que `0x8038B8B8` (`LevelCommandTable`) apunte a `0x80380014` y evite saltos `JALR` nulos.
+  - Tabla `.data` de `.engine` (`0x00108624`..`0x00108A08`, `0x3E4` bytes) restaurada en `0x8038B8A4` (corregido 28-nov-2026: antes `0x8038B800`, desplazada 0xA4). Verificado: `sStackTop` (`0x8038B8B0`) = `0x8038BDA0` y `LevelCommandTable[0]` (`0x8038B8B8`) = `0x8037E2C4` (load_and_execute); cmd 0x3C = `0x80380434`. Solo se restaura si `0x8038B8B8 != 0x8037E2C4`.
 - **Pipeline Grafico OpenGL ES 3.0 (`rcp_hle.cpp` / `main.cpp`):**
   - Captura continua de Display Lists Fast3D (`dl=0x80207D50`, `sp=361 draws=361`) con viewport centrado en relacion de aspecto **4:3**.
   - `SP_DMA` (`0x04040000`..`0x04040010`) conectado a `rcp_hle_write_dmem` y `rcp_hle_submit_task`.
