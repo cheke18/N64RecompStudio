@@ -34,6 +34,7 @@ static uint32_t getN64TickCount() {
 #include <thread>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include "recomp.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
@@ -64,6 +65,7 @@ struct PadState {
     std::atomic<int8_t> stickY{ 0 };
     std::atomic<float> normX{ 0.0f };
     std::atomic<float> normY{ 0.0f };
+    std::atomic<uint16_t> latched{ 0 };  // pulsaciones aun no leidas por el juego (toques mas cortos que un cuadro)
 };
 static PadState g_pad1;
 
@@ -176,6 +178,52 @@ extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
     }
     g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x66u); }
     pulseOsEventQueues(rdram);
+}
+
+// ---- Mando (HLE de libultra: osContInit / osContStartReadData / osContGetReadData) ----
+static bool isRdramRange(uint32_t a, uint32_t bytes) { return a >= 0x80000400u && a < 0x80800000u - bytes; }
+
+extern "C" void n64_os_cont_init(uint8_t* rdram, recomp_context* ctx) {
+    const uint32_t bits = (uint32_t)ctx->r5, status = (uint32_t)ctx->r6;
+    if (isRdramRange(bits, 1)) n64_mem_write8(rdram, bits, 0x01);  // solo hay mando en el puerto 1
+    if (isRdramRange(status, 16)) {
+        for (uint32_t port = 0; port < 4; ++port) {  // OSContStatus { u16 type; u8 status; u8 errno; }
+            const uint32_t s = status + port * 4u;
+            n64_mem_write16(rdram, s, port == 0 ? 0x0005u : 0u);       // CONT_TYPE_NORMAL
+            n64_mem_write8(rdram, s + 2u, 0);
+            n64_mem_write8(rdram, s + 3u, port == 0 ? 0u : 0x08u);     // CONT_NO_RESPONSE_ERROR
+        }
+    }
+    LOGI("osContInit HLE: mando en puerto 1 (bits=0x%08X status=0x%08X)", bits, status);
+    ctx->r2 = 0;
+}
+
+extern "C" void n64_os_cont_start_read_data(uint8_t* rdram, recomp_context* ctx) {
+    recomp_context msg{};
+    msg.r4 = ctx->r4;  // la lectura es inmediata: avisar ya en la cola SI
+    msg.r5 = 0;
+    n64_os_send_mesg(rdram, &msg);
+    ctx->r2 = 0;
+}
+
+extern "C" void n64_os_cont_get_read_data(uint8_t* rdram, recomp_context* ctx) {
+    const uint32_t pads = (uint32_t)ctx->r4;
+    if (!isRdramRange(pads, 24)) return;
+    const uint16_t buttons = (uint16_t)(g_pad1.buttons.load() | g_pad1.latched.exchange(0));
+    const int8_t sx = g_pad1.stickX.load(), sy = g_pad1.stickY.load();
+    for (uint32_t port = 0; port < 4; ++port) {  // OSContPad { u16 button; s8 stick_x, stick_y; u8 errno; } (6 bytes)
+        const uint32_t pad = pads + port * 6u;
+        n64_mem_write16(rdram, pad, port == 0 ? buttons : 0u);
+        n64_mem_write8(rdram, pad + 2u, port == 0 ? (uint8_t)sx : 0);
+        n64_mem_write8(rdram, pad + 3u, port == 0 ? (uint8_t)sy : 0);
+        n64_mem_write8(rdram, pad + 4u, port == 0 ? 0u : 0x08u);
+    }
+    static uint16_t s_lastButtons = 0; static int s_lastZone = 0; static int s_logs = 0;
+    const int zone = (sx > 40) - (sx < -40) + 3 * ((sy > 40) - (sy < -40));
+    if ((buttons != s_lastButtons || zone != s_lastZone) && s_logs < 60) {
+        ++s_logs; LOGI("PAD leido por el juego: botones=0x%04X stick=(%d,%d)", buttons, sx, sy);
+    }
+    s_lastButtons = buttons; s_lastZone = zone;
 }
 
 extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
@@ -644,6 +692,64 @@ static void drawCircle(EglState& e, float cx, float cy, float rPx, float r, floa
     glDrawArrays(GL_TRIANGLE_FAN, 0, 38); glDeleteBuffers(1, &bId);
 }
 
+// ---- Overlay del mando N64 -------------------------------------------------------------------
+// Un solo layout (en pixeles) para dibujar y para detectar toques. `strokes`: segmentos {x0,y0,x1,y1} en [-1,1].
+struct TouchButton { uint16_t mask; float cx, cy, r; float cr, cg, cb; const float* strokes; int nStrokes; };
+
+static const float kGlyphA[] = { -.55f,.7f,0,-.7f,  0,-.7f,.55f,.7f,  -.32f,.22f,.32f,.22f };
+static const float kGlyphB[] = { -.45f,-.7f,-.45f,.7f,  -.45f,-.7f,.25f,-.7f,  .25f,-.7f,.45f,-.35f,  .45f,-.35f,.22f,0,  -.45f,0,.22f,0,
+                                 .22f,0,.5f,.35f,  .5f,.35f,.25f,.7f,  .25f,.7f,-.45f,.7f };
+static const float kGlyphZ[] = { -.5f,-.65f,.5f,-.65f,  .5f,-.65f,-.5f,.65f,  -.5f,.65f,.5f,.65f };
+static const float kGlyphL[] = { -.35f,-.7f,-.35f,.65f,  -.35f,.65f,.45f,.65f };
+static const float kGlyphR[] = { -.4f,.7f,-.4f,-.7f,  -.4f,-.7f,.28f,-.7f,  .28f,-.7f,.45f,-.35f,  .45f,-.35f,.28f,0,  .28f,0,-.4f,0,  -.05f,0,.5f,.7f };
+static const float kGlyphStart[] = { -.3f,-.5f,.5f,0,  .5f,0,-.3f,.5f,  -.3f,.5f,-.3f,-.5f };
+static const float kGlyphUp[] = { -.5f,.3f,0,-.35f,  0,-.35f,.5f,.3f };
+static const float kGlyphDown[] = { -.5f,-.3f,0,.35f,  0,.35f,.5f,-.3f };
+static const float kGlyphLeft[] = { .3f,-.5f,-.35f,0,  -.35f,0,.3f,.5f };
+static const float kGlyphRight[] = { -.3f,-.5f,.35f,0,  .35f,0,-.3f,.5f };
+
+#define GLYPH(g) g, (int)(sizeof(g) / (4 * sizeof(float)))
+static std::array<TouchButton, 10> padLayout(float w, float h) {
+    const float u = std::min(w, h);
+    const float cX = w - u * 0.22f, cY = h - u * 0.62f, cOff = u * 0.11f, cR = u * 0.055f;  // rombo de botones C
+    return {{
+        { 0x8000, w - u * 0.16f, h - u * 0.20f, u * 0.085f, 0.20f, 0.55f, 1.00f, GLYPH(kGlyphA) },      // A
+        { 0x4000, w - u * 0.36f, h - u * 0.27f, u * 0.085f, 0.20f, 0.85f, 0.45f, GLYPH(kGlyphB) },      // B
+        { 0x2000, u * 0.17f,     h - u * 0.55f, u * 0.080f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphZ) },      // Z
+        { 0x1000, w * 0.50f,     h - u * 0.10f, u * 0.055f, 0.95f, 0.30f, 0.30f, GLYPH(kGlyphStart) },  // Start
+        { 0x0020, u * 0.17f,     u * 0.13f,     u * 0.075f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphL) },      // L
+        { 0x0010, w - u * 0.17f, u * 0.13f,     u * 0.075f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphR) },      // R
+        { 0x0008, cX,            cY - cOff,     cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphUp) },     // C-Up
+        { 0x0004, cX,            cY + cOff,     cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphDown) },   // C-Down
+        { 0x0002, cX - cOff,     cY,            cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphLeft) },   // C-Left
+        { 0x0001, cX + cOff,     cY,            cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphRight) },  // C-Right
+    }};
+}
+#undef GLYPH
+static void stickGeometry(float h, float u, float& cx, float& cy, float& r) { cx = u * 0.24f; cy = h - u * 0.24f; r = u * 0.14f; }
+
+// Glifo vectorial: cada segmento es un rectangulo estrecho
+static void drawStrokes(EglState& e, const TouchButton& btn, float alpha) {
+    std::vector<float> v;
+    const float scale = btn.r * 0.72f, half = btn.r * 0.075f;
+    for (int i = 0; i < btn.nStrokes; ++i) {
+        const float* q = btn.strokes + i * 4;
+        const float x0 = btn.cx + q[0] * scale, y0 = btn.cy + q[1] * scale, x1 = btn.cx + q[2] * scale, y1 = btn.cy + q[3] * scale;
+        float dx = x1 - x0, dy = y1 - y0;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (!(len > 0.f)) continue;
+        dx *= half / len; dy *= half / len;
+        const float px[6] = { x0 - dx - dy, x0 - dx + dy, x1 + dx - dy, x0 - dx + dy, x1 + dx + dy, x1 + dx - dy };
+        const float py[6] = { y0 - dy + dx, y0 - dy - dx, y1 + dy + dx, y0 - dy - dx, y1 + dy - dx, y1 + dy + dx };
+        for (int k = 0; k < 6; ++k) { v.push_back((px[k] / e.width) * 2.f - 1.f); v.push_back(1.f - (py[k] / e.height) * 2.f); }
+    }
+    glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), 1.f, 1.f, 1.f, alpha);
+    GLuint bId = 0; glGenBuffers(1, &bId); glBindBuffer(GL_ARRAY_BUFFER, bId);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v.size() * sizeof(float)), v.data(), GL_STREAM_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(v.size() / 2)); glDeleteBuffers(1, &bId);
+}
+
 static void renderFrame(EglState& e, uint32_t frameIdx) {
     g_miIntr.fetch_or(0x08u); pulseOsEventQueues(g_rdram);
     if (e.display == EGL_NO_DISPLAY || e.width <= 0 || e.height <= 0) return;
@@ -678,33 +784,64 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
 
     rcp_hle_render_gl(e.width, e.height);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    float u = std::min((float)e.width, (float)e.height), bx = u * 0.24f, by = e.height - u * 0.24f, r = u * 0.14f;
+    float bx, by, r;
+    stickGeometry((float)e.height, std::min((float)e.width, (float)e.height), bx, by, r);
     drawCircle(e, bx, by, r, 1, 1, 1, 0.18f);
     drawCircle(e, bx + g_pad1.normX.load() * r * 0.65f, by - g_pad1.normY.load() * r * 0.65f, r * 0.45f, 1, 1, 1, 0.48f);
-    uint16_t b = g_pad1.buttons.load();
-    drawCircle(e, e.width - u * 0.16f, e.height - u * 0.20f, u * 0.085f, 0.2f, 0.55f, 1.f, (b & 0x8000) ? 0.8f : 0.35f);
-    drawCircle(e, e.width - u * 0.32f, e.height - u * 0.30f, u * 0.085f, 0.2f, 0.85f, 0.45f, (b & 0x4000) ? 0.8f : 0.35f);
-    drawCircle(e, e.width * 0.50f, e.height - u * 0.10f, u * 0.055f, 0.95f, 0.3f, 0.3f, (b & 0x1000) ? 0.8f : 0.35f);
+    const uint16_t pressed = g_pad1.buttons.load();
+    for (const TouchButton& btn : padLayout((float)e.width, (float)e.height)) {
+        const bool on = (pressed & btn.mask) != 0;
+        drawCircle(e, btn.cx, btn.cy, btn.r, btn.cr, btn.cg, btn.cb, on ? 0.85f : 0.35f);
+        drawStrokes(e, btn, on ? 1.0f : 0.65f);
+    }
     glDisable(GL_BLEND); eglSwapBuffers(e.display, e.surface);
 }
 
 static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
     if (AInputEvent_getType(ev) != AINPUT_EVENT_TYPE_MOTION) return 0;
-    int32_t act = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
-    float x = AMotionEvent_getX(ev, 0), y = AMotionEvent_getY(ev, 0);
-    int32_t w = ANativeWindow_getWidth(app->window), h = ANativeWindow_getHeight(app->window);
-    if (act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_CANCEL) {
-        g_pad1.buttons = 0; g_pad1.stickX = 0; g_pad1.stickY = 0; g_pad1.normX = 0; g_pad1.normY = 0;
-    } else if (w > 0 && h > 0) {
-        float u = std::min((float)w, (float)h);
-        if (x < w * 0.45f) {
-            float dx = std::max(-1.f, std::min(1.f, (x - u * 0.24f) / (u * 0.14f)));
-            float dy = std::max(-1.f, std::min(1.f, -(y - (h - u * 0.24f)) / (u * 0.14f)));
-            g_pad1.normX = dx; g_pad1.normY = dy; g_pad1.stickX = (int8_t)(dx * 80); g_pad1.stickY = (int8_t)(dy * 80);
-        } else {
-            g_pad1.buttons = (std::abs(x - w * 0.5f) < u * 0.1f) ? 0x1000 : ((y > h - u * 0.25f) ? 0x8000 : 0x4000);
+    const int32_t action = AMotionEvent_getAction(ev), act = action & AMOTION_EVENT_ACTION_MASK;
+    const int32_t w = ANativeWindow_getWidth(app->window), h = ANativeWindow_getHeight(app->window);
+    const size_t actionIndex = (size_t)((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    const bool down = act == AMOTION_EVENT_ACTION_DOWN || act == AMOTION_EVENT_ACTION_POINTER_DOWN;
+    const bool allUp = act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_CANCEL;
+    static int32_t s_stickPointer = -1;  // dedo que controla el stick: lo conserva aunque se salga de la zona
+    if (act == AMOTION_EVENT_ACTION_DOWN) s_stickPointer = -1;
+    uint16_t buttons = 0;
+    float nx = 0.f, ny = 0.f;
+    if (!allUp && w > 0 && h > 0) {
+        float sx, sy, sr;
+        stickGeometry((float)h, (float)std::min(w, h), sx, sy, sr);
+        const auto layout = padLayout((float)w, (float)h);
+        for (size_t p = 0; p < AMotionEvent_getPointerCount(ev); ++p) {
+            const int32_t id = AMotionEvent_getPointerId(ev, p);
+            if (act == AMOTION_EVENT_ACTION_POINTER_UP && p == actionIndex) {
+                if (id == s_stickPointer) s_stickPointer = -1;
+                continue;
+            }
+            const float x = AMotionEvent_getX(ev, p), y = AMotionEvent_getY(ev, p);
+            if (id != s_stickPointer) {
+                // boton mas cercano dentro de su zona de toque (algo mayor que el dibujo)
+                const TouchButton* hit = nullptr;
+                float best = 1.35f;
+                for (const TouchButton& btn : layout) {
+                    const float d = std::hypot(x - btn.cx, y - btn.cy) / btn.r;
+                    if (d < best) { best = d; hit = &btn; }
+                }
+                if (hit) { buttons |= hit->mask; continue; }
+                if (down && p == actionIndex && s_stickPointer < 0 && std::hypot(x - sx, y - sy) < sr * 2.2f) s_stickPointer = id;
+            }
+            if (id == s_stickPointer) {
+                nx = (x - sx) / sr; ny = -(y - sy) / sr;
+                const float len = std::hypot(nx, ny);
+                if (len > 1.f) { nx /= len; ny /= len; }
+            }
         }
+    } else {
+        s_stickPointer = -1;
     }
+    g_pad1.latched.fetch_or((uint16_t)(buttons & ~g_pad1.buttons.load()));
+    g_pad1.buttons = buttons; g_pad1.normX = nx; g_pad1.normY = ny;
+    g_pad1.stickX = (int8_t)std::lround(nx * 80.f); g_pad1.stickY = (int8_t)std::lround(ny * 80.f);
     return 1;
 }
 

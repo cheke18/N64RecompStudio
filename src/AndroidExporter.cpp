@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -431,6 +432,25 @@ copiedCount++;
                     if (bodyStart == std::string::npos || bodyEnd == std::string::npos) break;
                     std::string body = fullC.substr(bodyStart, bodyEnd - bodyStart);
 
+                    // Mando (libultra): se sustituyen por la lectura tactil de main.cpp
+                    {
+                        struct ContHook { const char* name; std::vector<const char*> needles; };
+                        static const std::vector<ContHook> contHooks = {
+                            { "n64_os_cont_init", { "addiu       $sp, $sp, -0x80", "0xA120", "sw          $a2, 0x88($sp)" } },
+                            { "n64_os_cont_start_read_data", { "addiu       $sp, $sp, -0x20", "slti        $at, $t1, 0x10", "addiu       $t7, $zero, 0xFF", "addiu       $t2, $zero, 0x1\n" } },
+                            { "n64_os_cont_get_read_data", { "lwl         $at, 0x0($t9)", "andi        $t3, $t2, 0xC0", "addiu       $a0, $a0, 0x6\n", "lbu         $t7, 0x" } },
+                        };
+                        for (const ContHook& ch : contHooks)
+                        {
+                            bool match = body.find(ch.name) == std::string::npos;
+                            for (const char* needle : ch.needles) match = match && body.find(needle) != std::string::npos;
+                            if (!match) continue;
+                            std::string hook = std::string("\n    ") + ch.name + "(rdram, ctx); return;";
+                            fullC.insert(bodyStart + 1, hook);
+                            bodyEnd += hook.size();
+                            modifiedOs = true;
+                        }
+                    }
                     // Firma de osCreateThread: guarda a0..a3 en 0x20..0x2C($sp) y lee 0x30($sp)
                     if (body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
                         body.find("sw          $a2, 0x30($sp)") != std::string::npos &&

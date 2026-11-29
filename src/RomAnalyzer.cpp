@@ -226,8 +226,10 @@ namespace
     // Limites de .text especificos de SM64 US
     const CodeRange kSm64Main{ 0x80246000u, 0x8032D560u, 0x1000 };
     const CodeRange kSm64Engine{ 0x80378800u, 0x8038B8A0u, 0x000F5580 };
-    // Callbacks geo de la intro (logo, copyright, fondo) al inicio del segmento goddard
-    const CodeRange kSm64IntroGeo{ 0x8016F000u, 0x80170280u, 0x0021F4C0 };
+    // Inicio del segmento goddard: callbacks geo de la intro, selector de archivos y de estrellas.
+    // El resto del segmento (goddard) no se recompila, pero la seccion lo abarca para leer sus tablas de saltos.
+    const CodeRange kSm64Menu{ 0x8016F000u, 0x80177710u, 0x0021F4C0 };
+    const uint32_t kSm64MenuSectionSize = 0x4A9E0u;
 
     // `known` (vram -> size) son las funciones ya exportadas; no se modifican.
     // Devuelve pares {vram, size} de las funciones nuevas.
@@ -372,7 +374,7 @@ std::vector<std::pair<uint32_t, uint32_t>> RomAnalyzer::codeRanges() const
 {
     if (header_.gameId.rfind("NSME", 0) != 0) return {};
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
-    for (const CodeRange& r : { kSm64Main, kSm64Engine, kSm64IntroGeo }) ranges.push_back({ r.vramStart, r.textEnd });
+    for (const CodeRange& r : { kSm64Main, kSm64Engine, kSm64Menu }) ranges.push_back({ r.vramStart, r.textEnd });
     return ranges;
 }
 
@@ -408,7 +410,7 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
         for (const auto& func : functions_)
             if (func.vramAddress >= 0x80001000u && func.vramAddress < 0x80378800u) known[func.vramAddress] = func.size;
         known[0x80248824u] = 0x140u;
-        for (const auto& fn : findMissingFunctions(romData_, kSm64Main, { kSm64Main, kSm64Engine }, known))
+        for (const auto& fn : findMissingFunctions(romData_, kSm64Main, { kSm64Main, kSm64Engine, kSm64Menu }, known))
             writeFunctionEntry(out, fn.first, fn.second);
     }
     out << "]\n";
@@ -476,16 +478,16 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
         }
         if (isSm64Us)
         {
-            for (const auto& fn : findMissingFunctions(romData_, kSm64Engine, { kSm64Main, kSm64Engine }, ovKnown))
+            for (const auto& fn : findMissingFunctions(romData_, kSm64Engine, { kSm64Main, kSm64Engine, kSm64Menu }, ovKnown))
                 writeFunctionEntry(out, fn.first, fn.second);
         }
         out << "]\n";
     }
-    if (header_.gameId.rfind("NSME", 0) == 0 && romData_.size() >= kSm64IntroGeo.romStart + 0x1280)
+    if (header_.gameId.rfind("NSME", 0) == 0 && romData_.size() >= kSm64Menu.romStart + kSm64MenuSectionSize)
     {
-        out << "\n[[section]]\nrom = 0x21f4c0\nvram = 0x8016f000\nsize = 0x1280\n";
-        out << "name = \".intro_geo\"\n\nfunctions = [\n";
-        for (const auto& fn : findMissingFunctions(romData_, kSm64IntroGeo, { kSm64IntroGeo }, {}))
+        out << "\n[[section]]\n" << "rom = 0x" << std::hex << kSm64Menu.romStart << "\nvram = 0x" << kSm64Menu.vramStart
+            << "\nsize = 0x" << kSm64MenuSectionSize << std::dec << "\nname = \".menu\"\n\nfunctions = [\n";
+        for (const auto& fn : findMissingFunctions(romData_, kSm64Menu, { kSm64Menu, kSm64Main, kSm64Engine }, {}))
             writeFunctionEntry(out, fn.first, fn.second);
         out << "]\n";
     }

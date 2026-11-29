@@ -164,6 +164,61 @@ namespace
         return entries;
     }
 
+    // Valor de una linea "clave = 0x..." de la cabecera de seccion
+    uint32_t sectionValue(const std::string& header, const std::string& key)
+    {
+        std::smatch m;
+        const std::regex line("(^|\n)" + key + " = 0x([0-9a-fA-F]+)");
+        return std::regex_search(header, m, line) ? static_cast<uint32_t>(std::stoul(m[2].str(), nullptr, 16)) : 0u;
+    }
+
+    // Escribe symbols.toml/config.toml para compilar solo `target`. Los destinos de sus JAL se
+    // declaran como stubs: asi las llamadas se resuelven por nombre, tambien entre secciones.
+    void writeSubset(const TomlEntry& target, const std::vector<TomlEntry>& all, const std::vector<uint8_t>& rom,
+                     const std::filesystem::path& romFile, const std::filesystem::path& dir)
+    {
+        std::vector<std::pair<std::string, std::vector<const TomlEntry*>>> sections{ { target.sectionHeader, { &target } } };
+        std::vector<std::string> stubs;
+        std::set<uint32_t> added{ target.vram };
+        const size_t start = sectionValue(target.sectionHeader, "rom") + (target.vram - sectionValue(target.sectionHeader, "vram"));
+        for (size_t off = start; off + 4 <= start + target.size && off + 4 <= rom.size(); off += 4)
+        {
+            const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
+                                  (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
+            if ((insn >> 26) != 0x03) continue;
+            const uint32_t vram = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
+            const TomlEntry* callee = nullptr;
+            for (const TomlEntry& c : all)
+                if (c.vram == vram && (!callee || c.sectionHeader == target.sectionHeader)) callee = &c;
+            if (!callee || !added.insert(vram).second) continue;
+            auto section = std::find_if(sections.begin(), sections.end(),
+                                        [&](const auto& s) { return s.first == callee->sectionHeader; });
+            if (section == sections.end()) section = sections.insert(sections.end(), { callee->sectionHeader, {} });
+            section->second.push_back(callee);
+            stubs.push_back(callee->name);
+        }
+
+        std::ofstream symbols(dir / "symbols.toml", std::ios::trunc);
+        for (const auto& section : sections)
+        {
+            symbols << "[[section]]\n" << section.first << "\nfunctions = [\n";
+            for (const TomlEntry* e : section.second) symbols << e->line << "\n";
+            symbols << "]\n\n";
+        }
+
+        std::ofstream config(dir / "config.toml", std::ios::trunc);
+        config << "[input]\nhas_entrypoint = false\nrom_file_path = \"" << forwardSlashes(romFile)
+               << "\"\nsymbols_file_path = \"" << forwardSlashes(dir / "symbols.toml")
+               << "\"\noutput_func_path = \"" << forwardSlashes(dir / "c")
+               << "\"\nfunctions_per_output_file = 500\nsingle_file_output = false\n";
+        if (!stubs.empty())
+        {
+            config << "\n[patches]\nstubs = [";
+            for (const std::string& name : stubs) config << "\"" << name << "\", ";
+            config << "]\n";
+        }
+    }
+
     // Genera funcs_large.c con las funciones que la pasada principal omitio por tamano
     void recoverOversizedFunctions(const RomAnalyzer& analyzer, const std::filesystem::path& outDir,
                                    const std::filesystem::path& appDir, std::vector<std::string>& logs)
@@ -183,7 +238,8 @@ namespace
         const auto ranges = analyzer.codeRanges();
         std::vector<TomlEntry> pending;
         std::set<std::string> seen;
-        for (const TomlEntry& e : parseSymbols(outDir / "symbols.toml"))
+        const std::vector<TomlEntry> symbols = parseSymbols(outDir / "symbols.toml");
+        for (const TomlEntry& e : symbols)
         {
             if (e.size / 4 <= kMainRecompMaxInstructions || defined.count(e.name) || !seen.insert(e.name).second) continue;
             bool inCode = ranges.empty();
@@ -208,13 +264,7 @@ namespace
         {
             const std::filesystem::path dir = workRoot / e.name;
             std::filesystem::create_directories(dir / "c", ec);
-            std::ofstream(dir / "symbols.toml", std::ios::trunc)
-                << "[[section]]\n" << e.sectionHeader << "\nfunctions = [\n" << e.line << "\n]\n";
-            std::ofstream(dir / "config.toml", std::ios::trunc)
-                << "[input]\nhas_entrypoint = false\nrom_file_path = \"" << forwardSlashes(outDir / "normalized.z64")
-                << "\"\nsymbols_file_path = \"" << forwardSlashes(dir / "symbols.toml")
-                << "\"\noutput_func_path = \"" << forwardSlashes(dir / "c")
-                << "\"\nfunctions_per_output_file = 50\nsingle_file_output = false\n";
+            writeSubset(e, symbols, analyzer.getRomData(), outDir / "normalized.z64", dir);
             runHidden(exe, dir / "config.toml", dir, 200000);
 
             std::string body;
