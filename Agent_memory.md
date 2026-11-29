@@ -24,7 +24,7 @@
 ## Entorno Activo y Flujo Rapido de Compilacion / Prueba
 - **Emulador Android activo:** Hay un emulador Android conectado y listo via `E:\Programs\sdk\platform-tools\adb.exe` (IMPORTANTE: `adb` NO esta en el PATH global; invocar siempre `& "E:\Programs\sdk\platform-tools\adb.exe"` o anteponer `$env:PATH = "E:\Programs\sdk\platform-tools;" + $env:PATH`) (paquete `com.n64recomp.nsme`).
 - **Compilacion rapida sin GUI (~9s):** Tras editar `templates/android_ndk/app/src/main/cpp/main.cpp` o `rcp_hle.cpp` y copiarlo a `build/Release/android_projects/NSME/app/src/main/cpp/`, compilar directamente por CLI sin regenerar ni limpiar nada:
-  `cd E:\Programs\N64RecompStudio\build\Release\android_projects\NSME; & "C:\Users\cheke\.gradle\wrapper\dists\gradle-9.9.1-bin\dol8b552jwt4yhd7ihm3iahwb\gradle-9.9.1\bin\gradle.bat" assembleDebug --offline --build-cache -Dorg.gradle.workers.max=4`
+  `cd E:\Programs\N64RecompStudio\build\Release\android_projects\NSME; & "C:\Users\cheke\.gradle\wrapper\dists\gradle-9.9.1-bin\dol8b552jwt4yhd7ihm3iahwb\gradle-9.9.1\bin\gradle.bat" assembleDebug --offline --build-cache --max-workers=4`
 - **Instalacion y verificacion en emulador activo:**
   - APK generado: `build\Release\android_projects\NSME\app\build\outputs\apk\debug\app-debug.apk`
   - Instalar y leer log: `adb install -r <apk> && adb logcat -c && adb shell monkey -p com.n64recomp.nsme -c android.intent.category.LAUNCHER 1 && adb logcat -s N64RecompPort`

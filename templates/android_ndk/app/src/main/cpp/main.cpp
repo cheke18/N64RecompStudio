@@ -243,7 +243,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     }
     if (mq == 0x8033B010u) {
         uint32_t p68 = (uint32_t)n64_mem_read32(rdram, 0x8033B068u);
-        uint32_t c0 = 0x80207D50u, c1 = 0x80220D90u, c2 = 0x80214550u;
+        uint32_t taskDl = (p68 >= 0x80200000u && p68 < 0x80400000u) ? (uint32_t)n64_mem_read32(rdram, p68 + 0x30u) : 0u; uint32_t c0 = (taskDl >= 0x80200000u && taskDl < 0x80400000u) ? taskDl : 0x80207D50u, c1 = 0x80220D90u, c2 = 0x80214550u;
         for (int ci = 0; ci < 3; ++ci) {
             uint32_t dlStart = (ci == 0) ? c0 : ((ci == 1) ? c1 : c2);
             uint32_t w0 = (uint32_t)n64_mem_read32(rdram, dlStart);
