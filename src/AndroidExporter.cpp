@@ -11,6 +11,7 @@
 #include <cctype>
 #include <string>
 #include <regex>
+#include <set>
 #include <map>
 #include <vector>
 
@@ -122,12 +123,166 @@ namespace
         return sections;
     }
 
-    // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
-    const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom)
+    // Los juegos que comprimen su codigo (p. ej. Banjo-Kazooie) llevan libultra dentro de un bloque. Devuelve los
+    // sufijos "_cN" de los bloques que leen el registro Status (__osDisableInt): solo ellos admiten ganchos
+    std::set<std::string> libultraBlocks(const std::filesystem::path& symbols, const std::vector<uint8_t>& rom)
     {
-        // Las funciones de bloques comprimidos (sufijo _cN) son del juego, nunca de libultra
-        if (fname.size() < 13 || (fname.rfind("func_", 0) == 0 && fname.size() != 13)) return nullptr;
-        const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + fname.size() - 8, nullptr, 16));
+        std::set<std::string> blocks;
+        std::ifstream in(symbols);
+        std::string line;
+        const std::regex function(R"(name = \"func_[0-9a-f]+(_c\d+)\")");
+        uint32_t sectionRom = 0, sectionSize = 0;
+        bool checked = true;
+        while (std::getline(in, line))
+        {
+            if (line.rfind("rom = ", 0) == 0) { sectionRom = static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16)); checked = false; }
+            else if (line.rfind("size = ", 0) == 0) sectionSize = static_cast<uint32_t>(std::strtoul(line.c_str() + 7, nullptr, 16));
+            std::smatch m;
+            if (checked || !std::regex_search(line, m, function)) continue;
+            checked = true;
+            for (size_t at = sectionRom; at + 4 <= rom.size() && at < static_cast<size_t>(sectionRom) + sectionSize; at += 4)
+                if (rom[at] == 0x40 && (rom[at + 1] & 0xE0u) == 0 && rom[at + 2] == 0x60 && rom[at + 3] == 0)  // mfc0 reg, Status
+                { blocks.insert(m[1].str()); break; }
+        }
+        return blocks;
+    }
+
+    // Overlays reubicables (funciones func_XXXXXXXX_rN): el juego los carga donde tiene sitio, asi que el runtime
+    // los reconoce por sus instrucciones, sin contar los campos que cambian al reubicar
+    std::string relocatableTables(const std::filesystem::path& symbols, const std::vector<uint8_t>& rom)
+    {
+        struct Section { uint32_t index = 0, rom = 0, vram = 0; std::vector<std::pair<uint32_t, uint32_t>> functions;
+                         std::vector<std::string> names; std::map<uint32_t, uint32_t> masks; };  // vram -> clase de mascara
+        std::vector<Section> sections;
+        {
+            std::ifstream in(symbols);
+            std::string line;
+            Section current;
+            uint32_t index = 0;
+            bool open = false, relocatable = false;
+            auto close = [&]() { if (open && relocatable) sections.push_back(current); if (open) ++index; };
+            const std::regex function(R"(name = \"(func_\w+_r\d+)\", vram = 0x([0-9a-fA-F]+), size = 0x([0-9a-fA-F]+))");
+            const std::regex reloc(R"(type = \"R_MIPS_(\w+)\", vram = 0x([0-9a-fA-F]+))");
+            auto hex = [](const std::string& s) { return static_cast<uint32_t>(std::stoul(s, nullptr, 16)); };
+            while (std::getline(in, line))
+            {
+                std::smatch m;
+                if (line.rfind("[[section]]", 0) == 0) { close(); current = Section{}; current.index = index; open = true; relocatable = false; }
+                else if (line.rfind("rom = ", 0) == 0) current.rom = static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16));
+                else if (line.rfind("vram = ", 0) == 0) current.vram = static_cast<uint32_t>(std::strtoul(line.c_str() + 7, nullptr, 16));
+                else if (line.rfind("relocs = [", 0) == 0) relocatable = true;
+                else if (std::regex_search(line, m, function))
+                { current.functions.push_back({ hex(m[2].str()), hex(m[3].str()) }); current.names.push_back(m[1].str()); }
+                else if (std::regex_search(line, m, reloc)) current.masks[hex(m[2].str())] = m[1].str() == "26" ? 2u : 1u;
+            }
+            close();
+        }
+        if (sections.empty()) return {};
+
+        // Huella de `samples` instrucciones repartidas; `mask` guarda 2 bits por muestra: 0 entera, 1 sin los 16 bits
+        // bajos (HI16 / LO16), 2 solo el codigo de operacion (salto)
+        auto signature = [&](const Section& s, uint32_t vram, uint32_t words, uint32_t samples, uint64_t& mask, uint32_t& hash) {
+            mask = 0; hash = 2166136261u;
+            for (uint32_t k = 0; k < samples; ++k)
+            {
+                const uint32_t at = vram + static_cast<uint32_t>(static_cast<uint64_t>(words) * k / samples) * 4u;
+                const size_t off = static_cast<size_t>(s.rom) + (at - s.vram);
+                uint32_t w = off + 4 <= rom.size() ? (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
+                                                     (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]) : 0u;
+                const auto found = s.masks.find(at);
+                const uint32_t kind = found == s.masks.end() ? 0u : found->second;
+                w &= kind == 0u ? 0xFFFFFFFFu : kind == 1u ? 0xFFFF0000u : 0xFC000000u;
+                mask |= static_cast<uint64_t>(kind) << (2 * k);
+                hash = (hash ^ w) * 16777619u;
+            }
+        };
+
+        std::ostringstream out, functions, table;
+        out << "\n// Overlays reubicables\n"
+               "extern int32_t* section_addresses;\n"
+               "typedef struct { uint32_t offset, words, hash; uint64_t mask; recomp_func_t* fn; } RelocFunc;\n"
+               "typedef struct { uint32_t index, words, first, count, hash; uint64_t mask; } RelocSection;\n";
+        uint32_t first = 0, highest = 0;
+        for (const Section& s : sections)
+        {
+            uint32_t end = s.vram, count = 0;
+            for (size_t i = 0; i < s.functions.size(); ++i)
+            {
+                const uint32_t vram = s.functions[i].first, words = s.functions[i].second / 4u;
+                if (!words) continue;
+                uint64_t mask; uint32_t hash;
+                signature(s, vram, words, (std::min)(words, 32u), mask, hash);
+                functions << "    { 0x" << std::hex << (vram - s.vram) << "u, 0x" << words << "u, 0x" << hash << "u, 0x" << mask << "ull, " << s.names[i] << " },\n";
+                end = (std::max)(end, vram + words * 4u);
+                ++count;
+            }
+            if (!count) continue;
+            uint64_t mask; uint32_t hash;
+            signature(s, s.vram, (end - s.vram) / 4u, (std::min)((end - s.vram) / 4u, 32u), mask, hash);
+            table << "    { " << std::dec << s.index << "u, 0x" << std::hex << (end - s.vram) / 4u << "u, " << std::dec << first << "u, " << count
+                  << "u, 0x" << std::hex << hash << "u, 0x" << mask << "ull },\n";
+            first += count;
+            highest = (std::max)(highest, s.index);
+        }
+        out << "static const RelocFunc kRelocFuncs[] = {\n" << functions.str() << "};\n"
+            << "static const RelocSection kRelocSections[] = {\n" << table.str() << "};\n"
+            << "#define RELOC_SECTIONS (sizeof(kRelocSections) / sizeof(kRelocSections[0]))\n"
+            << "static int32_t s_sectionAddress[" << (highest + 1) << "];\n"
+            << "static uint32_t s_loadedAt[RELOC_SECTIONS];  // direccion donde se vio cada overlay; 0 = nunca\n"
+               "static int reloc_matches(uint32_t vram, uint32_t words, uint64_t mask, uint32_t expected) {\n"
+               "    if ((vram & 0x007FFFFFu) + words * 4u > 0x00800000u) return 0;\n"
+               "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + (vram & 0x007FFFFFu));\n"
+               "    const uint32_t samples = words < 32u ? words : 32u;\n"
+               "    uint32_t hash = 2166136261u;\n"
+               "    for (uint32_t s = 0; s < samples; ++s) {\n"
+               "        const uint32_t kind = (uint32_t)(mask >> (2 * s)) & 3u;\n"
+               "        const uint32_t keep = kind == 0u ? 0xFFFFFFFFu : kind == 1u ? 0xFFFF0000u : 0xFC000000u;\n"
+               "        hash = (hash ^ (code[(uint64_t)words * s / samples] & keep)) * 16777619u;\n"
+               "    }\n"
+               "    return hash == expected;\n"
+               "}\n"
+               "static recomp_func_t* reloc_lookup(uint32_t vram) {\n"
+               "    if (vram < 0x80000400u || vram >= 0x80800000u || (vram & 3u)) return missing_lookup;\n"
+               "    section_addresses = s_sectionAddress;\n"
+               "    for (size_t i = 0; i < RELOC_SECTIONS; ++i) {\n"
+               "        const RelocSection* s = &kRelocSections[i];\n"
+               "        const uint32_t base = s_loadedAt[i];\n"
+               "        if (!base || vram - base >= s->words * 4u || !reloc_matches(base, s->words, s->mask, s->hash)) continue;\n"
+               "        for (uint32_t f = s->first; f < s->first + s->count; ++f)\n"
+               "            if (kRelocFuncs[f].offset == vram - base) { s_sectionAddress[s->index] = (int32_t)base; return kRelocFuncs[f].fn; }\n"
+               "    }\n"
+               "    for (size_t i = 0; i < RELOC_SECTIONS; ++i) {\n"
+               "        const RelocSection* s = &kRelocSections[i];\n"
+               "        for (uint32_t f = s->first; f < s->first + s->count; ++f) {\n"
+               "            const RelocFunc* r = &kRelocFuncs[f];\n"
+               "            const uint32_t base = vram - r->offset;\n"
+               "            if (base < 0x80000400u || (base & 15u) || !reloc_matches(vram, r->words, r->mask, r->hash) ||\n"
+               "                !reloc_matches(base, s->words, s->mask, s->hash)) continue;\n"
+               "            s_loadedAt[i] = base;\n"
+               "            s_sectionAddress[s->index] = (int32_t)base;\n"
+               "            return r->fn;\n"
+               "        }\n"
+               "    }\n"
+               "    return missing_lookup;\n"
+               "}\n";
+        return out.str();
+    }
+
+    // true si `fname` es codigo del juego: de un overlay reubicable o de un bloque comprimido sin libultra
+    bool isGameBlockFunction(const std::string& fname, const std::set<std::string>& libultra)
+    {
+        if (fname.rfind("func_", 0) == 0 && fname.find("_r", 5) != std::string::npos) return true;
+        const size_t suffix = fname.find("_c", 5);
+        return fname.rfind("func_", 0) == 0 && suffix != std::string::npos && !libultra.count(fname.substr(suffix));
+    }
+
+    // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
+    const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom,
+                                const std::set<std::string>& libultra)
+    {
+        if (fname.size() < 13 || isGameBlockFunction(fname, libultra)) return nullptr;
+        const bool inBlock = fname.rfind("func_", 0) == 0 && fname.size() > 13;
+        const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + (inBlock ? 5 : fname.size() - 8), nullptr, 16));
         size_t start = 0;
         for (const RomSection& s : sections)
             if (vram >= s.vram && vram - s.vram < s.size) { start = static_cast<size_t>(s.rom) + (vram - s.vram); break; }
@@ -461,6 +616,16 @@ if (!copyDirectoryRecursive(templateDir, androidOutDir, logs))
 return false;
 logs.push_back("Copiando plantilla a: " + androidOutDir);
 int copiedCount = 0;
+    std::set<std::string> osBlocks;  // bloques comprimidos que contienen libultra
+    {
+        std::filesystem::path image = std::filesystem::path(recompOutputDir) / "recomp_rom.z64";
+        if (std::filesystem::exists(image, ec))
+        {
+            std::ifstream in(image, std::ios::binary);
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            osBlocks = libultraBlocks(std::filesystem::path(recompOutputDir) / "symbols.toml", bytes);
+        }
+    }
     bool hasThreadScheduler = false;  // se engancho osStartThread: el runtime planifica los hilos por prioridad
     {
         std::filesystem::path recompDir = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "cpp" / "recomp";
@@ -498,6 +663,7 @@ return false;
                 std::ifstream inC(targetPath);
                 std::string lineC;
                 std::vector<std::string> patchedLines;
+                std::set<std::string> jumpVariables;
                 while (std::getline(inC, lineC))
                 {
                                         size_t fnTag = lineC.find("void func_");
@@ -508,7 +674,19 @@ return false;
                     }
                     // Una carga hacia $zero (solo para tocar la memoria) se genera como `0 = ...`, que no compila
                     const size_t first = lineC.find_first_not_of(" 	");
-                    if (first != std::string::npos && lineC.compare(first, 4, "0 = ") == 0) lineC.replace(first, 4, "(void)");
+                    if (first != std::string::npos && lineC.compare(first, 4, "0 = ") == 0)
+                    {
+                        // La conversion abarca toda la expresion: `0 = x >> 3` no puede quedar `(void)x >> 3`
+                        const size_t end = lineC.rfind(';');
+                        if (end != std::string::npos && end > first + 4) { lineC.insert(end, ")"); lineC.replace(first, 4, "(void)("); }
+                        else lineC.replace(first, 4, "(void)");  // la expresion sigue en otra linea
+                    }
+                    // La variable de una tabla de saltos declarada en el hueco de retardo de un salto sale repetida
+                    // (el hueco se duplica): las siguientes declaraciones de la funcion quedan como asignaciones
+                    if (lineC.rfind("RECOMP_FUNC ", 0) == 0) jumpVariables.clear();
+                    if (first != std::string::npos && lineC.compare(first, 13, "gpr jr_addend") == 0 &&
+                        !jumpVariables.insert(lineC.substr(first + 4, lineC.find(' ', first + 4) - first - 4)).second)
+                        lineC.erase(first, 4);
                     size_t eqPos = lineC.find(") = ");
                     size_t semiPos = lineC.rfind(';');
                     if (eqPos != std::string::npos && semiPos != std::string::npos && semiPos > eqPos + 4)
@@ -524,7 +702,15 @@ return false;
                             if (lineC.compare(trim, tlen, tags[t]) == 0)
                             {
                                 std::string args = lineC.substr(trim + tlen, eqPos - (trim + tlen));
-                                size_t comma = args.find(',');
+                                // La coma que separa desplazamiento y registro: en overlays reubicables el
+                                // desplazamiento es una macro con sus propios argumentos, RELOC_LO16(seccion, x)
+                                size_t comma = std::string::npos;
+                                for (size_t k = 0, depth = 0; k < args.size() && comma == std::string::npos; ++k)
+                                {
+                                    if (args[k] == '(') ++depth;
+                                    else if (args[k] == ')' && depth) --depth;
+                                    else if (args[k] == ',' && !depth) comma = k;
+                                }
                                 if (comma != std::string::npos)
                                 {
                                     std::string offStr = args.substr(0, comma);
@@ -558,8 +744,10 @@ copiedCount++;
                     size_t bodyStart = fullC.find('{', pos);
                     size_t bodyEnd = fullC.find("\n;}", bodyStart);
                     if (bodyStart == std::string::npos || bodyEnd == std::string::npos) break;
-                    // Bloques comprimidos (func_XXXXXXXX_cN): son codigo del juego, sin ganchos de libultra
-                    if (pos + 30 < fullC.size() && fullC[pos + 30] == '_') { pos = bodyEnd + 3; continue; }
+                    // Bloques comprimidos (func_XXXXXXXX_cN) sin libultra: son codigo del juego, sin ganchos
+                    const size_t nameEnd = fullC.find('(', pos + 17);
+                    if (nameEnd < bodyStart && isGameBlockFunction(fullC.substr(pos + 17, nameEnd - pos - 17), osBlocks))
+                    { pos = bodyEnd + 3; continue; }
                     std::string body = fullC.substr(bodyStart, bodyEnd - bodyStart);
 
                     // Mando (libultra): se sustituyen por la lectura tactil de main.cpp
@@ -770,7 +958,7 @@ copiedCount++;
         const std::vector<uint8_t> romBytes((std::istreambuf_iterator<char>(romIn)), std::istreambuf_iterator<char>());
         // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones de hardware reconocidas
         auto stubBody = [&](const std::string& fname) -> std::string {
-            if (const char* hook = hardwareHookFor(fname, romSections, romBytes))
+            if (const char* hook = hardwareHookFor(fname, romSections, romBytes, osBlocks))
             {
                 logs.push_back("Hardware HLE: " + fname + " -> " + hook);
                 return std::string("{ ") + hook + "(rdram, ctx); }";
@@ -851,7 +1039,7 @@ copiedCount++;
         std::vector<std::pair<uint32_t, std::string>> entries;
         for (const auto& fn : definedFuncs)
         {
-            if (fn.rfind("func_", 0) == 0 && fn.size() >= 13)
+            if (fn.rfind("func_", 0) == 0 && fn.size() >= 13 && fn.find("_r", 5) == std::string::npos)
             {
                 std::string hexPart = fn.substr(5, 8);
                 char* endp = nullptr;
@@ -918,6 +1106,13 @@ copiedCount++;
                           "    return missing_lookup;  // ningun overlay con esa direccion esta cargado\n"
                           "}\n";
             }
+            const std::string relocatable = relocatableTables(std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes);
+            if (!relocatable.empty())
+            {
+                if (shared.empty()) tblOut << "extern uint8_t* n64_rdram_base;\n";
+                tblOut << relocatable;
+            }
+            const char* const notFound = relocatable.empty() ? "missing_lookup" : "reloc_lookup(target)";
             tblOut << "\nrecomp_func_t* get_function(int32_t vram) {\n";
             tblOut << "    uint32_t target = (uint32_t)vram;\n";
             tblOut << "    size_t lo = 0, hi = sizeof(kFuncTable) / sizeof(kFuncTable[0]);\n";
@@ -928,7 +1123,7 @@ copiedCount++;
             tblOut << "        if (kFuncTable[mid].vram < target) lo = mid + 1;\n";
             tblOut << "        else hi = mid;\n";
             tblOut << "    }\n";
-            tblOut << "    return missing_lookup;\n";
+            tblOut << "    return " << notFound << ";\n";
             tblOut << "}\n";
             logs.push_back("Tabla de funciones VRAM generada: " + std::to_string(entries.size()) + " entradas.");
         }

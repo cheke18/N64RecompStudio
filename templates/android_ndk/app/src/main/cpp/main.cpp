@@ -133,6 +133,7 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
     tctx.r4 = (int32_t)arg;
     tctx.r29 = (sp >= 0x80000400u && sp < 0x80800000u) ? (int64_t)(int32_t)sp : 0xFFFFFFFF807EF000ULL;
     tctx.f_odd = &tctx.f0.u32h;  // FR=0: $f(n) impar = mitad alta de $f(n-1)
+    tctx.status_reg = 0x0000FF01u;  // SR de un hilo de libultra: interrupciones habilitadas (algunos juegos lo comprueban)
 
     tl_threadId = id; LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); for(int i=0;i<5;++i){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK #%d: t5Fn=0x%08X lastFn=0x%08X dma=%u sp=%u draws=%u", i+1, g_lastThread5Fn.load(), g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); } }).detach(); }
     savestate::threadBegin(key, &tctx);
@@ -220,7 +221,7 @@ static std::vector<uint8_t> g_romCopy;
 // ---- Eventos de libultra ---------------------------------------------------------------------
 // El exportador avisa de cada osSetEventMesg / osViSetEvent: el runtime envia esos mensajes como lo harian
 // las interrupciones, y el planificador propio del juego (graficos, audio) funciona sin trucos por juego.
-enum { OS_EVENT_SP = 4, OS_EVENT_SI = 5, OS_EVENT_AI = 6, OS_EVENT_PI = 8, OS_EVENT_DP = 9, OS_EVENT_COUNT = 16 };
+enum { OS_EVENT_SP = 4, OS_EVENT_SI = 5, OS_EVENT_AI = 6, OS_EVENT_VI = 7, OS_EVENT_PI = 8, OS_EVENT_DP = 9, OS_EVENT_COUNT = 16 };
 struct OsEvent { uint32_t mq = 0, msg = 0; };
 static OsEvent g_osEvents[OS_EVENT_COUNT], g_viEvent;  // protegidos por g_mqMutex
 static uint32_t g_viRetrace = 1;
@@ -564,6 +565,11 @@ extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
     ctx->r2 = 0;
 }
 // Requiere g_mqMutex tomado
+// Avisos de tarea terminada (SP / DP) que no cupieron en la cola del juego. Aqui las tareas acaban al instante,
+// con la cola aun llena de retrazos: perder el aviso dejaba al planificador del juego esperando para siempre
+static uint32_t g_deferredEvents[2];  // SP, DP; protegido por g_mqMutex
+static void deliverDeferredLocked(uint8_t* rdram);
+
 static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg) {
     int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
     int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
@@ -615,9 +621,25 @@ static bool postEventLocked(uint8_t* rdram, const OsEvent& ev) {
     return true;
 }
 
+static void deliverDeferredLocked(uint8_t* rdram) {
+    for (int i = 0; i < 2; ++i) {
+        if (!g_deferredEvents[i] || !postEventLocked(rdram, g_osEvents[i ? OS_EVENT_DP : OS_EVENT_SP])) continue;
+        --g_deferredEvents[i];
+        g_mqCv.notify_all();
+    }
+}
+
 static void postOsEvent(uint8_t* rdram, int event) {
     bool sent;
-    { std::lock_guard<std::mutex> lk(g_mqMutex); sent = postEventLocked(rdram, g_osEvents[event]); }
+    {
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        sent = postEventLocked(rdram, g_osEvents[event]);
+        if (!sent && gsched::active() && (event == OS_EVENT_SP || event == OS_EVENT_DP) && g_osEvents[event].mq) {
+            ++g_deferredEvents[event == OS_EVENT_DP ? 1 : 0];
+            static int s_logs = 0;
+            if (s_logs < 8) { ++s_logs; LOGI("Aviso %s aplazado: cola 0x%08X llena", event == OS_EVENT_DP ? "DP" : "SP", g_osEvents[event].mq); }
+        }
+    }
     if (sent) g_mqCv.notify_all();
 }
 
@@ -699,6 +721,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)((first + 1) % msgCount));
             n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount - 1));
             if (flag == 1) { QueueHistory& h = g_queueHistory[mq]; h.tick = g_vblankTick; h.periodic = h.pulsed; }
+            deliverDeferredLocked(rdram);  // acaba de quedar un hueco
             if (gsched::active()) { gsched::signal(); if (scheduled) gsched::checkpoint(lk); }
             else if (waitMark.on) yieldToHigherPriority(rdram, lk);
             ctx->r2 = 0;
@@ -732,8 +755,11 @@ static void pulseOsEventQueues(uint8_t* rdram, bool vblank) {
     {
         std::lock_guard<std::mutex> lk(g_mqMutex);
         if (vblank) ++g_vblankTick;
-        // Con planificador y eventos reales cada cola tiene remitente: un mensaje inventado rompe el juego
-        if (gsched::active() && g_nativeEvents.load()) { g_mqCv.notify_all(); return; }
+        // Con planificador y eventos reales cada cola tiene remitente: un mensaje inventado rompe el juego. Vale
+        // en cuanto osSetEventMesg avisa de los gestores de video o cartucho: durante el arranque, antes de que
+        // el juego registre SP, un mensaje falso hacia creer terminada una carga que seguia en curso
+        if (gsched::active() && (g_nativeEvents.load() || g_osEvents[OS_EVENT_VI].mq != 0 || g_osEvents[OS_EVENT_PI].mq != 0))
+            { g_mqCv.notify_all(); return; }
         const uint64_t now = perfNowNs();
         for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it)) {
             const auto h = g_queueHistory.find(*it);
@@ -833,7 +859,12 @@ static void vblankThreadMain() {
             static uint32_t s_retrace = 0;
             {
                 std::lock_guard<std::mutex> lk(g_mqMutex);
-                if (++s_retrace >= g_viRetrace) { s_retrace = 0; postEventLocked(g_rdram, g_viEvent); }
+                deliverDeferredLocked(g_rdram);  // antes de que el retrazo ocupe el hueco
+                // Con el planificador, el VBlank llega como en la consola a la cola del gestor de video de libultra:
+                // el cambia de framebuffer (algunos juegos esperan a verlo) y avisa al juego. Sin gestor, o en
+                // los proyectos antiguos, el aviso va directo a la cola de osViSetEvent
+                if (gsched::active() && g_osEvents[OS_EVENT_VI].mq != 0) postEventLocked(g_rdram, g_osEvents[OS_EVENT_VI]);
+                else if (++s_retrace >= g_viRetrace) { s_retrace = 0; postEventLocked(g_rdram, g_viEvent); }
             }
             pulseOsEventQueues(g_rdram, true);  // avisa tambien a quien espera (colas sin remitente, p. ej. temporizadores)
             if (g_stepVblanks.load() > 0) --g_stepVblanks;
@@ -1191,6 +1222,7 @@ static void cpuThreadMain() {
     recomp_context ctx{};
     ctx.r29 = 0xFFFFFFFF807FFF00ULL;
     ctx.f_odd = &ctx.f0.u32h;
+    ctx.status_reg = 0x0000FF01u;
 
     recomp_func_t* entryFn = get_function((int32_t)g_entryPoint);
     g_cpuRunning = true;

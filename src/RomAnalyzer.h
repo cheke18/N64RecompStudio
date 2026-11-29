@@ -23,6 +23,9 @@ struct FunctionInfo {
     uint32_t size;
 };
 
+// Reubicacion de una instruccion de un overlay (tipos MIPS: 2 = palabra, 4 = salto, 5 = HI16, 6 = LO16)
+struct SectionReloc { uint32_t vram = 0, target = 0, type = 0; };
+
 // Seccion de codigo deducida de la ROM (la primera es el segmento principal)
 struct CodeSection {
     uint32_t rom = 0, vram = 0, size = 0, textEnd = 0;  // textEnd: fin del codigo (vram)
@@ -32,6 +35,12 @@ struct CodeSection {
     // > 0: codigo extraido de un bloque comprimido; `rom` es su posicion en la imagen ampliada. Pueden compartir
     // vram entre si: sus funciones llevan el sufijo _c<block> y el runtime elige segun lo cargado en RDRAM
     uint32_t block = 0, packedRom = 0;
+    // > 0: overlay reubicable (el juego lo carga en una direccion libre y corrige sus instrucciones). `vram` es
+    // la direccion con la que se enlazo; sus funciones llevan el sufijo _r<overlay>
+    uint32_t overlay = 0;
+    std::vector<SectionReloc> relocs;      // las del codigo, ordenadas por direccion
+    std::vector<uint32_t> entries;         // comienzos de funcion que prueban sus reubicaciones
+    std::vector<uint32_t> tableTargets;    // destinos de tablas de saltos
 };
 
 // Bloque comprimido cuyo contenido parece codigo (solo informativo)
@@ -89,7 +98,7 @@ public:
 
 private:
     void detectSections(const uint8_t* data, size_t size);
-    void addCompressedSections(const uint8_t* data, size_t size);
+    void addCompressedSections(const uint8_t* data, size_t size, const std::vector<uint32_t>& skip);
     uint32_t mainVram() const;
 
     std::vector<CodeSection> sections_;

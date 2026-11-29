@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <vector>
 #include <set>
+#include <map>
 #include <regex>
 #include <cctype>
 
@@ -79,6 +80,63 @@ namespace
         return s;
     }
 
+    // La build de depuracion de N64Recomp abre un aviso modal ("Debug Assertion Failed") cuando falla con una
+    // funcion, y se queda esperando una respuesta. Se ejecuta en un escritorio propio, que no se ve, y en cuanto
+    // aparece un aviso se cierra el proceso (esa funcion queda sin recompilar)
+    struct QuietDesktop
+    {
+        char name[24] = "N64RecompStudioOculto";
+        HDESK handle = CreateDesktopA(name, nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+        ~QuietDesktop() { if (handle) CloseDesktop(handle); }
+    };
+
+    QuietDesktop& quietDesktop()
+    {
+        static QuietDesktop desktop;
+        return desktop;
+    }
+
+    bool showsDialog(DWORD processId)
+    {
+        struct Search { DWORD processId; bool found; } search{ processId, false };
+        const WNDENUMPROC check = [](HWND window, LPARAM param) -> BOOL {
+            Search& s = *reinterpret_cast<Search*>(param);
+            DWORD owner = 0;
+            char type[16] = {};
+            GetWindowThreadProcessId(window, &owner);
+            if (owner == s.processId && GetClassNameA(window, type, sizeof(type)) && std::string(type) == "#32770") s.found = true;
+            return s.found ? FALSE : TRUE;
+        };
+        if (quietDesktop().handle) EnumDesktopWindows(quietDesktop().handle, check, reinterpret_cast<LPARAM>(&search));
+        else EnumWindows(check, reinterpret_cast<LPARAM>(&search));
+        return search.found;
+    }
+
+    // CreateProcess sin ventanas ni avisos de error de Windows
+    BOOL startQuiet(std::string& commandLine, const char* workDir, STARTUPINFOA& si, PROCESS_INFORMATION& pi)
+    {
+        if (quietDesktop().handle) si.lpDesktop = quietDesktop().name;
+        const UINT mode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);  // el hijo lo hereda
+        const BOOL started = CreateProcessA(nullptr, commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                            nullptr, workDir, &si, &pi);
+        SetErrorMode(mode);
+        return started;
+    }
+
+    // Espera al proceso; false si hubo que cerrarlo (plazo agotado o aviso de error)
+    bool waitQuiet(const PROCESS_INFORMATION& pi, DWORD timeoutMs)
+    {
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (GetTickCount64() < deadline)
+        {
+            if (WaitForSingleObject(pi.hProcess, 100) != WAIT_TIMEOUT) return true;
+            if (showsDialog(pi.dwProcessId)) break;
+        }
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+        return false;
+    }
+
     void runHidden(const std::filesystem::path& exe, const std::filesystem::path& config,
                    const std::filesystem::path& workDir, DWORD timeoutMs)
     {
@@ -93,14 +151,9 @@ namespace
         si.hStdOutput = hLog;
         si.hStdError = hLog;
         PROCESS_INFORMATION pi{};
-        if (CreateProcessA(nullptr, commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                           workDir.string().c_str(), &si, &pi))
+        if (startQuiet(commandLine, workDir.string().c_str(), si, pi))
         {
-            if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT)
-            {
-                TerminateProcess(pi.hProcess, 1);
-                WaitForSingleObject(pi.hProcess, 2000);
-            }
+            waitQuiet(pi, timeoutMs);
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
         }
@@ -138,7 +191,7 @@ namespace
         out.append(last, code.cend());
         code = std::move(out);
 
-        const std::regex call("(func_[0-9a-f]{8}(?:_c[0-9]+)?)\\(rdram, ctx\\)");
+        const std::regex call("(func_[0-9a-f]{8}(?:_[cr][0-9]+)?)\\(rdram, ctx\\)");
         for (std::sregex_iterator it(code.begin(), code.end(), call), stop; it != stop; ++it)
             referenced.insert((*it)[1].str());
     }
@@ -173,12 +226,45 @@ namespace
         return std::regex_search(header, m, line) ? static_cast<uint32_t>(std::stoul(m[2].str(), nullptr, 16)) : 0u;
     }
 
+    // Cabeceras de todas las secciones en su orden y, para las reubicables, su lista de reubicaciones
+    struct SectionList { std::vector<std::string> headers; std::map<std::string, std::string> relocs; };
+
+    SectionList parseSections(const std::filesystem::path& path)
+    {
+        SectionList list;
+        std::istringstream in(readFile(path));
+        std::string line, header, relocs;
+        bool open = false, inRelocs = false;
+        auto close = [&]() {
+            if (!open) return;
+            list.headers.push_back(header);
+            if (!relocs.empty()) list.relocs[header] = relocs;
+        };
+        while (std::getline(in, line))
+        {
+            if (line == "[[section]]") { close(); header.clear(); relocs.clear(); open = true; inRelocs = false; }
+            else if (line.rfind("relocs = [", 0) == 0) { relocs = line + "\n"; inRelocs = true; }
+            else if (inRelocs) { relocs += line + "\n"; inRelocs = line != "]"; }
+            else if (line.rfind("rom", 0) == 0 || line.rfind("vram", 0) == 0 || line.rfind("size", 0) == 0 || line.rfind("name", 0) == 0)
+                header += line + "\n";
+        }
+        close();
+        return list;
+    }
+
     // Escribe symbols.toml/config.toml para compilar solo `target`. Los destinos de sus JAL se
     // declaran como stubs: asi las llamadas se resuelven por nombre, tambien entre secciones.
-    void writeSubset(const TomlEntry& target, const std::vector<TomlEntry>& all, const std::vector<uint8_t>& rom,
-                     const std::filesystem::path& romFile, const std::filesystem::path& dir)
+    void writeSubset(const TomlEntry& target, const std::vector<TomlEntry>& all, const SectionList& list,
+                     const std::vector<uint8_t>& rom, const std::filesystem::path& romFile, const std::filesystem::path& dir)
     {
-        std::vector<std::pair<std::string, std::vector<const TomlEntry*>>> sections{ { target.sectionHeader, { &target } } };
+        std::vector<std::pair<std::string, std::vector<const TomlEntry*>>> sections;
+        // Con secciones reubicables el codigo generado las nombra por su posicion: van todas y en su orden
+        if (!list.relocs.empty()) for (const std::string& header : list.headers) sections.push_back({ header, {} });
+        {
+            auto own = std::find_if(sections.begin(), sections.end(), [&](const auto& s) { return s.first == target.sectionHeader; });
+            if (own == sections.end()) own = sections.insert(sections.end(), { target.sectionHeader, {} });
+            own->second.push_back(&target);
+        }
         std::vector<std::string> stubs;
         std::set<uint32_t> added{ target.vram };
         const size_t start = sectionValue(target.sectionHeader, "rom") + (target.vram - sectionValue(target.sectionHeader, "vram"));
@@ -213,7 +299,10 @@ namespace
         {
             symbols << "[[section]]\n" << section.first << "\nfunctions = [\n";
             for (const TomlEntry* e : section.second) symbols << e->line << "\n";
-            symbols << "]\n\n";
+            symbols << "]\n";
+            const auto relocs = list.relocs.find(section.first);
+            if (relocs != list.relocs.end()) symbols << relocs->second;
+            symbols << "\n";
         }
 
         std::ofstream config(dir / "config.toml", std::ios::trunc);
@@ -255,6 +344,7 @@ namespace
         std::vector<TomlEntry> pending;
         std::set<std::string> seen;
         const std::vector<TomlEntry> symbols = parseSymbols(outDir / "symbols.toml");
+        const SectionList sectionList = parseSections(outDir / "symbols.toml");
         for (const TomlEntry& e : symbols)
         {
             if (e.size / 4 <= kMainRecompMaxInstructions || defined.count(e.name) || !seen.insert(e.name).second) continue;
@@ -280,7 +370,7 @@ namespace
         {
             const std::filesystem::path dir = workRoot / e.name;
             std::filesystem::create_directories(dir / "c", ec);
-            writeSubset(e, symbols, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
+            writeSubset(e, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
             runHidden(exe, dir / "config.toml", dir, 200000);
 
             std::string body;
@@ -452,25 +542,15 @@ bool RecompilerEngine::recompileRom(
         PROCESS_INFORMATION processInfo;
         ZeroMemory(&processInfo, sizeof(processInfo));
 
-        if (!CreateProcessA(
-                nullptr,
-                commandLine.data(),
-                nullptr, nullptr, TRUE,
-                CREATE_NO_WINDOW, nullptr, nullptr,
-                &startupInfo, &processInfo))
+        if (!startQuiet(commandLine, nullptr, startupInfo, processInfo))
         {
             logs.push_back("ERROR: No se pudo ejecutar N64Recomp.exe (WinError: " + std::to_string(GetLastError()) + ").");
             if (hLogFile != INVALID_HANDLE_VALUE) CloseHandle(hLogFile);
             return false;
         }
 
-        DWORD waitRes = WaitForSingleObject(processInfo.hProcess, 300000);
-        if (waitRes == WAIT_TIMEOUT)
-        {
-            logs.push_back("ADVERTENCIA: N64Recomp excedio 60s, deteniendo proceso.");
-            TerminateProcess(processInfo.hProcess, 1);
-            WaitForSingleObject(processInfo.hProcess, 2000);
-        }
+        if (!waitQuiet(processInfo, 300000))
+            logs.push_back("ADVERTENCIA: N64Recomp no termino (fallo o mas de 5 minutos); proceso detenido.");
 
         DWORD exitCode = 0;
         GetExitCodeProcess(processInfo.hProcess, &exitCode);

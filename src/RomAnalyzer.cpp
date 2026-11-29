@@ -91,7 +91,7 @@ bool RomAnalyzer::readHeader(const uint8_t* data, size_t size)
 // ---- Deteccion generica de codigo ------------------------------------------------------------
 // Secciones sin comprimir: grupos de `jr ra` en la ROM; su direccion virtual es la que hace caer mas
 // destinos `jal` en comienzos de funcion, y sus limites en ROM salen de las referencias de carga del juego.
-// Bloques comprimidos (MIO0 / Yay0 / Yaz0): solo se informa de los que parecen contener codigo.
+// Bloques comprimidos (MIO0 / Yay0 / Yaz0 / RZIP): solo se informa de los que parecen contener codigo.
 namespace
 {
     constexpr uint32_t kJrRaWord = 0x03E00008u;
@@ -198,6 +198,20 @@ namespace
 
     bool confident(const Vote& v) { return v.votes >= 8 && v.votes >= 2 * v.second; }
 
+    // Destinos JAL que caen en un comienzo de funcion si el bloque se carga en `base`
+    uint32_t votesFor(const Bytes& code, uint32_t base)
+    {
+        std::set<uint32_t> targets;
+        for (size_t off = 0; off + 4 <= code.n; off += 4)
+        {
+            const uint32_t w = code.word(off);
+            if ((w >> 26) != 3u) continue;
+            const uint32_t target = 0x80000000u | ((w & 0x03FFFFFFu) << 2);
+            if (target >= base && target - base + 4 <= code.n && isPrologue(code.word(target - base))) targets.insert(target);
+        }
+        return static_cast<uint32_t>(targets.size());
+    }
+
     // Pares {inicio, fin} de ROM que el juego usa para cargar bloques: dos palabras seguidas (tablas y
     // comandos de carga) o dos constantes lui/addiu cercanas (argumentos de una DMA)
     struct LoadRef { uint32_t start, end, precedingWord; };
@@ -275,6 +289,7 @@ namespace
         }
         sections.push_back(primary);
 
+        uint32_t sharedCount = 0;  // secciones sin comprimir que comparten direccion con otra
         for (size_t i = next; i < clusters.size(); ++i)
         {
             const Cluster& c = clusters[i];
@@ -308,20 +323,218 @@ namespace
             s.votes = v.votes; s.secondVotes = v.second;
             if ((s.vram & 3u) || s.vram < 0x80000400u || s.vram >= 0x80800000u) continue;
 
-            // La tabla de funciones se indexa solo por direccion: no admite secciones que se solapen
+            // Overlays que se turnan en la misma zona: sus funciones llevan sufijo y el runtime elige segun lo que
+            // haya en RDRAM. Lo que pisaria el codigo principal no se recompila
+            bool clashes = false;
             for (const CodeSection& o : sections)
             {
-                const uint32_t oEnd = (&o == &sections.front()) ? o.textEnd : o.vram + o.size;
-                if (o.recompile && s.vram < oEnd && o.vram < s.vram + s.size) s.recompile = false;
+                const bool primaryCode = &o == &sections.front();
+                const uint32_t oEnd = primaryCode ? o.textEnd : o.vram + o.size;
+                if (!o.recompile || s.vram >= oEnd || o.vram >= s.vram + s.size) continue;
+                if (primaryCode) s.recompile = false;
+                else clashes = true;
             }
+            if (clashes && s.recompile) s.block = ++sharedCount;
             sections.push_back(s);
         }
         return sections;
     }
 
     // ---- Descompresores ----
+    // DEFLATE (RFC 1951) sin cabeceras: lo que Rare guarda tras la marca 0x1172 de sus bloques RZIP
+    class Inflater
+    {
+    public:
+        Inflater(const uint8_t* data, size_t size, std::vector<uint8_t>& out, size_t expected)
+            : in_(data), n_(size), out_(out), expected_(expected) {}
+
+        // Bytes de entrada leidos (el ultimo puede estar a medias)
+        size_t consumed() const { return pos_; }
+
+        bool run()
+        {
+            for (bool last = false; !last;)
+            {
+                last = bits(1) != 0;
+                const uint32_t type = bits(2);
+                bool ok = false;
+                if (type == 0) ok = stored();
+                else if (type == 1) ok = fixedBlock();
+                else if (type == 2) ok = dynamicBlock();
+                if (!ok || failed_) return false;
+            }
+            return out_.size() == expected_;
+        }
+
+    private:
+        struct Huffman { uint16_t count[16]; uint16_t symbol[288]; };
+
+        uint32_t bits(int need)
+        {
+            while (held_ < need)
+            {
+                if (pos_ >= n_) { failed_ = true; return 0; }
+                buffer_ |= static_cast<uint32_t>(in_[pos_++]) << held_;
+                held_ += 8;
+            }
+            const uint32_t value = buffer_ & ((1u << need) - 1u);
+            buffer_ >>= need;
+            held_ -= need;
+            return value;
+        }
+
+        // false si las longitudes describen mas codigos de los que caben
+        static bool build(Huffman& h, const uint8_t* lengths, int symbols)
+        {
+            std::memset(h.count, 0, sizeof(h.count));
+            for (int i = 0; i < symbols; ++i) ++h.count[lengths[i]];
+            int left = 1;
+            for (int len = 1; len < 16; ++len) { left = (left << 1) - h.count[len]; if (left < 0) return false; }
+            uint16_t next[16] = {};
+            for (int len = 1; len < 15; ++len) next[len + 1] = static_cast<uint16_t>(next[len] + h.count[len]);
+            for (int i = 0; i < symbols; ++i) if (lengths[i]) h.symbol[next[lengths[i]]++] = static_cast<uint16_t>(i);
+            return true;
+        }
+
+        int decode(const Huffman& h)
+        {
+            int code = 0, first = 0, index = 0;
+            for (int len = 1; len < 16; ++len)
+            {
+                code |= static_cast<int>(bits(1));
+                const int count = h.count[len];
+                if (code - first < count) return h.symbol[index + code - first];
+                index += count;
+                first = (first + count) << 1;
+                code <<= 1;
+                if (failed_) break;
+            }
+            return -1;
+        }
+
+        bool stored()
+        {
+            buffer_ = 0; held_ = 0;
+            if (pos_ + 4 > n_) return false;
+            const size_t length = in_[pos_] | (static_cast<size_t>(in_[pos_ + 1]) << 8);
+            if ((length ^ 0xFFFFu) != (in_[pos_ + 2] | (static_cast<size_t>(in_[pos_ + 3]) << 8))) return false;
+            pos_ += 4;
+            if (pos_ + length > n_ || out_.size() + length > expected_) return false;
+            out_.insert(out_.end(), in_ + pos_, in_ + pos_ + length);
+            pos_ += length;
+            return true;
+        }
+
+        bool codes(const Huffman& literals, const Huffman& distances)
+        {
+            static const uint16_t lengthBase[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+            static const uint8_t lengthExtra[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+            static const uint16_t distanceBase[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+            static const uint8_t distanceExtra[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+            for (;;)
+            {
+                int symbol = decode(literals);
+                if (symbol < 0 || failed_) return false;
+                if (symbol == 256) return true;
+                if (symbol < 256)
+                {
+                    if (out_.size() >= expected_) return false;
+                    out_.push_back(static_cast<uint8_t>(symbol));
+                    continue;
+                }
+                symbol -= 257;
+                if (symbol >= 29) return false;
+                const size_t length = lengthBase[symbol] + bits(lengthExtra[symbol]);
+                const int code = decode(distances);
+                if (code < 0 || code >= 30) return false;
+                const size_t back = distanceBase[code] + bits(distanceExtra[code]);
+                if (back > out_.size() || out_.size() + length > expected_) return false;
+                for (size_t k = 0; k < length; ++k) out_.push_back(out_[out_.size() - back]);
+            }
+        }
+
+        bool fixedBlock()
+        {
+            uint8_t lengths[288];
+            for (int i = 0; i < 288; ++i) lengths[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+            Huffman literals, distances;
+            if (!build(literals, lengths, 288)) return false;
+            std::memset(lengths, 5, 30);
+            return build(distances, lengths, 30) && codes(literals, distances);
+        }
+
+        bool dynamicBlock()
+        {
+            static const uint8_t order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+            const int literalCount = static_cast<int>(bits(5)) + 257, distanceCount = static_cast<int>(bits(5)) + 1;
+            const int lengthCount = static_cast<int>(bits(4)) + 4;
+            if (literalCount > 286 || distanceCount > 30) return false;
+            uint8_t lengths[320] = {};
+            for (int i = 0; i < lengthCount; ++i) lengths[order[i]] = static_cast<uint8_t>(bits(3));
+            Huffman meta, literals, distances;
+            if (!build(meta, lengths, 19)) return false;
+            const int total = literalCount + distanceCount;
+            for (int i = 0; i < total;)
+            {
+                const int symbol = decode(meta);
+                if (symbol < 0 || failed_) return false;
+                if (symbol < 16) { lengths[i++] = static_cast<uint8_t>(symbol); continue; }
+                uint8_t value = 0;
+                int repeat = 0;
+                if (symbol == 16) { if (!i) return false; value = lengths[i - 1]; repeat = 3 + static_cast<int>(bits(2)); }
+                else if (symbol == 17) repeat = 3 + static_cast<int>(bits(3));
+                else repeat = 11 + static_cast<int>(bits(7));
+                if (i + repeat > total) return false;
+                while (repeat--) lengths[i++] = value;
+            }
+            return build(literals, lengths, literalCount) && build(distances, lengths + literalCount, distanceCount) &&
+                   codes(literals, distances);
+        }
+
+        const uint8_t* in_;
+        size_t n_, pos_ = 0;
+        uint32_t buffer_ = 0;
+        int held_ = 0;
+        bool failed_ = false;
+        std::vector<uint8_t>& out_;
+        size_t expected_;
+    };
+
+    // `next`: posicion en la ROM del primer byte posterior al bloque
+    bool decompressRzip(const Bytes& rom, size_t off, std::vector<uint8_t>& out, size_t* next = nullptr)
+    {
+        if (off + 8 > rom.n) return false;
+        const uint32_t size = rom.word(off + 2);
+        // Los tres primeros bits del flujo: el tipo de bloque 3 no existe
+        if (size < 64 || size > 0x400000u || (rom.d[off + 6] & 6u) == 6u) return false;
+        out.clear(); out.reserve(size);
+        Inflater inflater(rom.d + off + 6, rom.n - off - 6, out, size);
+        if (!inflater.run()) return false;
+        if (next) *next = off + 6 + inflater.consumed();
+        return true;
+    }
+
+    // Rare guarda cada modulo como dos bloques seguidos, codigo y datos, que quedan contiguos en RAM: las
+    // tablas de saltos y de punteros estan en el segundo. Se anaden a `code` si el bloque siguiente no es codigo
+    void appendRzipData(const Bytes& rom, size_t off, std::vector<uint8_t>& code)
+    {
+        std::vector<uint8_t> first, data;
+        size_t end = 0;
+        if (!decompressRzip(rom, off, first, &end)) return;
+        for (size_t at = end; at < end + 16 && at + 8 <= rom.n; ++at)
+        {
+            if (rom.d[at] != 0x11 || rom.d[at + 1] != 0x72 || !decompressRzip(rom, at, data)) continue;
+            size_t returns = 0;
+            for (size_t p = 0; p + 4 <= data.size(); p += 4)
+                returns += Bytes{ data.data(), data.size() }.word(p) == kJrRaWord;
+            if (returns * 400u < data.size() / 4 || returns < 2) code.insert(code.end(), data.begin(), data.end());
+            return;
+        }
+    }
+
     bool decompressBlock(const Bytes& rom, size_t off, std::vector<uint8_t>& out)
     {
+        if (rom.d[off] == 0x11 && rom.d[off + 1] == 0x72) return decompressRzip(rom, off, out);
         const uint32_t size = rom.word(off + 4);
         if (size < 64 || size > 0x400000u) return false;
         out.clear(); out.reserve(size);
@@ -371,16 +584,166 @@ namespace
         return true;
     }
 
-    std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[3])
+    // ---- Overlays reubicables --------------------------------------------------------------
+    // Zelda (OoT y MM): una tabla de archivos {inicio, fin, inicio en ROM, fin en ROM comprimido} y, al final de
+    // cada overlay, el tamano de sus secciones y la lista de instrucciones que hay que reubicar al cargarlo. La
+    // direccion con la que se enlazo figura en una tabla del juego: {inicio, fin, vramInicio, vramFin}
+    struct RelocOverlay { CodeSection section; std::vector<uint8_t> bytes; };
+
+    std::vector<RelocOverlay> findRelocatableOverlays(const Bytes& rom)
+    {
+        std::vector<RelocOverlay> overlays;
+        size_t table = 0;
+        for (size_t off = 0x1000; off + 32 <= rom.n && off < 0x40000; off += 16)
+            if (rom.word(off) == 0 && rom.word(off + 4) == 0x1060 && rom.word(off + 8) == 0 && rom.word(off + 12) == 0 &&
+                rom.word(off + 16) == 0x1060) { table = off; break; }
+        if (!table) return overlays;
+
+        std::map<std::pair<uint32_t, uint32_t>, std::vector<uint8_t>> files;  // {inicio, fin} -> contenido
+        std::map<std::pair<uint32_t, uint32_t>, uint32_t> packedAt;
+        for (size_t off = table; off + 16 <= rom.n; off += 16)
+        {
+            const uint32_t start = rom.word(off), end = rom.word(off + 4), at = rom.word(off + 8), packedEnd = rom.word(off + 12);
+            if (!end) break;
+            if (at == 0xFFFFFFFFu || end <= start || end - start > 0x400000u || at >= rom.n) continue;
+            std::vector<uint8_t> bytes;
+            if (!packedEnd) { if (at + static_cast<size_t>(end - start) > rom.n) continue; bytes.assign(rom.d + at, rom.d + at + (end - start)); }
+            else if (at + 16 > rom.n || std::memcmp(rom.d + at, "Yaz0", 4) != 0 || !decompressBlock(rom, at, bytes)) continue;
+            packedAt[{ start, end }] = at;
+            files.emplace(std::make_pair(start, end), std::move(bytes));
+        }
+
+        std::map<std::pair<uint32_t, uint32_t>, uint32_t> linked;  // archivo -> direccion de enlace
+        for (const auto& file : files)
+        {
+            const Bytes d{ file.second.data(), file.second.size() };
+            for (size_t off = 0; off + 16 <= d.n; off += 4)
+            {
+                const uint32_t vram = d.word(off + 8), vramEnd = d.word(off + 12);
+                if (vram < 0x80800000u || vram >= 0x81000000u || (vram & 15u) || vramEnd <= vram) continue;
+                const auto key = std::make_pair(d.word(off), d.word(off + 4));
+                if (key.second <= key.first || !files.count(key)) continue;
+                const uint32_t length = key.second - key.first;
+                if (vramEnd - vram >= length && vramEnd - vram < length + 0x40000u) linked.emplace(key, vram);
+            }
+        }
+
+        for (const auto& entry : linked)
+        {
+            std::vector<uint8_t>& bytes = files[entry.first];
+            const Bytes d{ bytes.data(), bytes.size() };
+            if (d.n < 32 || (d.n & 3u)) continue;
+            const uint32_t back = d.word(d.n - 4);
+            if (back < 24 || back > d.n || (back & 3u)) continue;
+            const size_t header = d.n - back;
+            const uint64_t text = d.word(header), data = d.word(header + 4), rodata = d.word(header + 8), count = d.word(header + 16);
+            if (!text || (text & 3u) || text + data + rodata > header || header + 20 + count * 4 + 4 > d.n) continue;
+            const uint64_t bases[4] = { 0, 0, text, text + data };  // por identificador de seccion: 1, 2 y 3
+            const uint32_t vram = entry.second, textEnd = vram + static_cast<uint32_t>(text);
+
+            RelocOverlay o;
+            o.section.vram = vram;
+            o.section.textEnd = textEnd;
+            o.section.size = static_cast<uint32_t>(d.n);
+            o.section.packedRom = packedAt[entry.first];
+            std::set<uint32_t> entries{ vram }, tableTargets;
+            struct High { size_t index = 0; uint32_t word = 0; bool set = false; } high[32];
+            bool valid = true;
+            for (uint64_t i = 0; valid && i < count; ++i)
+            {
+                const uint32_t r = d.word(header + 20 + static_cast<size_t>(i) * 4);
+                const uint32_t section = r >> 30, type = (r >> 24) & 0x3Fu;
+                const uint64_t at = bases[section] + (r & 0x00FFFFFFu);
+                if (!section || at + 4 > header) { valid = false; break; }
+                const uint32_t word = d.word(static_cast<size_t>(at));
+                const bool inText = section == 1;
+                const uint32_t address = vram + static_cast<uint32_t>(at);
+                if (type == 2u)
+                {
+                    // Un puntero a codigo desde .data es una funcion; desde .rodata, una entrada de tabla de saltos
+                    if (word >= vram && word < textEnd) (section == 2 ? entries : tableTargets).insert(word);
+                }
+                else if (!inText) continue;
+                else if (type == 4u)
+                {
+                    const uint32_t target = 0x80000000u | ((word & 0x03FFFFFFu) << 2);
+                    if (target >= vram && target < textEnd) entries.insert(target);
+                    o.section.relocs.push_back({ address, target, type });
+                }
+                else if (type == 5u)
+                {
+                    const uint32_t reg = (word >> 16) & 0x1Fu;
+                    high[reg] = { o.section.relocs.size(), word, true };
+                    o.section.relocs.push_back({ address, 0, type });
+                }
+                else if (type == 6u)
+                {
+                    const High& hi = high[(word >> 21) & 0x1Fu];
+                    if (!hi.set) { valid = false; break; }
+                    const uint32_t target = (hi.word << 16) + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(word & 0xFFFFu)));
+                    if (!o.section.relocs[hi.index].target) o.section.relocs[hi.index].target = target;
+                    if (target >= vram && target < textEnd && !(target & 3u)) entries.insert(target);
+                    o.section.relocs.push_back({ address, target, type });
+                }
+                else valid = false;
+            }
+            if (!valid) continue;
+            auto& relocs = o.section.relocs;
+            relocs.erase(std::remove_if(relocs.begin(), relocs.end(), [](const SectionReloc& r) { return r.type == 5u && !r.target; }), relocs.end());
+            std::sort(relocs.begin(), relocs.end(), [](const SectionReloc& x, const SectionReloc& y) { return x.vram < y.vram; });
+            for (uint32_t t : tableTargets) entries.erase(t);
+            o.section.entries.assign(entries.begin(), entries.end());
+            o.section.tableTargets.assign(tableTargets.begin(), tableTargets.end());
+            o.bytes = std::move(bytes);
+            overlays.push_back(std::move(o));
+        }
+        return overlays;
+    }
+
+    // Funciones de un overlay: de cada comienzo probado a su retorno; el codigo que queda entre una y la
+    // siguiente es otra funcion (a la que nadie llama por su direccion)
+    std::vector<std::pair<uint32_t, uint32_t>> overlayFunctions(const std::vector<uint8_t>& image, const CodeSection& s)
+    {
+        auto word = [&](uint32_t vram) { return Bytes{ image.data(), image.size() }.word(s.rom + (vram - s.vram)); };
+        std::vector<std::pair<uint32_t, uint32_t>> functions;
+        size_t next = 0;
+        for (uint32_t start = s.vram; start < s.textEnd;)
+        {
+            while (next < s.entries.size() && s.entries[next] <= start) ++next;
+            const uint32_t limit = next < s.entries.size() ? s.entries[next] : s.textEnd;
+            if (word(start) == 0 && !std::binary_search(s.entries.begin(), s.entries.end(), start)) { start += 4; continue; }
+            uint32_t farthest = start, end = limit;
+            for (uint32_t cur = start; cur + 4 <= limit; cur += 4)
+            {
+                const uint32_t insn = word(cur), op = insn >> 26;
+                const bool branch = (op >= 0x04 && op <= 0x07) || (op >= 0x14 && op <= 0x17) || op == 0x01 ||
+                                    (op == 0x11 && ((insn >> 21) & 0x1Fu) == 0x08);
+                const uint32_t target = cur + 4 + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(insn & 0xFFFFu)) * 4);
+                if (branch) farthest = (std::max)(farthest, target);
+                if (op == 0 && (insn & 0x3Fu) == 0x08u && insn != kJrRaWord)  // salto por tabla
+                    for (auto it = std::lower_bound(s.tableTargets.begin(), s.tableTargets.end(), start);
+                         it != s.tableTargets.end() && *it < limit; ++it) farthest = (std::max)(farthest, *it);
+                const bool jumpsBack = (insn >> 16) == 0x1000u && (insn & 0x8000u) != 0;
+                if ((insn == kJrRaWord || op == 0x02 || jumpsBack) && cur >= farthest) { end = (std::min)(cur + 8, limit); break; }
+            }
+            functions.push_back({ start, end - start });
+            start = end;
+        }
+        return functions;
+    }
+
+    std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[4])
     {
         std::vector<CompressedCode> found;
+        std::vector<uint32_t> weak;  // direccion poco votada de cada bloque sin direccion segura
         std::vector<uint8_t> out;
-        const char* magics[3] = { "MIO0", "Yay0", "Yaz0" };
+        const char* names[4] = { "MIO0", "Yay0", "Yaz0", "RZIP" };
         for (size_t off = 0x1000; off + 16 <= rom.n; off += 4)
         {
-            if (rom.d[off] != 'M' && rom.d[off] != 'Y') continue;
             int kind = -1;
-            for (int k = 0; k < 3; ++k) if (std::memcmp(rom.d + off, magics[k], 4) == 0) kind = k;
+            if (rom.d[off] == 'M' || rom.d[off] == 'Y')
+                { for (int k = 0; k < 3; ++k) if (std::memcmp(rom.d + off, names[k], 4) == 0) kind = k; }
+            else if (rom.d[off] == 0x11 && rom.d[off + 1] == 0x72) kind = 3;
             if (kind < 0 || !decompressBlock(rom, off, out)) continue;
             ++counts[kind];
             const Bytes block{ out.data(), out.size() };
@@ -392,7 +755,19 @@ namespace
             }
             if (returns < 2 || !prologues || !saves || returns * 400u < block.n / 4) continue;
             const Vote v = voteBase(block, 0, block.n & ~static_cast<size_t>(3));
-            found.push_back({ magics[kind], static_cast<uint32_t>(off), static_cast<uint32_t>(out.size()), returns, confident(v) ? v.base : 0u });
+            found.push_back({ names[kind], static_cast<uint32_t>(off), static_cast<uint32_t>(out.size()), returns, confident(v) ? v.base : 0u });
+            weak.push_back(confident(v) ? 0u : v.votes);
+        }
+        // Un bloque pequeno puede reunir pocos votos: se acepta su mejor direccion si es la de otros dos bloques
+        // seguros (overlays que se turnan en la misma zona)
+        std::map<uint32_t, uint32_t> shared;  // direccion -> bloques seguros que la usan
+        for (size_t i = 0; i < found.size(); ++i) if (found[i].vram && !weak[i]) ++shared[found[i].vram];
+        for (size_t i = 0; i < found.size(); ++i)
+        {
+            if (found[i].vram || weak[i] < 4 || !decompressBlock(rom, found[i].rom, out)) continue;
+            const Bytes block{ out.data(), out.size() };
+            for (const auto& s : shared)
+                if (s.second >= 2 && votesFor(block, s.first) >= weak[i]) { found[i].vram = s.first; break; }
         }
         return found;
     }
@@ -400,7 +775,7 @@ namespace
 
 // Cada bloque comprimido con codigo y direccion deducida se anade descomprimido al final de la imagen de
 // recompilacion y se trata como una seccion mas
-void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size)
+void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const std::vector<uint32_t>& skip)
 {
     constexpr size_t kMaxBlocks = 64;
     recompRom_.clear();
@@ -410,9 +785,10 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size)
     std::vector<std::vector<uint8_t>> added;
     std::vector<uint32_t> addedAt;
     uint32_t block = 0;
+    for (const CodeSection& s : sections_) block = (std::max)(block, s.block);
     for (const CompressedCode& c : compressed_)
     {
-        if (!c.vram || added.size() >= kMaxBlocks) continue;
+        if (!c.vram || added.size() >= kMaxBlocks || std::binary_search(skip.begin(), skip.end(), c.rom)) continue;
         std::vector<uint8_t> out;
         if (!decompressBlock(rom, c.rom, out)) continue;
         out.resize((out.size() + 15u) & ~static_cast<size_t>(15), 0);
@@ -428,6 +804,12 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size)
             textEnd = k.textEnd;
         }
         if (!textEnd) continue;
+        if (c.format == "RZIP")
+        {
+            appendRzipData(rom, c.rom, out);
+            out.resize((out.size() + 15u) & ~static_cast<size_t>(15), 0);
+            if (static_cast<uint64_t>(c.vram) + out.size() > 0x80800000ull) continue;
+        }
         bool duplicate = false;
         for (size_t i = 0; i < added.size(); ++i) duplicate = duplicate || (addedAt[i] == c.vram && added[i] == out);
         if (duplicate) continue;
@@ -451,9 +833,25 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
 {
     const Bytes rom{ data, size };
     sections_ = detectCodeSections(rom, header_.loadAddress, header_.cic);
-    uint32_t counts[3] = {};
+    uint32_t counts[4] = {};
     compressed_ = findCompressedCode(rom, counts);
-    addCompressedSections(data, size);
+    std::vector<RelocOverlay> overlays = findRelocatableOverlays(rom);
+    std::vector<uint32_t> overlayRoms;
+    for (const RelocOverlay& o : overlays) overlayRoms.push_back(o.section.packedRom);
+    std::sort(overlayRoms.begin(), overlayRoms.end());
+    addCompressedSections(data, size, overlayRoms);
+    // Cada overlay reubicable se anade tambien a la imagen de recompilacion
+    uint32_t overlayCount = 0;
+    for (RelocOverlay& o : overlays)
+    {
+        if (sections_.empty()) break;
+        if (recompRom_.empty()) recompRom_.assign(data, data + size);
+        recompRom_.resize((recompRom_.size() + 15u) & ~static_cast<size_t>(15), 0);
+        o.section.rom = static_cast<uint32_t>(recompRom_.size());
+        o.section.overlay = ++overlayCount;
+        recompRom_.insert(recompRom_.end(), o.bytes.begin(), o.bytes.end());
+        sections_.push_back(std::move(o.section));
+    }
 
     detectionLog_.clear();
     auto hex = [](uint32_t v) { std::ostringstream s; s << "0x" << std::hex << std::uppercase << v; return s.str(); };
@@ -463,7 +861,8 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     for (size_t i = 0; i < sections_.size(); ++i)
     {
         const CodeSection& s = sections_[i];
-        if (s.block)
+        if (s.overlay) continue;
+        if (s.block && s.packedRom)
         {
             detectionLog_.push_back("Seccion comprimida c" + std::to_string(s.block) + ": ROM " + hex(s.packedRom) + " (" +
                 std::to_string(s.size) + " bytes) -> VRAM " + hex(s.vram) + ", codigo hasta " + hex(s.textEnd));
@@ -471,10 +870,12 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
         }
         detectionLog_.push_back("Seccion " + std::string(i == 0 ? "principal" : "superpuesta") + ": ROM " + hex(s.rom) + " -> VRAM " + hex(s.vram) +
             ", codigo hasta " + hex(s.textEnd) + ", votos " + std::to_string(s.votes) + "/" + std::to_string(s.secondVotes) +
-            (s.fromLoadReference ? ", limites segun referencia de carga" : "") + (s.recompile ? "" : " (SOLAPADA: no se recompila)"));
+            (s.fromLoadReference ? ", limites segun referencia de carga" : "") + (s.recompile ? "" : " (SOLAPADA con el principal: no se recompila)") +
+            (s.block ? " (comparte direccion: c" + std::to_string(s.block) + ")" : ""));
     }
+    if (overlayCount) detectionLog_.push_back("Overlays reubicables: " + std::to_string(overlayCount));
     detectionLog_.push_back("Bloques comprimidos: MIO0=" + std::to_string(counts[0]) + " Yay0=" + std::to_string(counts[1]) +
-        " Yaz0=" + std::to_string(counts[2]) + "; parecen contener codigo: " + std::to_string(compressed_.size()) +
+        " Yaz0=" + std::to_string(counts[2]) + " RZIP=" + std::to_string(counts[3]) + "; parecen contener codigo: " + std::to_string(compressed_.size()) +
         "; se recompilan los que tienen direccion deducida");
     for (size_t i = 0; i < compressed_.size() && i < 12; ++i)
     {
@@ -630,7 +1031,7 @@ namespace
     // Segunda pasada: funciones que la deteccion por prologo/primer `jr ra` pierde:
     //  - destinos de JAL descartados porque tienen retornos tempranos;
     //  - funciones (hoja o no) que solo se alcanzan a traves de tablas de punteros.
-    struct CodeRange { uint32_t vramStart; uint32_t textEnd; size_t romStart; };
+    struct CodeRange { uint32_t vramStart; uint32_t textEnd; size_t romStart; size_t bytes = 0; };  // bytes: con datos
     // `known` (vram -> size) son las funciones ya exportadas; no se modifican.
     // Devuelve pares {vram, size} de las funciones nuevas.
     // `refLimit`: las palabras sueltas se buscan hasta ahi y en el propio bloque (otro bloque de la misma VRAM
@@ -664,7 +1065,8 @@ namespace
             {
                 const uint32_t insn = word(cur);
                 if (branchTarget(insn, cur, target)) farthest = (std::max)(farthest, target);
-                if ((insn == kJrRa || (insn >> 26) == 0x02) && cur >= farthest) return cur + 8;
+                const bool jumpsBack = (insn >> 16) == 0x1000u && (insn & 0x8000u) != 0;  // b hacia atras
+                if ((insn == kJrRa || (insn >> 26) == 0x02 || jumpsBack) && cur >= farthest) return cur + 8;
             }
             return 0;
         };
@@ -689,6 +1091,11 @@ namespace
         for (size_t off = 0x1000; off + 4 <= (std::min)(rom.size(), refLimit); off += 4) addRef(romWord(off));
         if (range.romStart >= refLimit)
             for (size_t off = range.romStart; off + 4 <= (std::min)(rom.size(), range.romStart + ownBytes); off += 4) addRef(romWord(off));
+        // Los datos de otro bloque que puede estar cargado a la vez apuntan a funciones de este (tablas del modulo
+        // residente hacia cada overlay)
+        if (range.romStart >= refLimit)
+            for (const CodeRange& c : callers)
+                for (size_t off = c.romStart; c.romStart != range.romStart && off + 4 <= (std::min)(rom.size(), c.romStart + c.bytes); off += 4) addRef(romWord(off));
         uint32_t hiRegs[32] = {};
         bool hiSet[32] = {};
         // En todas las secciones: una puede construir punteros a funciones de otra
@@ -712,7 +1119,8 @@ namespace
         };
 
         // Destinos de JAL desde cualquier seccion de codigo
-        std::set<uint32_t> calls, crossCalls;  // crossCalls: llamadas desde otra seccion
+        // crossCalls: llamadas desde otra seccion. libultra puede estar en el principal o en un bloque comprimido
+        std::set<uint32_t> calls, crossCalls;
         for (const CodeRange& c : callers)
         {
             for (uint32_t a = c.vramStart; a + 4 <= c.textEnd; a += 4)
@@ -722,8 +1130,7 @@ namespace
                 const uint32_t target = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
                 if (target < lo || target >= hi) continue;
                 calls.insert(target);
-                // Solo en el segmento principal: las funciones de hardware de libultra viven en el
-                if (range.romStart == 0x1000 && c.romStart != range.romStart) crossCalls.insert(target);
+                if (c.romStart != range.romStart) crossCalls.insert(target);
             }
         }
 
@@ -748,11 +1155,18 @@ namespace
             // Un puntero solo es creible si cae fuera de lo conocido y justo despues de un retorno
             if (!called && (p < lastEnd || covered[(p - lo) / 4] || !afterReturn(p))) continue;
             const uint32_t end = functionEnd(p);
-            // Una de hardware llamada desde otra seccion debe figurar igualmente: sin su simbolo N64Recomp descarta
+            // Una de hardware llamada desde fuera de su seccion (o desde un bloque comprimido) debe figurar igualmente: sin su simbolo N64Recomp descarta
             // a quien la llama (la propia funcion tampoco se recompila y el exportador le pone su stub)
-            if (end == 0 || end > hi || (touchesHardware(p, end) && !crossCalls.count(p))) continue;
+            if (end == 0 || end > hi || (touchesHardware(p, end) && !crossCalls.count(p) && !(ownBytes && range.romStart >= refLimit && called))) continue;
 
-            const bool hasFrame = (word(p) >> 16) == 0x27BDu && (word(p) & 0x8000u) != 0;
+            // Marco de pila al principio: IDO puede adelantar instrucciones (p. ej. `lui`) al `addiu sp, sp, -N`
+            bool hasFrame = false;
+            for (uint32_t a = p, t = 0; a < end && a < p + 32 && !hasFrame; a += 4)
+            {
+                const uint32_t insn = word(a), op = insn >> 26;
+                if (branchTarget(insn, a, t) || op == 0x02 || op == 0x03 || (op == 0 && ((insn & 0x3Fu) == 0x08 || (insn & 0x3Fu) == 0x09))) break;
+                hasFrame = (insn >> 16) == 0x27BDu && (insn & 0x8000u) != 0;
+            }
             bool valid = true, hasBound = false;
             for (uint32_t a = p; valid && a < end; a += 4)
             {
@@ -847,13 +1261,14 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
     for (size_t i = 0; i < sections_.size(); ++i)
     {
         const CodeSection& s = sections_[i];
-        if (!s.recompile) continue;
-        code.push_back({ s.vram, s.textEnd, s.rom });
+        if (!s.recompile || s.overlay) continue;  // la direccion de un overlay reubicable no es real
+        code.push_back({ s.vram, s.textEnd, s.rom, s.block ? s.size : 0u });
         if (i > 0 && s.vram > baseVram) mainLimit = (std::min)(mainLimit, s.vram);
     }
-    // Con bloques comprimidos el principal acaba donde empiezan: asi N64Recomp ve las llamadas hacia ellos como
-    // llamadas a otra seccion (y, si varios comparten direccion, las resuelve en ejecucion)
-    if (hasCompressedSections() && mainLimit != 0xFFFFFFFFu)
+    // Con bloques comprimidos o secciones que comparten direccion el principal acaba donde empiezan: asi N64Recomp
+    // ve las llamadas hacia ellos como llamadas a otra seccion (y, si comparten direccion, las resuelve en ejecucion)
+    const bool suffixed = std::any_of(sections_.begin(), sections_.end(), [](const CodeSection& s) { return s.block != 0; });
+    if (suffixed && mainLimit != 0xFFFFFFFFu)
         sectionSize = (std::min)(sectionSize, static_cast<uint64_t>(mainLimit - baseVram));
 
     out << "[[section]]\n";
@@ -863,22 +1278,59 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
     out << "name = \".text\"\n\n";
     out << "functions = [\n";
 
+    // Los overlays reubicables llaman a funciones fijas por su direccion real: cuentan como llamadores de las demas
+    std::vector<CodeRange> overlayCode;
+    for (const CodeSection& s : sections_)
+        if (s.overlay) overlayCode.push_back({ s.vram, s.textEnd, s.rom, s.size });
+
+    // El primer escaneo recorre la ROM como si todo fuera del principal: lo que cae dentro del codigo de otra
+    // seccion es ese mismo codigo con una direccion falsa (y sus tablas de saltos no cuadran)
+    auto belongsElsewhere = [&](uint32_t vram) {
+        if (sections_.empty() || vram < sections_.front().textEnd) return false;  // codigo del principal
+        const uint64_t at = static_cast<uint64_t>(vram - baseVram) + 0x1000u;
+        for (size_t i = 1; i < sections_.size(); ++i)
+        {
+            const CodeSection& s = sections_[i];
+            if (s.rom < romData_.size() && at >= s.rom && at < static_cast<uint64_t>(s.rom) + (s.textEnd - s.vram)) return true;
+        }
+        return false;
+    };
+
     std::map<uint32_t, uint32_t> known;
     for (const auto& func : functions_)
     {
-        if (func.vramAddress < 0x80001000u || func.vramAddress >= mainLimit) continue;
+        // Por debajo solo hay entry.s; con carga en 0x80000400 (6102 / 6103) bootproc esta justo despues
+        if (func.vramAddress < 0x80000450u || func.vramAddress >= mainLimit || belongsElsewhere(func.vramAddress)) continue;
         writeFunctionEntry(out, func.vramAddress, func.size);
         known[func.vramAddress] = func.size;
     }
     if (!code.empty())
-        for (const auto& fn : findMissingFunctions(image, code.front(), code, known))
+    {
+        std::vector<CodeRange> callers = code;
+        callers.insert(callers.end(), overlayCode.begin(), overlayCode.end());
+        for (const auto& fn : findMissingFunctions(image, code.front(), callers, known))
             if (fn.first < mainLimit) writeFunctionEntry(out, fn.first, fn.second);
+    }
     out << "]\n";
 
     for (size_t i = 1; i < sections_.size(); ++i)
     {
         const CodeSection& s = sections_[i];
         if (!s.recompile || static_cast<size_t>(s.rom) + s.size > image.size()) continue;
+        if (s.overlay)
+        {
+            out << "\n[[section]]\n" << "rom = 0x" << std::hex << s.rom << "\nvram = 0x" << s.vram << "\nsize = 0x" << s.size
+                << "\nname = \".rel_" << s.rom << std::dec << "\"\n\nfunctions = [\n";
+            for (const auto& fn : overlayFunctions(image, s))
+                out << "    { name = \"func_" << std::hex << fn.first << std::dec << "_r" << s.overlay << "\", vram = 0x" << std::hex
+                    << fn.first << ", size = 0x" << fn.second << std::dec << " },\n";
+            out << "]\nrelocs = [\n";
+            for (const SectionReloc& r : s.relocs)
+                out << "    { type = \"" << (r.type == 4u ? "R_MIPS_26" : r.type == 5u ? "R_MIPS_HI16" : "R_MIPS_LO16") << "\", vram = 0x"
+                    << std::hex << r.vram << ", target_vram = 0x" << r.target << std::dec << " },\n";
+            out << "]\n";
+            continue;
+        }
         out << "\n[[section]]\n" << "rom = 0x" << std::hex << s.rom << "\nvram = 0x" << s.vram << "\nsize = 0x" << s.size
             << "\nname = \".ovl_" << s.rom << std::dec << "\"\n\nfunctions = [\n";
         const CodeRange range{ s.vram, s.textEnd, s.rom };
@@ -886,7 +1338,8 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
         std::vector<CodeRange> callers;
         for (const CodeRange& c : code)
             if (c.romStart == range.romStart || c.textEnd <= s.vram || c.vramStart >= s.vram + s.size) callers.push_back(c);
-        const size_t refLimit = s.block ? romData_.size() : SIZE_MAX;
+        callers.insert(callers.end(), overlayCode.begin(), overlayCode.end());
+        const size_t refLimit = s.block && s.rom >= romData_.size() ? romData_.size() : SIZE_MAX;
         // Los prologos recuperan funciones a las que nadie llama, pero un `addiu sp` intermedio puede partir una
         // funcion: si contradicen a las funciones referenciadas, en esa seccion solo cuentan las referencias
         std::map<uint32_t, uint32_t> prologues = prologueFunctions(image, range);
@@ -894,6 +1347,15 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
         {
             const auto cut = prologues.find(fn.first);
             if (cut != prologues.end() && cut->second < fn.second) { prologues.clear(); break; }
+        }
+        // El comienzo de un bloque comprimido es una funcion aunque solo se la llame por puntero (arranque del modulo)
+        if (s.block && prologues.empty())
+        {
+            const std::map<uint32_t, uint32_t> all = prologueFunctions(image, range);
+            const auto first = all.find(s.vram);
+            bool referenced = false;
+            for (const auto& fn : findMissingFunctions(image, range, callers, {}, refLimit, s.size)) referenced = referenced || fn.first == s.vram;
+            if (first != all.end() && !referenced) prologues.insert(*first);
         }
         for (const auto& fn : prologues) writeFunctionEntry(out, fn.first, fn.second, s.block);
         for (const auto& fn : findMissingFunctions(image, range, callers, prologues, refLimit, s.size))

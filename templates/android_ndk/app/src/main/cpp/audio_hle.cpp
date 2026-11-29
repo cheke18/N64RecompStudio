@@ -432,6 +432,16 @@ void ensureStreamLocked() {
     AUD_LOGI("AAudio: flujo abierto a %u Hz (pedido %u Hz), inicio=%s", g_deviceRate.load(), rate, AAudio_convertResultToText(started));
 }
 
+// n_audio (Rare y otros): comparte los codigos de la ABI1 pero lleva los parametros dentro de cada comando. En la
+// ABI1, cargar y guardar bufer (0x04 / 0x06) solo usan la direccion: su primera palabra es el codigo a secas
+bool isNAudioList(const uint8_t* r, uint32_t list, uint32_t size) {
+    for (uint32_t off = 0; off + 8 <= size; off += 8) {
+        const uint32_t w0 = (uint32_t)ramRead32(r, list + off), op = w0 >> 24;
+        if ((op == 0x04u || op == 0x06u) && (w0 & 0x00FFFFFFu) != 0) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
@@ -447,6 +457,12 @@ void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
             ++g_commands;
             if (!runNeadCommand(rdram, w0, w1) && g_unknown++ < 8) AUD_LOGI("Audio HLE: comando NEAD desconocido %08X %08X", w0, w1);
         }
+        return;
+    }
+    // Interpretarla como ABI1 escribiria en cualquier parte de la memoria del juego: sin sonido
+    static bool s_nAudio = false;
+    if (s_nAudio || isNAudioList(rdram, list, dataSize)) {
+        if (!s_nAudio) { s_nAudio = true; AUD_LOGI("Audio HLE: microcodigo n_audio no soportado; el juego sigue sin sonido"); }
         return;
     }
     for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {
