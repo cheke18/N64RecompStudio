@@ -175,7 +175,7 @@ extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
         LOGI("osSpTaskStartGo #%u: task=0x%08X type=%u draws=%u",
              t, taskVaddr, taskType, rcp_hle_get_draw_calls());
     }
-    g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x68u); }
+    g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x66u); }
     pulseOsEventQueues(rdram);
 }
 
@@ -289,8 +289,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         }
         if (flag != 1) { ctx->r2 = -1; return; }
         if (spins == 16 && (mq == 0x8033B010u || mq == 0x8033B028u || mq == 0x8033AE08u || mq == 0x8033B140u)) {
-            static uint32_t s_viAlt = 0;
-            uint32_t ev = (mq == 0x8033B140u) ? 0u : (mq == 0x8033B010u) ? 2u : ((mq == 0x8033B028u) ? 1u : (((s_viAlt++ & 1u) == 0u) ? 0x66u : 0x68u));
+            uint32_t ev = (mq == 0x8033B140u) ? 0u : (mq == 0x8033B010u) ? 2u : ((mq == 0x8033B028u) ? 1u : 0x66u);  // solo vblank: 0x68 es MESG_NMI_REQUEST (boton reset)
             if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, ev);
             ctx->r2 = 0;
             return;
@@ -413,7 +412,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
             if (t <= 25 || (t % 120 == 0)) {
                 LOGI("RSP Task #%u ejecutada (dmem=0x%04X dram=0x%08X draws=%u)", t, s_spMemAddr, s_spDramAddr, rcp_hle_get_draw_calls());
             }
-            g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x68u); }
+            g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x66u); }
         }
         return;
     }
@@ -587,7 +586,7 @@ static bool initEgl(ANativeWindow* win, EglState& e) {
     if (!win) return false;
     e.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(e.display, nullptr, nullptr);
-    const EGLint at[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
+    const EGLint at[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_NONE };
     EGLConfig cfg; EGLint n = 0; eglChooseConfig(e.display, at, &cfg, 1, &n);
     e.surface = eglCreateWindowSurface(e.display, cfg, win, nullptr);
     const EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
