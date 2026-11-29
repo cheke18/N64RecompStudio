@@ -226,9 +226,9 @@ namespace
     // Limites de .text especificos de SM64 US
     const CodeRange kSm64Main{ 0x80246000u, 0x8032D560u, 0x1000 };
     const CodeRange kSm64Engine{ 0x80378800u, 0x8038B8A0u, 0x000F5580 };
-    // Inicio del segmento goddard: callbacks geo de la intro, selector de archivos y de estrellas.
-    // El resto del segmento (goddard) no se recompila, pero la seccion lo abarca para leer sus tablas de saltos.
-    const CodeRange kSm64Menu{ 0x8016F000u, 0x80177710u, 0x0021F4C0 };
+    // Segmento cargado en 0x8016F000: menu (callbacks geo de la intro, selector de archivos y de estrellas)
+    // y, desde 0x80177710, goddard (cabeza de Mario). La seccion incluye ademas sus datos y tablas de saltos.
+    const CodeRange kSm64Menu{ 0x8016F000u, 0x801A7830u, 0x0021F4C0 };
     const uint32_t kSm64MenuSectionSize = 0x4A9E0u;
 
     // `known` (vram -> size) son las funciones ya exportadas; no se modifican.
@@ -287,12 +287,17 @@ namespace
         for (size_t off = 0x1000; off + 4 <= rom.size(); off += 4) addRef(romWord(off));
         uint32_t hiRegs[32] = {};
         bool hiSet[32] = {};
-        for (uint32_t a = lo; a + 4 <= hi; a += 4)
+        // En todas las secciones: una puede construir punteros a funciones de otra
+        for (const CodeRange& c : callers)
         {
-            const uint32_t insn = word(a), op = insn >> 26, rs = (insn >> 21) & 0x1Fu, rt = (insn >> 16) & 0x1Fu;
-            if (op == 0x0F) { hiRegs[rt] = insn << 16; hiSet[rt] = true; }
-            else if (op == 0x09 && hiSet[rs]) addRef(hiRegs[rs] + static_cast<uint32_t>(signExt(insn)));
-            else if (op == 0x0D && hiSet[rs]) addRef(hiRegs[rs] + (insn & 0xFFFFu));
+            for (uint32_t a = c.vramStart; a + 4 <= c.textEnd; a += 4)
+            {
+                const uint32_t insn = romWord(c.romStart + (a - c.vramStart));
+                const uint32_t op = insn >> 26, rs = (insn >> 21) & 0x1Fu, rt = (insn >> 16) & 0x1Fu;
+                if (op == 0x0F) { hiRegs[rt] = insn << 16; hiSet[rt] = true; }
+                else if (op == 0x09 && hiSet[rs]) addRef(hiRegs[rs] + static_cast<uint32_t>(signExt(insn)));
+                else if (op == 0x0D && hiSet[rs]) addRef(hiRegs[rs] + (insn & 0xFFFFu));
+            }
         }
 
         // La candidata debe venir justo despues de un retorno (admitiendo relleno de ceros)
@@ -349,8 +354,9 @@ namespace
                 else if (op == 0x0B) hasBound = true;                                           // sltiu
                 else if (!called && op == 0 && funct == 0x08 && insn != kJrRa)
                 {
-                    // `jr reg` solo se admite como tabla de saltos de un switch: sltiu ... lw reg; jr reg
-                    const uint32_t prev = (a > p) ? word(a - 4) : 0;
+                    // `jr reg` solo se admite como tabla de saltos de un switch: sltiu ... lw reg; [nop]; jr reg
+                    uint32_t prev = (a > p) ? word(a - 4) : 0;
+                    if (prev == 0 && a >= p + 8) prev = word(a - 8);  // hueco de carga que deja IDO
                     valid = hasBound && (prev >> 26) == 0x23 && ((prev >> 16) & 0x1Fu) == ((insn >> 21) & 0x1Fu);
                 }
                 else if (branchTarget(insn, a, target) && (target < p || target >= end)) valid = false;

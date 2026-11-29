@@ -433,13 +433,6 @@ extern "C" {
     void do_break(uint32_t v) { LOGE("do_break 0x%08X", v); }
     void recomp_syscall_handler(uint8_t* r, recomp_context* c, int32_t v) { (void)r; (void)c; (void)v; }
 extern "C" void n64_log_jalr(uint32_t vram, int found) {
-    // level_cmd_load_mario_head (cmd 0x19) es un stub vacio porque llama a goddard (no recompilado): avanzar el script
-    if (vram == 0x8037ED48u) {
-        uint32_t cmd = (uint32_t)n64_mem_read32(g_rdram, 0x8038BE28u);
-        if (cmd >= 0x80000400u && cmd < 0x80800000u && (uint8_t)n64_mem_read8(g_rdram, cmd) == 0x19u) {
-            n64_mem_write32(g_rdram, 0x8038BE28u, cmd + 4u); LOGI("load_mario_head omitido (goddard): sCurrentCmd 0x%08X -> 0x%08X", cmd, cmd + 4u);
-        }
-    }
     // Llamada indirecta a una direccion sin funcion recompilada (get_function devuelve un no-op): registrar una vez
     static recomp_func_t* const s_noop = get_function(0);
     if (get_function((int32_t)vram) == s_noop) {
@@ -450,14 +443,6 @@ extern "C" void n64_log_jalr(uint32_t vram, int found) {
     if (g_dmaCount.load() >= 22 && s_j < 20) { ++s_j;
         if (vram == 0u) { for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(g_rdram, 0x8038B8A4u + k*4u, s_engDataWords[k]); } uint32_t spc = (uint32_t)n64_mem_read32(g_rdram, 0x8038BE28u); uint32_t scmd = (spc >= 0x80000400u && spc < 0x80800000u) ? (uint32_t)(uint8_t)n64_mem_read8(g_rdram, spc) : 0xFFu; LOGI("JALR #%d: target=0x%08X caller=0x%08X pc=0x%08X cmd=0x%02X", s_j, vram, g_lastFuncCall.load(), spc, scmd);
     }
-}
-// goddard no esta recompilado: gdm_gettestdl debe devolver una display list valida (fisica), no basura.
-// Se usa una lista vacia (G_ENDDL) en la zona de expansion, que SM64 no utiliza.
-void n64_goddard_stub(uint8_t* rdram, recomp_context* ctx) {
-    if (g_romCopy.size() < 0x40 || std::memcmp(g_romCopy.data() + 0x3B, "NSME", 4) != 0) return;  // solo SM64 US
-    n64_mem_write32(rdram, 0x80700000u, 0xB8000000u);
-    n64_mem_write32(rdram, 0x80700004u, 0u);
-    ctx->r2 = 0x00700000;
 }
 void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
@@ -477,6 +462,43 @@ static uint32_t g_piDramAddr = 0;
 static uint32_t g_piCartAddr = 0;
 static uint32_t g_siDramAddr = 0;
 static uint32_t g_viScanline = 0;
+
+// ---- TLB (HLE de osMapTLB / osUnmapTLB / osUnmapTLBAll / __osProbeTLB) ----------------------
+extern "C" { N64TlbPage g_n64TlbPages[N64_TLB_PAGES]; uint32_t g_n64TlbUsed = 0; }
+
+static void setTlbEntry(uint32_t index, uint32_t pageMask, uint32_t vaddr, uint32_t evenPaddr, uint32_t oddPaddr) {
+    if (index >= N64_TLB_PAGES / 2) return;
+    const uint32_t span = pageMask | 0x1FFFu, size = (span + 1u) >> 1, base = vaddr & ~span;
+    const uint32_t paddr[2] = { evenPaddr, oddPaddr };
+    for (uint32_t half = 0; half < 2; ++half)  // paddr -1 = pagina no valida
+        g_n64TlbPages[index * 2 + half] = { base + half * size, paddr[half] == 0xFFFFFFFFu ? 0u : size, paddr[half] };
+    g_n64TlbUsed = std::max(g_n64TlbUsed, index * 2 + 2);
+}
+
+extern "C" void n64_os_map_tlb(uint8_t* rdram, recomp_context* ctx) {  // (index, pageMask, vaddr, even, odd, asid)
+    const uint32_t index = (uint32_t)ctx->r4, mask = (uint32_t)ctx->r5, vaddr = (uint32_t)ctx->r6, even = (uint32_t)ctx->r7;
+    const uint32_t odd = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10));
+    setTlbEntry(index, mask, vaddr, even, odd);
+    static int s_logs = 0;
+    if (s_logs < 12) { ++s_logs; LOGI("TLB map #%u: vaddr=0x%08X mascara=0x%X par=0x%08X impar=0x%08X", index, vaddr, mask, even, odd); }
+}
+
+extern "C" void n64_os_unmap_tlb(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    const uint32_t index = (uint32_t)ctx->r4;
+    if (index < N64_TLB_PAGES / 2) g_n64TlbPages[index * 2].size = g_n64TlbPages[index * 2 + 1].size = 0;
+}
+
+extern "C" void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram; (void)ctx;
+    g_n64TlbUsed = 0;
+    std::memset(g_n64TlbPages, 0, sizeof(g_n64TlbPages));
+}
+
+extern "C" void n64_os_probe_tlb(uint8_t* rdram, recomp_context* ctx) {  // direccion fisica, o -1
+    (void)rdram;
+    ctx->r2 = (int64_t)(int32_t)n64_tlb_lookup((uint32_t)ctx->r4);
+}
 
 extern "C" void n64_mmio_init(const uint8_t* romData, size_t romSize, uint8_t* rdram) {
     (void)rdram;

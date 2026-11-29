@@ -98,6 +98,64 @@ namespace
         return true;
     }
 
+    // ---- Funciones TLB de libultra -------------------------------------------------------------
+    // Usan cop0 y N64Recomp no las traduce: se reconocen por sus instrucciones en la ROM (en cualquier juego)
+    // y su stub llama a la TLB del runtime.
+    struct RomSection { uint32_t rom = 0, vram = 0, size = 0; };
+
+    std::vector<RomSection> readRomSections(const std::filesystem::path& symbols)
+    {
+        std::vector<RomSection> sections;
+        std::ifstream in(symbols);
+        std::string line;
+        auto value = [&line](size_t skip) { return static_cast<uint32_t>(std::strtoul(line.c_str() + skip, nullptr, 16)); };
+        while (std::getline(in, line))
+        {
+            if (line.rfind("[[section]]", 0) == 0) sections.push_back({});
+            else if (sections.empty()) continue;
+            else if (line.rfind("rom = ", 0) == 0) sections.back().rom = value(6);
+            else if (line.rfind("vram = ", 0) == 0) sections.back().vram = value(7);
+            else if (line.rfind("size = ", 0) == 0) sections.back().size = value(7);
+        }
+        return sections;
+    }
+
+    // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
+    const char* tlbHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom)
+    {
+        if (fname.size() < 13) return nullptr;
+        const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + fname.size() - 8, nullptr, 16));
+        size_t start = 0;
+        for (const RomSection& s : sections)
+            if (vram >= s.vram && vram - s.vram < s.size) { start = static_cast<size_t>(s.rom) + (vram - s.vram); break; }
+        if (start == 0) return nullptr;
+
+        bool writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false;
+        for (size_t off = start; off + 4 <= rom.size() && off < start + 64 * 4; off += 4)
+        {
+            const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
+                                  (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
+            const uint32_t op = insn >> 26, rt = (insn >> 16) & 0x1Fu;
+            if (insn == 0x42000002u) writes = true;                                      // tlbwi
+            else if (insn == 0x42000008u) probes = true;                                 // tlbp
+            else if ((insn & 0xFFE007FFu) == 0x40800000u)                                // mtc0
+            {
+                const uint32_t reg = (insn >> 11) & 0x1Fu;
+                if (reg == 5) pageMask = true;
+                if (reg == 0 && rt == 4) indexFromA0 = true;
+            }
+            else if (op == 0x23 && ((insn >> 21) & 0x1Fu) == 29 && (insn & 0xFFFFu) == 0x10) stackArg = true;
+            else if ((op == 0x05 || op == 0x15) && (insn & 0x8000u)) loops = true;     // bne / bnel hacia atras
+            if (insn == 0x03E00008u) break;
+        }
+        if (probes) return "n64_os_probe_tlb";
+        if (!writes) return nullptr;
+        if (pageMask && stackArg) return "n64_os_map_tlb";
+        if (loops) return "n64_os_unmap_tlb_all";
+        if (indexFromA0 && !pageMask) return "n64_os_unmap_tlb";
+        return nullptr;  // p. ej. osMapTLBRdb: solo depuracion
+    }
+
     std::string sanitizeIdentifier(const std::string& input)
     {
         std::string result;
@@ -585,6 +643,19 @@ copiedCount++;
             }
         }
 
+        const std::vector<RomSection> romSections = readRomSections(std::filesystem::path(recompOutputDir) / "symbols.toml");
+        std::ifstream romIn(std::filesystem::path(recompOutputDir) / "normalized.z64", std::ios::binary);
+        const std::vector<uint8_t> romBytes((std::istreambuf_iterator<char>(romIn)), std::istreambuf_iterator<char>());
+        // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones TLB
+        auto stubBody = [&](const std::string& fname) -> std::string {
+            if (const char* hook = tlbHookFor(fname, romSections, romBytes))
+            {
+                logs.push_back("TLB: " + fname + " -> " + hook);
+                return std::string("{ ") + hook + "(rdram, ctx); }";
+            }
+            return "{ (void)rdram; ctx->r2 = 0; }";
+        };
+
         std::ofstream stubsOut(recompDir / "missing_stubs.c", std::ios::trunc);
         if (stubsOut.is_open())
         {
@@ -613,7 +684,7 @@ copiedCount++;
                                 continue;
                             }
                         }
-                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ctx->r2 = 0; }\n";
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << stubBody(fname) << "\n";
                         stubCount++;
                     }
                 }
@@ -646,7 +717,7 @@ copiedCount++;
                                 continue;
                             }
                         }
-                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ctx->r2 = 0; }\n";
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << stubBody(fname) << "\n";
                         stubCount++;
                     }
                 }

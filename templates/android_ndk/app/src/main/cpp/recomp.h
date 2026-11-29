@@ -464,13 +464,15 @@ typedef void (recomp_func_ext_t)(uint8_t* rdram, recomp_context* ctx, uintptr_t 
 recomp_func_t* get_function(int32_t vram);
 
 void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx);
+// TLB de libultra (el exportador conecta aqui las funciones que usan tlbwi / tlbp)
+void n64_os_map_tlb(uint8_t* rdram, recomp_context* ctx);
+void n64_os_unmap_tlb(uint8_t* rdram, recomp_context* ctx);
+void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx);
+void n64_os_probe_tlb(uint8_t* rdram, recomp_context* ctx);
 void n64_log_jalr(uint32_t vram, int found);
-void n64_goddard_stub(uint8_t* rdram, recomp_context* ctx);
 static inline recomp_func_t* n64_lookup_safe(int32_t vram) {
     recomp_func_t* fn = get_function(vram);
     n64_log_jalr((uint32_t)vram, fn != 0);
-    /* goddard (cabeza de Mario, SM64) no esta recompilado */
-    if ((uint32_t)vram >= 0x8016F000u && (uint32_t)vram < 0x801C0000u && fn == get_function(0)) return n64_goddard_stub;
     return fn ? fn : n64_missing_func_stub;
 }
 #define LOOKUP_FUNC(val) n64_lookup_safe((int32_t)(val))

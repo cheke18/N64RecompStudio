@@ -12,8 +12,28 @@ void n64_mmio_init(const uint8_t* romData, size_t romSize, uint8_t* rdram);
 uint32_t n64_mmio_read32(uint32_t paddr);
 void n64_mmio_write32(uint32_t paddr, uint32_t val);
 
+// TLB: paginas que el juego mapea (osMapTLB) en direcciones menores de 0x80000000. Cada entrada de la
+// TLB ocupa dos ranuras (pagina par e impar); size 0 = libre. Definidas en main.cpp.
+typedef struct { uint32_t start, size, paddr; } N64TlbPage;
+#define N64_TLB_PAGES 64
+extern N64TlbPage g_n64TlbPages[N64_TLB_PAGES];
+extern uint32_t g_n64TlbUsed;  // ranuras a revisar; 0 = nada mapeado
+
+// Direccion fisica de una direccion mapeada, o 0xFFFFFFFF si ninguna pagina la cubre
+static inline uint32_t n64_tlb_lookup(uint32_t vaddr) {
+    for (uint32_t i = 0; i < g_n64TlbUsed; ++i) {
+        const N64TlbPage* page = &g_n64TlbPages[i];
+        if (vaddr - page->start < page->size) return page->paddr + (vaddr - page->start);
+    }
+    return 0xFFFFFFFFu;
+}
+
 static inline uint32_t n64_vaddr_to_paddr(uint32_t vaddr) {
     if (vaddr >= 0x80000000u && vaddr < 0xC0000000u) return vaddr & 0x1FFFFFFFu;
+    if (vaddr < 0x80000000u && g_n64TlbUsed != 0) {
+        const uint32_t mapped = n64_tlb_lookup(vaddr);
+        if (mapped != 0xFFFFFFFFu) return mapped;
+    }
     return vaddr;
 }
 
