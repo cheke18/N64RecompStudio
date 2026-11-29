@@ -315,6 +315,81 @@ static HICON loadAppIcon(HINSTANCE instance, bool big)
         MulDiv(GetSystemMetrics(big ? SM_CYICON : SM_CYSMICON), scale, 100), LR_DEFAULTCOLOR));
 }
 
+// ---- Tema N64: gris de la consola, bordes nitidos de 3 px y los colores clasicos en los botones ----
+static ImVec4 rgb(unsigned hex, float alpha = 1.0f)
+{
+    return ImVec4(((hex >> 16) & 0xFFu) / 255.0f, ((hex >> 8) & 0xFFu) / 255.0f, (hex & 0xFFu) / 255.0f, alpha);
+}
+
+static const ImVec4 N64_CONSOLE = rgb(0x2B2D31);  // fondo
+static const ImVec4 N64_PANEL = rgb(0x34373D);    // paneles
+static const ImVec4 N64_YELLOW = rgb(0xF2B91E);   // titulos de seccion (botones C)
+
+// Blue: elegir y exportar. Green: analizar y recompilar. Red: compilar el APK (o el EXE)
+enum class N64Button { Blue, Green, Red };
+
+// Pareja de PopStyleColor(3)
+static void pushN64Button(N64Button kind)
+{
+    static const unsigned shades[3][3] = {  // normal, encima, pulsado
+        { 0x1F55C0, 0x2B69DE, 0x17418F },
+        { 0x1D8139, 0x259C47, 0x155F2A },
+        { 0xBE2A2F, 0xDA3A3F, 0x8E1F23 },
+    };
+    const unsigned* shade = shades[static_cast<int>(kind)];
+    ImGui::PushStyleColor(ImGuiCol_Button, rgb(shade[0]));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(shade[1]));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(shade[2]));
+}
+
+static void applyN64Theme()
+{
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = style.ChildRounding = style.FrameRounding = style.PopupRounding = 0.0f;
+    style.ScrollbarRounding = style.GrabRounding = style.TabRounding = 0.0f;
+    style.WindowBorderSize = 0.0f;  // la ventana principal ya tiene el marco de Windows
+    style.ChildBorderSize = style.FrameBorderSize = style.PopupBorderSize = 3.0f;
+    style.WindowPadding = ImVec2(10.0f, 10.0f);
+    style.FramePadding = ImVec2(6.0f, 5.0f);
+    style.ItemSpacing = ImVec2(8.0f, 7.0f);
+    style.DisabledAlpha = 0.55f;
+
+    ImVec4* c = style.Colors;
+    const ImVec4 outline = rgb(0x151619), inset = rgb(0x222428), raised = rgb(0x4A4F59);
+    c[ImGuiCol_Text] = rgb(0xECEDEF);
+    c[ImGuiCol_TextDisabled] = rgb(0xA6ABB5);
+    c[ImGuiCol_WindowBg] = N64_CONSOLE;
+    c[ImGuiCol_ChildBg] = N64_PANEL;
+    c[ImGuiCol_PopupBg] = N64_PANEL;
+    c[ImGuiCol_Border] = outline;
+    c[ImGuiCol_BorderShadow] = rgb(0x000000, 0.0f);
+    c[ImGuiCol_FrameBg] = inset;
+    c[ImGuiCol_FrameBgHovered] = rgb(0x2C2F35);
+    c[ImGuiCol_FrameBgActive] = rgb(0x353941);
+    c[ImGuiCol_Button] = raised;
+    c[ImGuiCol_ButtonHovered] = rgb(0x5B616D);
+    c[ImGuiCol_ButtonActive] = rgb(0x3B3F47);
+    c[ImGuiCol_Header] = rgb(0x1F55C0, 0.55f);
+    c[ImGuiCol_HeaderHovered] = rgb(0x1F55C0, 0.75f);
+    c[ImGuiCol_HeaderActive] = rgb(0x1F55C0);
+    c[ImGuiCol_Separator] = rgb(0x575C66);
+    c[ImGuiCol_SeparatorHovered] = rgb(0x2B69DE);
+    c[ImGuiCol_SeparatorActive] = N64_YELLOW;
+    c[ImGuiCol_ScrollbarBg] = inset;
+    c[ImGuiCol_ScrollbarGrab] = raised;
+    c[ImGuiCol_ScrollbarGrabHovered] = rgb(0x5B616D);
+    c[ImGuiCol_ScrollbarGrabActive] = rgb(0x6C7380);
+    c[ImGuiCol_TableHeaderBg] = inset;
+    c[ImGuiCol_TableBorderStrong] = outline;
+    c[ImGuiCol_TableBorderLight] = rgb(0x4A4E56);
+    c[ImGuiCol_TableRowBg] = rgb(0x000000, 0.0f);
+    c[ImGuiCol_TableRowBgAlt] = rgb(0xFFFFFF, 0.04f);
+    c[ImGuiCol_TextSelectedBg] = rgb(0x2B69DE, 0.60f);
+    c[ImGuiCol_CheckMark] = N64_YELLOW;
+    c[ImGuiCol_NavCursor] = N64_YELLOW;
+}
+
 // Panel de inicio: el logo completo, centrado y ajustado al espacio disponible
 static void drawStartPanel()
 {
@@ -410,10 +485,7 @@ io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 io.ConfigErrorRecovery = true;
 io.ConfigErrorRecoveryEnableAssert = false;
 io.ConfigErrorRecoveryEnableTooltip = false;
-ImGui::StyleColorsDark();
-ImGuiStyle & style = ImGui::GetStyle();
-style.WindowRounding = 4.0f;
-style.FrameRounding = 4.0f;
+applyN64Theme();
 ImGui_ImplWin32_Init(hwnd);
 ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 if (!loadStudioLogo(g_pd3dDevice, g_logo))
@@ -462,7 +534,7 @@ while (!done)
     ImGui::SetCursorPosY(titleTop);
     ImGui::TextDisabled("| MIPS Static Recompiler & Port Builder");
     ImGui::Separator();
-    static float leftWidth = 460.0f;
+    static float leftWidth = 480.0f;
         static float consoleHeight = 260.0f;
         float availW = ImGui::GetContentRegionAvail().x;
         if (leftWidth < 280.0f) leftWidth = 280.0f;
@@ -471,8 +543,7 @@ while (!done)
     // PANEL IZQUIERDO
     ImGui::BeginChild("LeftPanel", ImVec2(leftWidth, 0), true);
     ImGui::BeginDisabled(busy);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.45f, 0.70f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.08f, 0.55f, 0.85f, 1.0f));
+    pushN64Button(N64Button::Blue);
     if (ImGui::Button("Seleccionar ROM (.z64 / .n64 / .v64)", ImVec2(-1, 32)))
     {
         std::string path = openFileDialog(
@@ -500,10 +571,10 @@ while (!done)
             }
         }
     }
-    ImGui::PopStyleColor(2);
+    ImGui::PopStyleColor(3);
     ImGui::TextWrapped("Ruta: %s", g_romPath.empty() ? "(Ninguna)" : g_romPath.c_str());
     ImGui::Spacing();
-    ImGui::TextColored(ImVec4(0.30f, 0.75f, 0.95f, 1.0f), "INFORMACION DEL CARTUCHO");
+    ImGui::TextColored(N64_YELLOW, "INFORMACION DEL CARTUCHO");
     ImGui::Separator();
     if (g_romLoaded)
     {
@@ -520,10 +591,13 @@ while (!done)
         ImGui::TextDisabled("Carga una ROM para ver sus metadatos.");
     }
     ImGui::Spacing();
-    ImGui::TextColored(ImVec4(0.30f, 0.75f, 0.95f, 1.0f), "ANALISIS Y RECOMPILACION");
+    ImGui::TextColored(N64_YELLOW, "ANALISIS Y RECOMPILACION");
     ImGui::Separator();
     ImGui::BeginDisabled(!g_romLoaded);
-    if (ImGui::Button("Re-escanear Funciones MIPS", ImVec2(-1, 28)))
+    pushN64Button(N64Button::Green);
+    const bool rescan = ImGui::Button("Re-escanear Funciones MIPS", ImVec2(-1, 28));
+    ImGui::PopStyleColor(3);
+    if (rescan)
     {
         startLogSection(LogCategory::RomLoad, "RE-ESCANEO DE FUNCIONES MIPS");
         const auto&data = g_analyzer.getRomData();
@@ -533,7 +607,10 @@ while (!done)
             std::to_string(g_analyzer.getTotalFunctions()) + " funciones.", LogCategory::RomLoad);
         }
     }
-    if (ImGui::Button("Exportar Mapa de Simbolos (.TOML)", ImVec2(-1, 28)))
+    pushN64Button(N64Button::Blue);
+    const bool exportSymbols = ImGui::Button("Exportar Mapa de Simbolos (.TOML)", ImVec2(-1, 28));
+    ImGui::PopStyleColor(3);
+    if (exportSymbols)
     {
         std::string defName = sanitizeId(g_analyzer.getHeader().gameId) + "_symbols.toml";
         std::string savePath = saveFileDialog(hwnd, "TOML (.toml)\0.toml\0", "toml", defName.c_str());
@@ -546,8 +623,7 @@ while (!done)
                 appendLog("ERROR: No se pudo exportar el archivo .toml", LogCategory::ErrorMsg);
         }
     }
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.28f, 0.65f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.36f, 0.36f, 0.80f, 1.0f));
+    pushN64Button(N64Button::Green);
     if (ImGui::Button("Recompilar ROM a Codigo C", ImVec2(-1, 30)))
     {
         startLogSection(LogCategory::RecompileC, "RECOMPILACION A CODIGO C");
@@ -557,10 +633,9 @@ while (!done)
         g_lastSectionStart = g_logs.size(); appendLog("=== [ETAPA 2: RECOMPILAR A C] ==="); appendLog("Iniciando recompilacion en: " + outDir, LogCategory::RecompileC);
         std::thread(workerRecompile, outDir).detach();
     }
-    ImGui::PopStyleColor(2);
+    ImGui::PopStyleColor(3);
     ImGui::BeginDisabled(g_recompDir.empty());
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.50f, 0.30f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.65f, 0.40f, 1.0f));
+    pushN64Button(N64Button::Blue);
     if (ImGui::Button("Exportar Proyecto Android NDK", ImVec2(-1, 30)))
     {
         startLogSection(LogCategory::ExportAndroid, "EXPORTACION DE PROYECTO ANDROID NDK");
@@ -574,15 +649,18 @@ while (!done)
         g_isBusy = true;
         std::thread(workerExportAndroid, tplDir, g_recompDir, androidOut, g_analyzer.getHeader()).detach();
     }
-    ImGui::PopStyleColor(2);
+    ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     ImGui::Spacing();
-    ImGui::TextColored(ImVec4(0.30f, 0.75f, 0.95f, 1.0f), "FIRMA DE APK (RELEASE)");
+    ImGui::TextColored(N64_YELLOW, "FIRMA DE APK (RELEASE)");
     ImGui::Separator();
     ImGui::TextWrapped("Exporta un proyecto Android y luego usa este boton para compilar el APK (si dejas keystore/password vacios compila en Debug).");
     ImGui::Text("Ruta del keystore (.jks):");
-    if (ImGui::Button("Explorar"))
+    pushN64Button(N64Button::Blue);
+    const bool browseKeystore = ImGui::Button("Explorar");
+    ImGui::PopStyleColor(3);
+    if (browseKeystore)
     {
         std::string ks = openFileDialog(hwnd, "Keystore (*.jks;*.keystore)|*.jks;*.keystore|Todos (*.*)|*.*|", "Seleccionar Keystore");
         if (!ks.empty())
@@ -604,8 +682,7 @@ while (!done)
     if (!g_androidProjectDir.empty())
         ImGui::TextWrapped("El proyecto Android esta listo en: %s", g_androidProjectDir.c_str());
     ImGui::BeginDisabled(g_androidProjectDir.empty());
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.25f, 0.65f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.70f, 0.32f, 0.82f, 1.0f));
+    pushN64Button(N64Button::Red);
     if (ImGui::Button("Compilar APK (Release / Debug)", ImVec2(-1, 32)))
     {
         startLogSection(LogCategory::BuildApk, "COMPILACION DE APK (GRADLE)");
@@ -622,7 +699,7 @@ while (!done)
         std::string(g_keyPassBuf)
         ).detach();
     }
-    ImGui::PopStyleColor(2);
+    ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     ImGui::EndChild();
@@ -639,7 +716,7 @@ float tableHeight = availH - consoleHeight - 8.0f;
         drawStartPanel();
     else
     {
-    ImGui::TextColored(ImVec4(0.30f, 0.75f, 0.95f, 1.0f),
+    ImGui::TextColored(N64_YELLOW,
     "FUNCIONES MIPS DETECTADAS (%llu)",
     static_cast<unsigned long long>(g_analyzer.getTotalFunctions()));
     ImGui::Separator();
@@ -672,19 +749,20 @@ float tableHeight = availH - consoleHeight - 8.0f;
     }
     ImGui::EndChild();
     ImGui::BeginChild("ConsoleChild", ImVec2(0, 0), true);
-    ImGui::TextColored(ImVec4(0.30f, 0.75f, 0.95f, 1.0f), "CONSOLA DE SALIDA");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(N64_YELLOW, "CONSOLA DE SALIDA");
     ImGui::SameLine();
-    if (ImGui::SmallButton("Copiar Ultima Etapa"))
+    if (ImGui::Button("Copiar Ultima Etapa"))
     {
         copyLogsToClipboard(hwnd, true);
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Copiar Todo"))
+    if (ImGui::Button("Copiar Todo"))
     {
         copyLogsToClipboard(hwnd, false);
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Limpiar"))
+    if (ImGui::Button("Limpiar"))
     {
         std::lock_guard<std::mutex> lock (g_logsMutex) ;
         g_logs.clear();
@@ -722,7 +800,7 @@ float tableHeight = availH - consoleHeight - 8.0f;
     ImGui::EndChild();
     ImGui::End();
     ImGui::Render();
-    const float clear_color[4] = { 0.08f, 0.08f, 0.10f, 1.0f };
+    const float clear_color[4] = { N64_CONSOLE.x, N64_CONSOLE.y, N64_CONSOLE.z, 1.0f };
     g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
     g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_color);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

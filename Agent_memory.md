@@ -55,6 +55,8 @@
 
 - **Logo e icono del estudio (29-nov-2026):** `assets/studio_logo.png` (logo completo, 1024x1024) y `src/app.ico` (solo el emblema, 16 a 256 px) van incrustados en `N64RecompStudio.exe` por `src/app.rc`; `StudioLogo.cpp` carga el logo con WIC para el encabezado y el panel de inicio (visible sin ROM cargada).
 
+- **Tema N64 del escritorio (29-nov-2026):** `applyN64Theme` en `src/main.cpp` (fondo `#2B2D31`, paneles `#34373D`, bordes de 3 px sin redondeo, titulos amarillos). Botones con `pushN64Button`: azul elegir/exportar, verde analizar/recompilar, rojo compilar APK/EXE. No usar `SmallButton`: el borde tapa el texto.
+
 ## Proximo Paso Pendiente (planificar antes de tocar)
 1. Rendimiento: pendiente comprobar en dispositivo arm64 real. En el emulador x86_64 la libreria arm64 corre traducida (`libndk_translation`).
 2. Probar FlashRAM, Controller Pak, F3DEX2 y NEAD de Zelda con un juego; escuchar el audio y probar en un telefono real. Star Fox 64: planificacion de hilos por prioridad y picos de audio. MK64: menus (TKMK00).
