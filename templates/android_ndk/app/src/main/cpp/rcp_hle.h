@@ -14,6 +14,10 @@ uint32_t rcp_hle_read_dmem(uint32_t offset);
 void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize);
 void rcp_hle_render_gl(int viewportW, int viewportH);
 uint32_t rcp_hle_get_draw_calls(void);
+// El contexto EGL se va a destruir (llamar desde el hilo de render): los objetos GL se volveran a crear
+void rcp_hle_gl_lost(void);
+// Memoria baja: la siguiente tarea grafica reduce la cache de texturas
+void rcp_hle_trim_textures(void);
 // 0 = imagen 4:3 centrada; 1 = estirada a toda la pantalla
 void rcp_hle_set_stretch(int stretch);
 // Espera hasta `timeoutMs` a un cuadro distinto de `lastSeq`; devuelve el numero del ultimo entregado

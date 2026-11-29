@@ -258,7 +258,7 @@ extern "C" void n64_os_cont_init(uint8_t* rdram, recomp_context* ctx) {
         for (uint32_t port = 0; port < 4; ++port) {  // OSContStatus { u16 type; u8 status; u8 errno; }
             const uint32_t s = status + port * 4u;
             n64_mem_write16(rdram, s, port == 0 ? 0x0005u : 0u);       // CONT_TYPE_NORMAL
-            n64_mem_write8(rdram, s + 2u, 0);
+            n64_mem_write8(rdram, s + 2u, port == 0 ? 0x01 : 0);       // CONT_CARD_ON: hay Controller Pak
             n64_mem_write8(rdram, s + 3u, port == 0 ? 0u : 0x08u);     // CONT_NO_RESPONSE_ERROR
         }
     }
@@ -299,17 +299,41 @@ struct SaveStore { const char* name; std::vector<uint8_t> data; bool dirty; };
 static std::mutex g_saveMutex;
 static SaveStore g_eeprom{ "eeprom.bin", std::vector<uint8_t>(2048, 0xFF), false };
 static SaveStore g_sram{ "sram.bin", std::vector<uint8_t>(0x20000, 0x00), false };
+static SaveStore g_flash{ "flash.bin", std::vector<uint8_t>(0x20000, 0xFF), false };  // FlashRAM de 1 Mbit
+static SaveStore g_pak{ "controller_pak.bin", std::vector<uint8_t>(0x8000, 0x00), false };  // Controller Pak de 256 Kbit
 static std::string g_saveDir;
 static bool g_eeprom16k = false;
 
+// Controller Pak recien formateado: bloque de identificacion (cuatro copias), tabla de paginas libres (dos) y
+// tabla de notas vacia, como lo deja la consola. Pagina = 256 bytes
+static void formatControllerPak(std::vector<uint8_t>& pak) {
+    std::fill(pak.begin(), pak.end(), 0);
+    for (int i = 0; i < 32; ++i) pak[i] = (uint8_t)(i == 0 ? 0x81 : i);
+    uint8_t id[32] = {};
+    for (int i = 0; i < 24; ++i) id[i] = (uint8_t)(0x4E + i * 7);  // numero de serie
+    id[25] = 0x01; id[26] = 0x01;                                  // dispositivo 1, un banco
+    uint16_t sum = 0;
+    for (int i = 0; i < 28; i += 2) sum = (uint16_t)(sum + ((id[i] << 8) | id[i + 1]));
+    const uint16_t inverse = (uint16_t)(0xFFF2u - sum);
+    id[28] = (uint8_t)(sum >> 8); id[29] = (uint8_t)sum; id[30] = (uint8_t)(inverse >> 8); id[31] = (uint8_t)inverse;
+    for (int copy : { 0x20, 0x60, 0x80, 0xC0 }) std::memcpy(&pak[copy], id, 32);
+    for (int table : { 0x100, 0x200 }) {
+        for (int page = 5; page < 128; ++page) pak[table + page * 2 + 1] = 0x03;  // libre
+        uint8_t check = 0;
+        for (int i = 10; i < 256; ++i) check = (uint8_t)(check + pak[table + i]);
+        pak[table + 1] = check;
+    }
+}
+
 static void loadSaves(const char* dir) {
     std::lock_guard<std::mutex> lk(g_saveMutex);
+    formatControllerPak(g_pak.data);  // lo sustituye el archivo guardado, si existe
     g_saveDir = dir ? dir : "";
     // Juegos conocidos con EEPROM de 16 Kbit; el resto se declara de 4 Kbit (se guardan 2 KB en ambos casos)
     static const char* const k16k[] = { "NB7", "NDO", "NFU", "NPD", "NMV", "NMX" };
     for (const char* id : k16k)
         if (g_romCopy.size() > 0x3E && std::memcmp(g_romCopy.data() + 0x3B, id, 3) == 0) g_eeprom16k = true;
-    for (SaveStore* store : { &g_eeprom, &g_sram }) {
+    for (SaveStore* store : { &g_eeprom, &g_sram, &g_flash, &g_pak }) {
         const std::string path = g_saveDir + "/" + store->name;
         if (FILE* f = std::fopen(path.c_str(), "rb")) {
             const size_t read = std::fread(store->data.data(), 1, store->data.size(), f);
@@ -323,7 +347,7 @@ static void loadSaves(const char* dir) {
 static void flushSaves() {
     std::lock_guard<std::mutex> lk(g_saveMutex);
     if (g_saveDir.empty()) return;
-    for (SaveStore* store : { &g_eeprom, &g_sram }) {
+    for (SaveStore* store : { &g_eeprom, &g_sram, &g_flash, &g_pak }) {
         if (!store->dirty) continue;
         const std::string path = g_saveDir + "/" + store->name, temp = path + ".tmp";
         FILE* f = std::fopen(temp.c_str(), "wb");
@@ -338,6 +362,7 @@ static void flushSaves() {
 
 static bool isSramAddress(uint32_t device) { return device >= 0x08000000u && device < 0x08100000u; }
 
+
 static void sramTransfer(uint8_t* rdram, bool toRdram, uint32_t device, uint32_t dram, uint32_t bytes) {
     std::lock_guard<std::mutex> lk(g_saveMutex);
     uint32_t offset = device - 0x08000000u;
@@ -350,13 +375,92 @@ static void sramTransfer(uint8_t* rdram, bool toRdram, uint32_t device, uint32_t
     if (s_logs < 12) { ++s_logs; LOGI("SRAM %s: 0x%08X %u bytes", toRdram ? "lectura" : "escritura", device, bytes); }
 }
 
+// FlashRAM: comparte direccion con la SRAM; se reconoce porque el juego escribe ordenes en 0x08010000. Se
+// declara como el chip MX29L1101 (direccionado por bytes, paginas de 128 bytes y sectores de 16 KB)
+enum class FlashMode : uint32_t { Idle, Read, Status, Erase, Write };
+struct FlashState { uint32_t present, mode, eraseOffset, writeOffset, wholeChip; uint8_t page[128]; };
+static FlashState g_flashState{};  // protegido por g_saveMutex
+static const uint32_t kFlashId[2] = { 0x11118001u, 0x00C2001Du };
+
+static void flashCommand(uint32_t command) {
+    std::lock_guard<std::mutex> lk(g_saveMutex);
+    FlashState& f = g_flashState;
+    if (!f.present) { f.present = 1; LOGI("Guardado: el juego usa FlashRAM"); }
+    switch (command >> 24) {
+        case 0x4B: f.eraseOffset = (command & 0xFFFFu) * 128u; f.wholeChip = 0; f.mode = (uint32_t)FlashMode::Erase; break;
+        case 0x3C: f.wholeChip = 1; f.mode = (uint32_t)FlashMode::Erase; break;
+        case 0x78: f.mode = (uint32_t)FlashMode::Erase; break;
+        case 0xB4: f.mode = (uint32_t)FlashMode::Write; break;
+        case 0xA5: f.writeOffset = (command & 0xFFFFu) * 128u; f.mode = (uint32_t)FlashMode::Write; break;
+        case 0xD2:  // ejecutar
+            if (f.mode == (uint32_t)FlashMode::Erase) {
+                const size_t from = f.wholeChip ? 0 : (f.eraseOffset & ~0x3FFFu), size = f.wholeChip ? g_flash.data.size() : 0x4000u;
+                if (from + size <= g_flash.data.size()) { std::memset(g_flash.data.data() + from, 0xFF, size); g_flash.dirty = true; }
+            } else if (f.mode == (uint32_t)FlashMode::Write && f.writeOffset + 128u <= g_flash.data.size()) {
+                std::memcpy(g_flash.data.data() + f.writeOffset, f.page, 128); g_flash.dirty = true;
+            }
+            f.mode = (uint32_t)FlashMode::Status;
+            break;
+        case 0xE1: f.mode = (uint32_t)FlashMode::Status; break;
+        case 0xF0: f.mode = (uint32_t)FlashMode::Read; break;
+        default: break;
+    }
+}
+
+static void flashTransfer(uint8_t* rdram, bool toRdram, uint32_t device, uint32_t dram, uint32_t bytes) {
+    std::lock_guard<std::mutex> lk(g_saveMutex);
+    FlashState& f = g_flashState;
+    const uint32_t offset = device - 0x08000000u;
+    for (uint32_t i = 0; i < bytes && dram + i < 0x00800000u; ++i) {
+        if (!toRdram) {  // llena el bufer de pagina que escribira la siguiente orden
+            if (i < 128) f.page[i] = rdram[(dram + i) ^ 3u];
+        } else if (f.mode == (uint32_t)FlashMode::Status) {
+            rdram[(dram + i) ^ 3u] = i < 8 ? (uint8_t)(kFlashId[i / 4] >> (24 - 8 * (i % 4))) : 0;
+        } else {
+            rdram[(dram + i) ^ 3u] = offset + i < g_flash.data.size() ? g_flash.data[offset + i] : 0xFF;
+        }
+    }
+}
+
+// Transferencia PI con la memoria de guardado del cartucho
+static void cartSaveTransfer(uint8_t* rdram, bool toRdram, uint32_t device, uint32_t dram, uint32_t bytes) {
+    if (g_flashState.present) flashTransfer(rdram, toRdram, device, dram, bytes);
+    else sramTransfer(rdram, toRdram, device, dram, bytes);
+}
+
 // PIF: ejecuta los comandos joybus que libultra deja en su RAM (mandos y EEPROM)
 static uint8_t g_pifRam[64];
+
+// CRC de los 32 bytes de datos del Controller Pak (polinomio 0x85)
+static uint8_t pakCrc(const uint8_t* data) {
+    uint8_t crc = 0;
+    for (int i = 0; i <= 32; ++i)
+        for (int bit = 7; bit >= 0; --bit) {
+            const uint8_t tap = (crc & 0x80) ? 0x85 : 0x00;
+            crc = (uint8_t)(crc << 1);
+            if (i < 32 && (data[i] & (1 << bit))) crc |= 1;
+            crc ^= tap;
+        }
+    return crc;
+}
 
 static bool joybusCommand(int channel, const uint8_t* cmd, int tx, uint8_t* res, int rx) {
     if (tx < 1) return false;
     if (channel == 0) {  // mando en el puerto 1
-        if (cmd[0] == 0x00 || cmd[0] == 0xFF) { if (rx >= 3) { res[0] = 0x05; res[1] = 0x00; res[2] = 0x02; } return true; }
+        if (cmd[0] == 0x00 || cmd[0] == 0xFF) { if (rx >= 3) { res[0] = 0x05; res[1] = 0x00; res[2] = 0x01; } return true; }  // con accesorio
+        if ((cmd[0] == 0x02 && tx >= 3 && rx >= 33) || (cmd[0] == 0x03 && tx >= 35 && rx >= 1)) {  // leer / escribir el accesorio
+            const uint32_t address = (((uint32_t)cmd[1] << 8) | cmd[2]) & 0xFFE0u;  // los 5 bits bajos son su CRC
+            std::lock_guard<std::mutex> lk(g_saveMutex);
+            const bool inPak = address + 32u <= g_pak.data.size();  // por encima (0x8000) se sondea la vibracion: ceros
+            if (cmd[0] == 0x02) {
+                if (inPak) std::memcpy(res, g_pak.data.data() + address, 32); else std::memset(res, 0, 32);
+                res[32] = pakCrc(res);
+            } else {
+                if (inPak && std::memcmp(g_pak.data.data() + address, cmd + 3, 32) != 0) { std::memcpy(g_pak.data.data() + address, cmd + 3, 32); g_pak.dirty = true; }
+                res[0] = pakCrc(cmd + 3);
+            }
+            return true;
+        }
         if (cmd[0] == 0x01 && rx >= 4) {
             uint16_t buttons; int8_t x, y;
             readController(buttons, x, y);
@@ -415,7 +519,7 @@ extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
 
     const uint32_t device = devAddr & 0x1FFFFFFFu;
     if (isSramAddress(device) && nbytes > 0 && nbytes <= 0x20000u && vAddr >= 0x80000000u && vAddr < 0x80800000u) {
-        sramTransfer(rdram, dir == 0, device, vAddr & 0x007FFFFFu, nbytes);
+        cartSaveTransfer(rdram, dir == 0, device, vAddr & 0x007FFFFFu, nbytes);
     } else if (dir == 0 && nbytes > 0 && nbytes <= 0x800000u && vAddr >= 0x80000000u && vAddr < 0x80800000u && !g_romCopy.empty()) {
         uint32_t dramOff = vAddr & 0x007FFFFFu;
         uint32_t romOff  = devAddr & 0x0FFFFFFFu;
@@ -820,6 +924,7 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
         uint32_t ticks = getN64TickCount();
         return ((ticks / 1500u) % 262u) * 2u; // VI_CURRENT sincronizado a 60 Hz
     }
+    if (paddr == 0x08000000u && g_flashState.present) return kFlashId[0];  // registro de estado de la FlashRAM
     if (paddr == 0x04400004u) return g_viOrigin.load();
     if (paddr == 0x04400008u) return g_viWidth.load();
     if (paddr == 0x04300008u) return g_miIntr.load();
@@ -838,6 +943,7 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
 extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     g_lastMmioWrite = paddr;
     g_mmioOps++;
+    if (paddr == 0x08010000u) { flashCommand(val); return; }
     if (paddr == 0x04400004u) { g_viOrigin = val & 0x007FFFFFu; return; }
     if (paddr == 0x04400010u) { g_miIntr.fetch_and(~0x08u); return; }
     if (paddr >= 0x04000000u && paddr < 0x04001000u) { rcp_hle_write_dmem(paddr, val); return; }
@@ -869,7 +975,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     if (paddr == 0x04600008u || paddr == 0x0460000Cu) {  // PI_RD_LEN (RDRAM -> cartucho) / PI_WR_LEN (cartucho -> RDRAM)
         const bool toRdram = paddr == 0x0460000Cu;
         const uint32_t len = (val & 0x00FFFFFFu) + 1u, device = g_piCartAddr & 0x1FFFFFFFu;
-        if (isSramAddress(device)) sramTransfer(g_rdram, toRdram, device, g_piDramAddr, len);
+        if (isSramAddress(device)) cartSaveTransfer(g_rdram, toRdram, device, g_piDramAddr, len);
         else if (toRdram) {
             const uint32_t cartOff = (device >= 0x10000000u) ? device - 0x10000000u : device;
             if (cartOff < g_romCopy.size() && g_piDramAddr < 0x00800000u) {
@@ -1163,6 +1269,7 @@ static bool loadControlsAtlas(struct android_app* app) {
 
 struct EglState {
     EGLDisplay display = EGL_NO_DISPLAY; EGLSurface surface = EGL_NO_SURFACE; EGLContext context = EGL_NO_CONTEXT;
+    EGLConfig config = nullptr;
     GLuint texProg = 0, uiProg = 0, tex = 0, vao = 0;
     GLuint spriteProg = 0, atlasTex = 0, hudVbo = 0;  // overlay del mando
     std::vector<float> spriteVerts;                   // lote pendiente: x,y,u,v
@@ -1171,7 +1278,12 @@ struct EglState {
     int width = 0, height = 0;
     std::vector<uint32_t> rgbaBuffer;
 };
-static EglState g_egl;
+// Android puede crear una actividad nueva antes de destruir la anterior: cada hilo de interfaz tiene su propio
+// EGL y solo el mas reciente dibuja, atiende la entrada y decide la pausa
+static thread_local EglState g_egl;
+static std::atomic<uint32_t> g_uiOwner{ 0 };
+static thread_local uint32_t tl_uiGeneration = 0;
+static bool ownsUi() { return tl_uiGeneration == g_uiOwner.load(); }
 
 static GLuint makeProg(const char* vsS, const char* fsS) {
     auto c = [](GLenum t, const char* s) { GLuint sh = glCreateShader(t); glShaderSource(sh, 1, &s, nullptr); glCompileShader(sh); return sh; };
@@ -1180,8 +1292,26 @@ static GLuint makeProg(const char* vsS, const char* fsS) {
     return p;
 }
 
+static void destroyEgl(EglState& e);
+
+// La ventana desaparece (segundo plano, giro): se suelta solo la superficie. Recrear el contexto en cada vuelta
+// obligaria a compilar shaders y subir texturas otra vez, y en algunos controladores pierde memoria
+static void releaseSurface(EglState& e) {
+    if (e.display == EGL_NO_DISPLAY || e.surface == EGL_NO_SURFACE) return;
+    eglMakeCurrent(e.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroySurface(e.display, e.surface);
+    e.surface = EGL_NO_SURFACE;
+}
+
 static bool initEgl(ANativeWindow* win, EglState& e) {
     if (!win) return false;
+    if (e.display != EGL_NO_DISPLAY && e.context != EGL_NO_CONTEXT) {  // contexto conservado: nueva superficie
+        releaseSurface(e);
+        e.surface = eglCreateWindowSurface(e.display, e.config, win, nullptr);
+        if (e.surface != EGL_NO_SURFACE && eglMakeCurrent(e.display, e.surface, e.surface, e.context)) return true;
+        LOGE("EGL: no se pudo reutilizar el contexto (0x%X), se recrea", eglGetError());
+    }
+    if (e.display != EGL_NO_DISPLAY) destroyEgl(e);
     e.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(e.display, nullptr, nullptr);
     const EGLint at[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_NONE };
@@ -1189,7 +1319,12 @@ static bool initEgl(ANativeWindow* win, EglState& e) {
     e.surface = eglCreateWindowSurface(e.display, cfg, win, nullptr);
     const EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
     e.context = eglCreateContext(e.display, cfg, EGL_NO_CONTEXT, ca);
-    if (!eglMakeCurrent(e.display, e.surface, e.surface, e.context)) return false;
+    e.config = cfg;
+    if (e.surface == EGL_NO_SURFACE || e.context == EGL_NO_CONTEXT || !eglMakeCurrent(e.display, e.surface, e.surface, e.context)) {
+        LOGE("EGL: no se pudo iniciar (0x%X)", eglGetError());
+        destroyEgl(e);
+        return false;
+    }
     eglQuerySurface(e.display, e.surface, EGL_WIDTH, &e.width);
     eglQuerySurface(e.display, e.surface, EGL_HEIGHT, &e.height);
     e.texProg = makeProg("#version 300 es\nlayout(location=0)in vec2 p;layout(location=1)in vec2 u;out vec2 v;void main(){v=u;gl_Position=vec4(p,0,1);}",
@@ -1217,12 +1352,16 @@ static bool initEgl(ANativeWindow* win, EglState& e) {
 
 static void destroyEgl(EglState& e) {
     if (e.display != EGL_NO_DISPLAY) {
+        // Los nombres de objetos GL se repiten en el contexto nuevo: cada modulo debe olvidar los suyos
+        if (ownsUi()) { rcp_hle_gl_lost(); menu_gl_lost(); }
+        e.texProg = e.uiProg = e.spriteProg = e.tex = e.atlasTex = e.hudVbo = e.vao = 0;
+
         eglMakeCurrent(e.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (e.context != EGL_NO_CONTEXT) eglDestroyContext(e.display, e.context);
         if (e.surface != EGL_NO_SURFACE) eglDestroySurface(e.display, e.surface);
         eglTerminate(e.display);
     }
-    e.display = EGL_NO_DISPLAY;
+    e.display = EGL_NO_DISPLAY; e.surface = EGL_NO_SURFACE; e.context = EGL_NO_CONTEXT;
 }
 // ---- Overlay del mando N64 -------------------------------------------------------------------
 // Un solo layout (en pixeles) para dibujar (sprites del atlas) y para detectar toques.
@@ -1360,8 +1499,9 @@ static void drawPad(EglState& e) {
     flushSprites(e);
 }
 
+static struct android_app* g_androidApp = nullptr;
 static void renderFrame(EglState& e, uint32_t frameIdx) {
-    if (e.display == EGL_NO_DISPLAY) return;
+    if (e.display == EGL_NO_DISPLAY || e.surface == EGL_NO_SURFACE) return;
     // La ventana puede cambiar de tamano tras crearse la superficie (rotacion al volver de segundo plano)
     eglQuerySurface(e.display, e.surface, EGL_WIDTH, &e.width);
     eglQuerySurface(e.display, e.surface, EGL_HEIGHT, &e.height);
@@ -1422,8 +1562,13 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     menu_draw(e.width, e.height);
     glDisable(GL_BLEND);
     const uint64_t t3 = perfNowNs();
-    eglSwapBuffers(e.display, e.surface);
+    const bool swapped = eglSwapBuffers(e.display, e.surface) == EGL_TRUE;
     const uint64_t t4 = perfNowNs();
+    if (!swapped && eglGetError() == EGL_CONTEXT_LOST) {  // reinicio del controlador grafico: se recrea todo
+        LOGE("EGL: contexto perdido, se recrea");
+        destroyEgl(e);
+        if (g_androidApp && g_androidApp->window) initEgl(g_androidApp->window, e);
+    }
     g_renderPerf.blitNs += t1 - t0; g_renderPerf.rcpNs += t2 - t1; g_renderPerf.hudNs += t3 - t2; g_renderPerf.swapNs += t4 - t3; ++g_renderPerf.frames;
 }
 
@@ -1454,7 +1599,6 @@ static void logPerf() {
 
 // ---- Pausa, estados guardados y menu lateral -------------------------------------------------
 static bool g_activityResumed = true, g_hasFocus = true;  // ciclo de vida de la actividad
-static struct android_app* g_androidApp = nullptr;
 static uint16_t g_keyBits = 0, g_axisBits = 0;  // mando fisico: botones por teclas y por ejes (hilo de render)
 
 static void releaseControllers() {
@@ -1528,7 +1672,9 @@ static void applyHostState() {
 
 static std::vector<savestate::Region> stateRegions() {
     return { { "rdram", g_rdram, 0x00800000u }, { "host", &g_hostState, sizeof(g_hostState) }, { "tlb", g_n64TlbPages, sizeof(g_n64TlbPages) },
-             { "eeprom", g_eeprom.data.data(), g_eeprom.data.size() }, { "sram", g_sram.data.data(), g_sram.data.size() } };
+             { "eeprom", g_eeprom.data.data(), g_eeprom.data.size() }, { "sram", g_sram.data.data(), g_sram.data.size() },
+             { "flash", g_flash.data.data(), g_flash.data.size() }, { "pak", g_pak.data.data(), g_pak.data.size() },
+             { "flashst", &g_flashState, sizeof(g_flashState) } };
 }
 
 static std::string statePath(int slot) { return g_saveDir + "/state_" + std::to_string(slot + 1) + ".bin"; }
@@ -1576,7 +1722,7 @@ static void stateTick() {
                 result = savestate::load(statePath(g_stateOp.slot), gameId, stateRegions(), error);
                 if (result == savestate::Result::Ok) {
                     applyHostState();
-                    g_eeprom.dirty = g_sram.dirty = true;  // la memoria de guardado vuelve al momento del estado
+                    g_eeprom.dirty = g_sram.dirty = g_flash.dirty = g_pak.dirty = true;  // el guardado vuelve a ese momento
                     refreshQueueClockLocked();
                 }
             } else {
@@ -1609,6 +1755,7 @@ static void applySettings() {
 // Reiniciar: el codigo recompilado no puede deshacer sus hilos, asi que se relanza el proceso
 static void restartApp() {
     flushSaves();
+    audio_out_close();
     LOGI("Reinicio solicitado desde el menu");
     JavaVM* vm = g_androidApp->activity->vm;
     JNIEnv* env = nullptr;
@@ -1809,6 +1956,7 @@ static int32_t handleTouch(struct android_app* app, AInputEvent* ev) {
 }
 
 static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
+    if (!ownsUi()) return 0;
     const int32_t type = AInputEvent_getType(ev), source = AInputEvent_getSource(ev);
     if (type == AINPUT_EVENT_TYPE_KEY) return handleKey(ev);
     if (type != AINPUT_EVENT_TYPE_MOTION) return 0;
@@ -1817,10 +1965,17 @@ static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
 }
 
 static void handleCmd(struct android_app* app, int32_t cmd) {
+    if (!ownsUi()) {  // actividad sustituida: solo suelta su pantalla (sus pausas no afectan al juego)
+        if (cmd == APP_CMD_TERM_WINDOW) destroyEgl(g_egl);
+        return;
+    }
     if (cmd == APP_CMD_INIT_WINDOW && app->window) initEgl(app->window, g_egl);
-    else if (cmd == APP_CMD_TERM_WINDOW) destroyEgl(g_egl);
+    else if (cmd == APP_CMD_TERM_WINDOW) releaseSurface(g_egl);
     else if (cmd == APP_CMD_PAUSE) { g_activityResumed = false; updatePause(); flushSaves(); }
     else if (cmd == APP_CMD_RESUME) { g_activityResumed = true; updatePause(); }
+    else if (cmd == APP_CMD_STOP) { flushSaves(); audio_out_close(); }  // se libera el dispositivo de audio
+    else if (cmd == APP_CMD_LOW_MEMORY) rcp_hle_trim_textures();
+    else if (cmd == APP_CMD_WINDOW_RESIZED || cmd == APP_CMD_CONFIG_CHANGED) g_padDirty = true;  // giro de pantalla
     else if (cmd == APP_CMD_GAINED_FOCUS) { g_hasFocus = true; updatePause(); g_padDirty = true; }
     else if (cmd == APP_CMD_LOST_FOCUS) {
         g_hasFocus = false;
@@ -1831,16 +1986,30 @@ static void handleCmd(struct android_app* app, int32_t cmd) {
 
 extern "C" void android_main(struct android_app* state) {
     state->onAppCmd = handleCmd; state->onInputEvent = handleInput;
-    if (state && state->activity && state->activity->assetManager) loadRomFromAssets(state->activity->assetManager);
-    if (state && state->activity && state->activity->assetManager) loadControlsAtlas(state);
-    rcp_hle_init();
-    if (state && state->activity) loadSaves(state->activity->internalDataPath);
+    // Android puede destruir la actividad y crear otra en el mismo proceso. Los hilos del juego no se pueden
+    // terminar ni repetir: siguen dormidos y la actividad nueva solo recupera la pantalla y los menus
+    static bool s_gameStarted = false;
+    tl_uiGeneration = ++g_uiOwner;
     g_androidApp = state;
+    rcp_hle_gl_lost(); menu_gl_lost();  // los objetos GL que hubiera son de otro contexto
+    g_activityResumed = true; g_hasFocus = true;
+    if (!s_gameStarted) {
+        if (state->activity->assetManager) { loadRomFromAssets(state->activity->assetManager); loadControlsAtlas(state); }
+        rcp_hle_init();
+        loadSaves(state->activity->internalDataPath);
+    }
     menu_init(state);
     applySettings();
-    std::thread(cpuThreadMain).detach();
-    static std::once_flag s_vblankOnce;
-    std::call_once(s_vblankOnce, [] { std::thread(vblankThreadMain).detach(); std::thread(timerThreadMain).detach(); });
+    g_stateOp = {};
+    releaseControllers();
+    if (!s_gameStarted) {
+        s_gameStarted = true;
+        std::thread(cpuThreadMain).detach();
+        std::thread(vblankThreadMain).detach();
+        std::thread(timerThreadMain).detach();
+    } else {
+        LOGI("Actividad recreada: el juego continua donde estaba");
+    }
     uint32_t f = 0, frameSeq = 0;
     uint64_t lastDraw = 0;
     while (state && !state->destroyRequested) {
@@ -1848,6 +2017,7 @@ extern "C" void android_main(struct android_app* state) {
         // En segundo plano se bloquea hasta el siguiente evento de Android: ni dibuja ni consulta
         while (ALooper_pollOnce(g_background.load() ? -1 : 0, nullptr, &ev, (void**)&src) >= 0) { if (src) src->process(state, src); if (state->destroyRequested) break; }
         if (state->destroyRequested) break;
+        if (!ownsUi()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
         if (g_background.load()) continue;
         static uint32_t s_statusFrame = 0;
         if (f % 120 == 1 && s_statusFrame != f) {
@@ -1875,32 +2045,17 @@ extern "C" void android_main(struct android_app* state) {
         }
         logPerf();
     }
+    // Actividad destruida. Si ninguna la ha sustituido: dejar el juego detenido y soltar el audio
+    flushSaves();
+    if (ownsUi()) {
+        g_activityResumed = false;
+        updatePause();
+        audio_out_close();
+        menu_pointer_cancel();
+        g_androidApp = nullptr;
+    }
     destroyEgl(g_egl);
+    eglReleaseThread();  // este hilo termina
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 

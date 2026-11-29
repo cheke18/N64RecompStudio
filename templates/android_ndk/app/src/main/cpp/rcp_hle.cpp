@@ -15,7 +15,7 @@
 #define RCP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 
 // x,y,z,w en espacio de recorte (MVP ya aplicada); u,v en texeles.
-struct GlVertex { float x, y, z, w, r, g, b, a, u, v; };
+struct GlVertex { float x, y, z, w, r, g, b, a, u, v, u1, v1; };  // (u1,v1): segunda textura (TEXEL1)
 // Estado RDP/RSP de un lote. cull: bit0 = CULL_FRONT, bit1 = CULL_BACK. tex: indice+1 en g_textures (0 = sin textura)
 // cycle: 0 = un ciclo de combinador, 1 = dos ciclos, 2 = copia directa de texels
 // decal: ZMODE_DEC, superficie pegada a otra ya dibujada (sombras, calcomanias)
@@ -29,6 +29,10 @@ struct DrawState {
     int32_t tex;
     uint8_t depthTest, depthCmp, depthWrite, blend, alphaTest, cull, cycle, decal;
     Scissor scissor;
+    int32_t tex1;           // indice+1 de la textura TEXEL1 (0 = la misma que TEXEL0)
+    uint32_t fogColor;
+    uint8_t fog;            // 0 = sin niebla, 1 = factor en el alfa del vertice, 2 = alfa del color de niebla
+    uint8_t primLod;        // PRIM_LOD_FRAC de G_SETPRIMCOLOR
     bool operator==(const DrawState&) const = default;
 };
 // Transformacion de G_VIEWPORT respecto a la pantalla completa, en espacio de recorte: x' = x*sx + w*tx
@@ -39,16 +43,20 @@ struct FrameBuild { std::vector<GlVertex> verts; std::vector<DrawBatch> batches;
 struct FrameStats { uint32_t vtx, litVtx, mtx, zbTris, cullTris, texTris, rects, zClears; };
 // Descriptor de tile RDP (G_SETTILE / G_SETTILESIZE). uls..lrt en 10.2; line y tmem en palabras de 64 bits
 struct TileDesc { uint8_t fmt, siz, palette, cms, cmt, masks, maskt, shifts, shiftt; uint16_t line, tmem, uls, ult, lrs, lrt; };
-struct TexImage { int w, h; uint8_t wrapS, wrapT, linear; std::vector<uint32_t> rgba; };  // wrap: 0 repeat, 1 mirror, 2 clamp
+// Entrada de la cache. `version` cambia cada vez que la ranura recibe otro contenido (0 = libre)
+struct TexImage { int w, h; uint8_t wrapS, wrapT, linear; std::vector<uint32_t> rgba; uint64_t key; uint32_t version, lastFrame; };  // wrap: 0 repeat, 1 mirror, 2 clamp
 
 // G_SETCOMBINE equivalente a "color y alfa = SHADE"
 static const uint32_t CC_SHADE0 = (15u<<20) | (31u<<15) | (7u<<12) | (7u<<9);
 static const uint32_t CC_SHADE1 = (15u<<28) | (4u<<15) | (7u<<12) | (4u<<9);
-static const size_t MAX_TEXTURES = 1500;
+// Memoria de texturas: al superar el limite se descartan las usadas hace mas tiempo hasta bajar a 3/4
+static const size_t TEXTURE_BUDGET = 64u << 20;
+static const size_t MAX_TEXTURES = 4096;
 
 // Bits de geometry mode comunes a Fast3D y F3DEX2 (los de culling cambian segun ucode)
 static const uint32_t GEO_ZBUFFER = 0x00000001u, GEO_LIGHTING = 0x00020000u;
 static const uint32_t GEO_TEXTURE_GEN = 0x00040000u, GEO_TEXTURE_GEN_LINEAR = 0x00080000u;
+static const uint32_t GEO_FOG = 0x00010000u;
 static const uint32_t OTHERH_DEFAULT = 0x00002000u;  // un ciclo, filtrado bilineal
 static const uint32_t ZMODE_DECAL = 3u;              // otherModeL bits 10-11
 static const Scissor SCISSOR_FULL = { 0, 0, 65535, 65535 };
@@ -76,7 +84,17 @@ static bool g_texDirty = true;
 static float g_texW = 1.f, g_texH = 1.f;
 static std::vector<TexImage> g_textures;                  // protegido por g_triMutex
 static std::unordered_map<uint64_t, int> g_texCache;      // solo el parser
-static uint32_t g_texGen = 1, g_submittedGen = 1;         // protegidos por g_triMutex
+static std::vector<int> g_texFree;                       // ranuras libres (solo el parser)
+static size_t g_texBytes = 0;                            // solo el parser
+static uint32_t g_texVersion = 0, g_parseFrame = 0;      // solo el parser
+static uint32_t g_evictions = 0;                         // protegido por g_triMutex
+static std::atomic<bool> g_trimRequested{ false };
+static std::atomic<bool> g_glLost{ false };
+static uint32_t g_fogColor = 0;
+static float g_fogMul = 0.f, g_fogOffset = 0.f;
+static uint8_t g_primLod = 0;
+static int g_curTex1 = 0;
+static float g_tex1W = 1.f, g_tex1H = 1.f;
 static uint32_t g_geomMode = 0;
 static bool g_f3dex2 = false, g_texOn = false;
 static Scissor g_scissor = SCISSOR_FULL;
@@ -153,6 +171,8 @@ extern "C" uint32_t rcp_hle_read_dmem(uint32_t offset) {
 extern "C" uint32_t rcp_hle_get_draw_calls(void) { return g_drawCalls.load(); }
 static std::atomic<bool> g_stretch{ false };
 extern "C" void rcp_hle_set_stretch(int stretch) { g_stretch.store(stretch != 0); }
+extern "C" void rcp_hle_gl_lost(void) { g_glLost.store(true); }
+extern "C" void rcp_hle_trim_textures(void) { g_trimRequested.store(true); }
 
 extern "C" uint32_t rcp_hle_wait_frame(uint32_t lastSeq, uint32_t timeoutMs) {
     std::unique_lock<std::mutex> lk(g_triMutex);
@@ -246,8 +266,13 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
             }
         }
         g_stats.vtx++;
+        float ca = rdByte(r,vp+15)/255.f;
+        if (g_geomMode & GEO_FOG) {  // el RSP sustituye el alfa por el factor de niebla segun la profundidad
+            const float depth = cw > 0.0001f ? std::max(-1.f, std::min(1.f, cz / cw)) : -1.f;
+            ca = std::max(0.f, std::min(255.f, depth * g_fogMul + g_fogOffset)) / 255.f;
+        }
         cx = cx * g_viewport.sx + cw * g_viewport.tx; cy = cy * g_viewport.sy + cw * g_viewport.ty;
-        g_vtxBuf[v0+i] = { cx, cy, cz, cw, cr, cg, cb, rdByte(r,vp+15)/255.f, tu, tv };  // PRIM/ENV los aplica el combinador
+        g_vtxBuf[v0+i] = { cx, cy, cz, cw, cr, cg, cb, ca, tu, tv, tu, tv };  // PRIM/ENV los aplica el combinador
     }
 }
 
@@ -267,7 +292,7 @@ static void modifyVertex(uint32_t where, uint32_t index, uint32_t value) {
     if (where == 0x10u) {
         v.r = (value >> 24) / 255.f; v.g = ((value >> 16) & 255u) / 255.f; v.b = ((value >> 8) & 255u) / 255.f; v.a = (value & 255u) / 255.f;
     } else if (where == 0x14u) {
-        v.u = (int16_t)(value >> 16) / 32.f; v.v = (int16_t)(value & 0xFFFFu) / 32.f;
+        v.u = v.u1 = (int16_t)(value >> 16) / 32.f; v.v = v.v1 = (int16_t)(value & 0xFFFFu) / 32.f;
     }
 }
 
@@ -433,18 +458,54 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
         mix(tlutType());
     }
     auto hit = g_texCache.find(key);
-    if (hit != g_texCache.end()) return hit->second;
+    if (hit != g_texCache.end()) { g_textures[hit->second - 1].lastFrame = g_parseFrame; return hit->second; }
+    if (g_texFree.empty() && g_textures.size() >= MAX_TEXTURES) return 0;  // el descarte entre cuadros lo resuelve
 
-    TexImage img{ w, h, wrapS, wrapT, linear, std::vector<uint32_t>((size_t)w * h) };
+    TexImage img{ w, h, wrapS, wrapT, linear, std::vector<uint32_t>((size_t)w * h), key, ++g_texVersion, g_parseFrame };
     for (int y = 0; !(y >= h); ++y) {
         const uint32_t row = t.tmem * 8u + (uint32_t)texIndex(at, y) * stride;
         for (int x = 0; !(x >= w); ++x) img.rgba[(size_t)y * w + x] = decodeTexel(t, row, texIndex(as, x));
     }
     int id;
-    { std::lock_guard<std::mutex> lk(g_triMutex); g_textures.push_back(std::move(img)); id = (int)g_textures.size(); }
+    g_texBytes += img.rgba.size() * 4u;
+    {
+        std::lock_guard<std::mutex> lk(g_triMutex);
+        if (g_texFree.empty()) { g_textures.push_back(std::move(img)); id = (int)g_textures.size(); }
+        else { id = g_texFree.back(); g_texFree.pop_back(); g_textures[id - 1] = std::move(img); }
+    }
     g_texCache[key] = id;
     if (!(id > 24)) RCP_LOGI("RCP TEX #%d fmt=%u siz=%u %dx%d wrap=%u/%u tmem=0x%03X", id, t.fmt, t.siz, w, h, wrapS, wrapT, t.tmem * 8u);
     return id;
+}
+
+// Entre cuadros: si la cache pasa del limite, libera las texturas que llevan mas tiempo sin usarse. Las de los
+// dos ultimos cuadros se conservan (el hilo de render puede estar dibujandolas)
+static void trimTextureCache() {
+    const bool forced = g_trimRequested.exchange(false);
+    if (!forced && g_texBytes <= TEXTURE_BUDGET && g_texCache.size() < MAX_TEXTURES - 256) return;
+    const size_t targetBytes = forced ? TEXTURE_BUDGET / 4 : TEXTURE_BUDGET * 3 / 4, targetCount = MAX_TEXTURES * 3 / 4;
+    std::vector<std::pair<uint32_t, int>> old;  // {ultimo cuadro, id}
+    for (const auto& entry : g_texCache) {
+        const TexImage& im = g_textures[entry.second - 1];
+        if (g_parseFrame - im.lastFrame > 2u) old.push_back({ im.lastFrame, entry.second });
+    }
+    std::sort(old.begin(), old.end());
+    size_t freed = 0;
+    std::lock_guard<std::mutex> lk(g_triMutex);
+    for (const auto& candidate : old) {
+        if (g_texBytes <= targetBytes && g_texCache.size() <= targetCount) break;
+        TexImage& im = g_textures[candidate.second - 1];
+        g_texBytes -= im.rgba.size() * 4u;
+        g_texCache.erase(im.key);
+        std::vector<uint32_t>().swap(im.rgba);
+        im.version = 0;
+        g_texFree.push_back(candidate.second);
+        ++freed;
+    }
+    if (freed) {
+        ++g_evictions;
+        RCP_LOGI("RCP cache: %zu texturas descartadas, quedan %zu (%zu KB)", freed, g_texCache.size(), g_texBytes >> 10);
+    }
 }
 
 // Entradas del combinador de un ciclo (0 o 1): color A,B,C,D y alfa A,B,C,D
@@ -488,7 +549,21 @@ static DrawState rdpState() {
     if (combinerUses(g_cc0, g_cc1, cycles, 5u, 12u)) st.env = g_envColor;
     st.blend = (g_otherL & 0x4000u) != 0;                                        // FORCE_BL (superficies translucidas)
     st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || (g_otherL & 3u) == 1u);  // CVG_X_ALPHA o comparacion de alfa
+    // Niebla del mezclador (primer ciclo): P = color de niebla, factor = alfa del vertice o de la propia niebla
+    const uint32_t p = (g_otherL >> 30) & 3u, a = (g_otherL >> 26) & 3u;
+    if (p == 3u && (a == 1u || a == 2u)) { st.fog = a == 2u ? 1 : 2; st.fogColor = g_fogColor; }
+    const CombinerInputs first = combinerInputs(g_cc0, g_cc1, 0), second = combinerInputs(g_cc0, g_cc1, 1);
+    if (first.c == 14u || first.ac == 6u || (cycles == 2 && (second.c == 14u || second.ac == 6u))) st.primLod = g_primLod;
     return st;
+}
+
+// El combinador lee TEXEL1: entradas 2 de color o alfa, o su alfa como factor (9)
+static bool combinerUsesTexel1(uint32_t c0, uint32_t c1, int cycles) {
+    for (int k = 0; k < cycles; ++k) {
+        const CombinerInputs i = combinerInputs(c0, c1, k);
+        if (i.a == 2u || i.b == 2u || i.c == 2u || i.c == 9u || i.d == 2u || i.aa == 2u || i.ab == 2u || i.ac == 2u || i.ad == 2u) return true;
+    }
+    return false;
 }
 
 static float shiftScale(int s) { return s == 0 ? 1.f : (s <= 10 ? 1.f / (float)(1 << s) : (float)(1 << (16 - s))); }
@@ -518,8 +593,19 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     if (st.depthTest) g_stats.zbTris++;
     GlVertex v[3] = { g_vtxBuf[i0], g_vtxBuf[i1], g_vtxBuf[i2] };
     if (g_texOn && combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
-        if (g_texDirty) { g_curTex = resolveTexture(g_texTile); g_texDirty = false; }
+        const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2);
+        if (g_texDirty) {
+            g_curTex1 = 0;
+            if (two) { g_curTex1 = resolveTexture((g_texTile + 1) & 7); g_tex1W = g_texW; g_tex1H = g_texH; }
+            g_curTex = resolveTexture(g_texTile); g_texDirty = false;
+        }
         st.tex = g_curTex; g_stats.texTris++;
+        if (two && g_curTex1) {
+            st.tex1 = g_curTex1;
+            const TileDesc& t1 = g_tiles[(g_texTile + 1) & 7];
+            const float s1 = shiftScale(t1.shifts), t12 = shiftScale(t1.shiftt), half1 = linearFilter() ? 0.5f : 0.f;
+            for (GlVertex& q : v) { q.u1 = (q.u1 * s1 - t1.uls / 4.f + half1) / g_tex1W; q.v1 = (q.v1 * t12 - t1.ult / 4.f + half1) / g_tex1H; }
+        }
         const TileDesc& t = g_tiles[g_texTile];
         const float ss = shiftScale(t.shifts), st2 = shiftScale(t.shiftt);
         const float half = linearFilter() ? 0.5f : 0.f;     // centro del texel en filtrado bilineal
@@ -540,7 +626,7 @@ static void pushRect(FrameBuild& f, const DrawState& st, float x0, float y0, flo
 }
 
 static GlVertex screenVertex(float x, float y, float r, float g, float b, float u, float v) {
-    return { x / (g_screenW * 0.5f) - 1.f, 1.f - y / (g_screenH * 0.5f), 0.f, 1.f, r, g, b, 1.f, u, v };
+    return { x / (g_screenW * 0.5f) - 1.f, 1.f - y / (g_screenH * 0.5f), 0.f, 1.f, r, g, b, 1.f, u, v, u, v };
 }
 
 // G_TEXRECT / G_TEXRECTFLIP: rectangulo 2D con textura (textos y HUD). `st0` = S,T iniciales (S10.5) y
@@ -614,9 +700,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     setIdentity(g_projMtx); setIdentity(g_mvStack[0]); g_mvTop = 0; updateMvp();
     g_primColor = g_envColor = 0xFFFFFFFFu; g_cc0 = CC_SHADE0; g_cc1 = CC_SHADE1; g_otherL = 0; g_otherH = OTHERH_DEFAULT;
     g_texTile = 0; g_texDirty = true; g_curTex = 0;
-    if (!(g_texCache.size() < MAX_TEXTURES)) {  // vaciar la cache solo entre cuadros
-        std::lock_guard<std::mutex> lk(g_triMutex); g_textures.clear(); g_texCache.clear(); ++g_texGen;
-    }
+    ++g_parseFrame;
+    trimTextureCache();
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_stats = {};
     g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
@@ -648,6 +733,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 if (idx >= 2) loadLight(rdram, resolveAddr(w1), idx - 2); else loadVector(rdram, resolveAddr(w1), g_lookat[idx]); }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==10u) setLightColor((w0&0xFFFFu), 24u, w1);  // G_MW_LIGHTCOL
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==2u) g_numDirLights = std::min((int)(w1/24u), 7);
+            else if (op == 0xDBu && ((w0>>16)&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
         } else {
             if (op == 0xB8u) { if (sp > 0) { pc = stk[--sp]; continue; } break; }
             else if (op == 0x06u) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) stk[sp++]=pc; pc=t; }
@@ -676,11 +762,13 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBAu) { uint32_t sft = (w0>>8)&0xFFu, len = w0&0xFFu;  // G_SETOTHERMODE_H
                 if (sft < 32u && len > 0u && len < 32u) { uint32_t m = ((1u<<len)-1u) << sft; g_otherH = (g_otherH & ~m) | (w1 & m); g_texDirty = true; } }
             else if (op == 0xBCu && (w0&0xFFu)==10u) setLightColor((w0>>8)&0xFFFFu, 32u, w1);  // G_MW_LIGHTCOL
+            else if (op == 0xBCu && (w0&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
             else if (op == 0xBCu && (w0&0xFFu)==2u) g_numDirLights = std::max(0, std::min((int)((w1 - 0x80000000u)/32u) - 1, 7));  // G_MW_NUMLIGHT
         }
-        if (op == 0xFAu) g_primColor = w1;                        // G_SETPRIMCOLOR (RGBA)
+        if (op == 0xFAu) { g_primColor = w1; g_primLod = (uint8_t)(w0 & 0xFFu); }  // G_SETPRIMCOLOR (RGBA, LOD)
+        else if (op == 0xF8u) g_fogColor = w1;                    // G_SETFOGCOLOR
         else if (op == 0xFBu) g_envColor = w1;                    // G_SETENVCOLOR
-        else if (op == 0xFCu) { g_cc0 = w0 & 0x00FFFFFFu; g_cc1 = w1; }  // G_SETCOMBINE
+        else if (op == 0xFCu) { g_cc0 = w0 & 0x00FFFFFFu; g_cc1 = w1; g_texDirty = true; }  // G_SETCOMBINE
         else if (op == 0xEFu) { g_otherH = w0 & 0x00FFFFFFu; g_otherL = w1; g_texDirty = true; }  // G_RDPSETOTHERMODE
         else if (op == 0xE4u || op == 0xE5u) {                    // G_TEXRECT / G_TEXRECTFLIP
             // S,T y DsDx,DtDy llegan en los dos comandos siguientes (G_RDPHALF_*: su codigo cambia segun el microcodigo)
@@ -719,7 +807,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         size_t nTris = frame.verts.size() / 3, nBatches = frame.batches.size();
         {
             std::lock_guard<std::mutex> lk(g_triMutex);
-            g_submittedTris = std::move(frame.verts); g_submittedBatches = std::move(frame.batches); g_submittedGen = g_texGen; ++g_submitSeq;
+            g_submittedTris = std::move(frame.verts); g_submittedBatches = std::move(frame.batches); ++g_submitSeq;
         }
         g_frameCv.notify_one();
         uint32_t dc = ++g_drawCalls;
@@ -734,39 +822,44 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
 extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static std::vector<DrawBatch> s_batches;  // copia propia del hilo GL
     static std::vector<GLuint> s_glTex;       // textura GL por indice de g_textures
-    static uint32_t s_uploadedSeq = 0, s_texGen = 0;
+    static std::vector<uint32_t> s_glVersion; // version de la ranura que contiene cada textura GL
+    static uint32_t s_uploadedSeq = 0, s_evictions = 0;
     static GLsizeiptr s_vboCap = 0;
     static GLuint s_whiteTex = 0;
     static GLint uTex = -1, uCc = -1, uAc = -1, uCc2 = -1, uAc2 = -1, uCycle = -1, uPrim = -1, uEnv = -1, uAlphaTest = -1;
-    if (g_rcpProg && !glIsProgram(g_rcpProg)) {  // contexto EGL recreado: los objetos anteriores ya no existen
-        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear(); s_glTex.clear(); s_whiteTex = 0;
+    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1;
+    if (g_glLost.exchange(false)) {  // contexto EGL nuevo: los objetos anteriores ya no existen
+        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
+        s_glTex.clear(); s_glVersion.clear(); s_whiteTex = 0;
     }
     GLint prevVao = 0; glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
     if (!g_rcpProg) {
-        const char* vs = "#version 300 es\nlayout(location=0)in vec4 aP;layout(location=1)in vec4 aC;layout(location=2)in vec2 aUV;out vec4 vC;out highp vec2 vUV;void main(){vC=aC;vUV=aUV;gl_Position=aP;}\n";
+        const char* vs = "#version 300 es\nlayout(location=0)in vec4 aP;layout(location=1)in vec4 aC;layout(location=2)in vec2 aUV;layout(location=3)in vec2 aUV1;"
+                         "out vec4 vC;out highp vec2 vUV;out highp vec2 vUV1;void main(){vC=aC;vUV=aUV;vUV1=aUV1;gl_Position=aP;}\n";
         // Combinador de color RDP: (A - B) * C + D, en uno o dos ciclos, o copia directa del texel
         const char* fs = R"(#version 300 es
 precision mediump float;
-in vec4 vC; in highp vec2 vUV; out vec4 fC;
-uniform sampler2D uTex; uniform ivec4 uCc; uniform ivec4 uAc; uniform ivec4 uCc2; uniform ivec4 uAc2; uniform int uCycle;
+in vec4 vC; in highp vec2 vUV; in highp vec2 vUV1; out vec4 fC;
+uniform sampler2D uTex; uniform sampler2D uTex1; uniform int uTwo; uniform int uFog; uniform vec4 uFogColor; uniform float uLod; uniform ivec4 uCc; uniform ivec4 uAc; uniform ivec4 uCc2; uniform ivec4 uAc2; uniform int uCycle;
 uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest;
-vec4 t; vec4 comb;
-vec3 src(int i){ if(i==0) return comb.rgb; if(i==1||i==2) return t.rgb; if(i==3) return uPrim.rgb; if(i==4) return vC.rgb; if(i==5) return uEnv.rgb; return vec3(0.0); }
-vec3 mulSrc(int i){ if(i<6) return src(i); if(i==7) return vec3(comb.a); if(i==8||i==9) return vec3(t.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); return vec3(0.0); }
-float asrc(int i){ if(i==0) return comb.a; if(i==1||i==2) return t.a; if(i==3) return uPrim.a; if(i==4) return vC.a; if(i==5) return uEnv.a; if(i==6) return 1.0; return 0.0; }
+vec4 t; vec4 t1; vec4 comb;
+vec3 src(int i){ if(i==0) return comb.rgb; if(i==1) return t.rgb; if(i==2) return t1.rgb; if(i==3) return uPrim.rgb; if(i==4) return vC.rgb; if(i==5) return uEnv.rgb; return vec3(0.0); }
+vec3 mulSrc(int i){ if(i<6) return src(i); if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==14) return vec3(uLod); return vec3(0.0); }
+float asrc(int i){ if(i==0) return comb.a; if(i==1) return t.a; if(i==2) return t1.a; if(i==3) return uPrim.a; if(i==4) return vC.a; if(i==5) return uEnv.a; if(i==6) return 1.0; return 0.0; }
 vec4 combine(ivec4 cc, ivec4 ac){
   vec3 a = cc.x==6 ? vec3(1.0) : (cc.x<6 ? src(cc.x) : vec3(0.0));
   vec3 b = cc.y<6 ? src(cc.y) : vec3(0.0);
   vec3 c = mulSrc(cc.z);
   vec3 d = cc.w==6 ? vec3(1.0) : (cc.w<6 ? src(cc.w) : vec3(0.0));
-  float m = (ac.z==0||ac.z==6) ? 0.0 : asrc(ac.z);
+  float m = ac.z==0 ? 0.0 : (ac.z==6 ? uLod : asrc(ac.z));  // C de alfa: 0 = LOD_FRAC, 6 = PRIM_LOD_FRAC
   return clamp(vec4((a-b)*c+d, (asrc(ac.x)-asrc(ac.y))*m+asrc(ac.w)), 0.0, 1.0);
 }
 void main(){
-  t = texture(uTex, vUV); comb = vec4(0.0);
+  t = texture(uTex, vUV); t1 = uTwo==1 ? texture(uTex1, vUV1) : t; comb = vec4(0.0);
   vec4 col = t;
   if(uCycle!=2){ col = combine(uCc, uAc); if(uCycle==1){ comb = col; col = combine(uCc2, uAc2); } }
   if(uAlphaTest==1 && col.a<0.5) discard;
+  if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a);
   fC = col;
 }
 )";
@@ -786,12 +879,15 @@ void main(){
         glEnableVertexAttribArray(0); glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)0);
         glEnableVertexAttribArray(1); glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)(4 * sizeof(float)));
         glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)(8 * sizeof(float)));
+        glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)(10 * sizeof(float)));
+        uTex1 = glGetUniformLocation(g_rcpProg, "uTex1"); uTwo = glGetUniformLocation(g_rcpProg, "uTwo"); uFog = glGetUniformLocation(g_rcpProg, "uFog");
+        uFogColor = glGetUniformLocation(g_rcpProg, "uFogColor"); uLod = glGetUniformLocation(g_rcpProg, "uLod");
         const uint32_t white = 0xFFFFFFFFu;
         glActiveTexture(GL_TEXTURE0);
         glGenTextures(1, &s_whiteTex); glBindTexture(GL_TEXTURE_2D, s_whiteTex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glUseProgram(g_rcpProg); glUniform1i(uTex, 0);
+        glUseProgram(g_rcpProg); glUniform1i(uTex, 0); glUniform1i(uTex1, 1);
         GLint linked = 0, depthBits = 0; glGetProgramiv(g_rcpProg, GL_LINK_STATUS, &linked); glGetIntegerv(GL_DEPTH_BITS, &depthBits);
         RCP_LOGI("RCP GL init: link=%d depthBits=%d", linked, depthBits);
     }
@@ -807,25 +903,29 @@ void main(){
             glBufferData(GL_ARRAY_BUFFER, s_vboCap, nullptr, GL_STREAM_DRAW);  // almacen nuevo: no esperar al cuadro anterior
             glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, g_submittedTris.data());
             s_batches = g_submittedBatches; s_uploadedSeq = g_submitSeq;
-            if (s_texGen != g_submittedGen) {  // la cache del parser se vacio
-                for (GLuint id : s_glTex) if (id) glDeleteTextures(1, &id);
-                s_glTex.clear(); s_texGen = g_submittedGen;
+            if (s_evictions != g_evictions) {  // liberar la memoria de video de las texturas descartadas
+                s_evictions = g_evictions;
+                for (size_t i = 0; i < s_glTex.size(); ++i)
+                    if (s_glTex[i] && (i >= g_textures.size() || g_textures[i].version != s_glVersion[i])) { glDeleteTextures(1, &s_glTex[i]); s_glTex[i] = 0; }
             }
-            // Subir a GL las texturas nuevas que usa este cuadro
+            // Subir a GL solo las texturas de este cuadro que aun no estan (o cuya ranura cambio de contenido)
             size_t uploaded = 0;
             for (const DrawBatch& b : s_batches) {
-                int idx = b.st.tex - 1;
-                if (idx < 0 || s_texGen != g_texGen || !((size_t)idx < g_textures.size())) continue;
-                if (s_glTex.size() <= (size_t)idx) s_glTex.resize((size_t)idx + 1, 0);
-                if (s_glTex[idx]) continue;
-                const TexImage& im = g_textures[idx];
-                auto wrap = [](uint8_t w) { return w == 0 ? GL_REPEAT : (w == 1 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE); };
-                glGenTextures(1, &s_glTex[idx]); glBindTexture(GL_TEXTURE_2D, s_glTex[idx]);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, im.w, im.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, im.rgba.data());
-                const GLint filter = im.linear ? GL_LINEAR : GL_NEAREST;
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap(im.wrapS)); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap(im.wrapT));
-                uploaded++;
+                for (int idx : { b.st.tex - 1, b.st.tex1 - 1 }) {
+                    if (idx < 0 || !((size_t)idx < g_textures.size())) continue;
+                    if (s_glTex.size() <= (size_t)idx) { s_glTex.resize((size_t)idx + 1, 0); s_glVersion.resize((size_t)idx + 1, 0); }
+                    const TexImage& im = g_textures[idx];
+                    if (!im.version || (s_glTex[idx] && s_glVersion[idx] == im.version)) continue;
+                    auto wrap = [](uint8_t w) { return w == 0 ? GL_REPEAT : (w == 1 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE); };
+                    if (!s_glTex[idx]) glGenTextures(1, &s_glTex[idx]);
+                    glBindTexture(GL_TEXTURE_2D, s_glTex[idx]);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, im.w, im.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, im.rgba.data());
+                    const GLint filter = im.linear ? GL_LINEAR : GL_NEAREST;
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap(im.wrapS)); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap(im.wrapT));
+                    s_glVersion[idx] = im.version;
+                    uploaded++;
+                }
             }
             static uint32_t s_logged = 0;
             if (uploaded && s_logged < 12) { ++s_logged; RCP_LOGI("RCP GL: %zu texturas subidas (indices %zu) glError=0x%X", uploaded, s_glTex.size(), glGetError()); }
@@ -874,6 +974,15 @@ void main(){
         const int idx = s.tex - 1;
         const GLuint tex = (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex;
         if (tex != boundTex) { glBindTexture(GL_TEXTURE_2D, tex); boundTex = tex; }
+        if (!prev || s.tex1 != prev->tex1) {
+            const int idx1 = s.tex1 - 1;
+            const bool two = idx1 >= 0 && (size_t)idx1 < s_glTex.size() && s_glTex[idx1];
+            glUniform1i(uTwo, two);
+            if (two) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, s_glTex[idx1]); glActiveTexture(GL_TEXTURE0); }
+        }
+        if (!prev || s.fog != prev->fog) glUniform1i(uFog, s.fog);
+        if (!prev || s.fogColor != prev->fogColor) color(uFogColor, s.fogColor);
+        if (!prev || s.primLod != prev->primLod) glUniform1f(uLod, s.primLod / 255.f);
         glDrawArrays(GL_TRIANGLES, b.first, b.count);
         prev = &s;
     }
@@ -881,6 +990,7 @@ void main(){
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
     glDisable(GL_POLYGON_OFFSET_FILL); glDisable(GL_SCISSOR_TEST);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0); glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0);
     glViewport(0, 0, viewportW, viewportH);

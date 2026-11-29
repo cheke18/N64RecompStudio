@@ -6,8 +6,9 @@
         android:hasCode="false">
         <activity
             android:name="android.app.NativeActivity"
-            android:screenOrientation="landscape"
-            android:configChanges="orientation|keyboard|keyboardHidden|navigation|screenSize|screenLayout|smallestScreenSize|uiMode"
+            android:screenOrientation="sensorLandscape"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|keyboard|keyboardHidden|navigation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|colorMode|touchscreen|mcc|mnc"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:exported="true">
             <meta-data

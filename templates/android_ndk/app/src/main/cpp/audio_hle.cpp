@@ -6,6 +6,7 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <utility>
 
 #define AUD_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 
@@ -26,6 +27,7 @@ struct AudioState {
     int32_t rate[2] = {};
     uint32_t loop = 0;                                   // A_SETLOOP
     int16_t book[16 * 8 * 2] = {};                       // A_LOADADPCM
+    uint16_t envValue[3] = {}, envStep[3] = {};          // NEAD: volumen izquierdo, derecho y de reverberacion
 };
 AudioState g_au;
 uint8_t g_dmem[0x10000];  // memoria de trabajo, en orden big-endian
@@ -67,7 +69,7 @@ void dmemMove(uint32_t from, uint32_t to, uint32_t count) {
 }
 
 // VADPCM: cada trama de 9 bytes (cabecera escala/predictor + 16 residuos de 4 bits) produce 16 muestras
-void adpcm(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
+void adpcm(uint8_t* r, uint32_t flags, uint32_t stateAddr, bool twoBit = false) {
     int16_t history[16] = {};
     if (!(flags & A_INIT)) {
         const uint32_t from = (flags & A_LOOP) ? g_au.loop : stateAddr;
@@ -78,14 +80,21 @@ void adpcm(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
     int32_t previous2 = history[14], previous1 = history[15];
     for (uint32_t done = 0; done < alignUp(g_au.count, 32); done += 32) {
         const uint8_t header = g_dmem[in++ & kDmemMask];
-        const int shift = std::min(header >> 4, 12);
+        const int shift = std::min(header >> 4, twoBit ? 14 : 12);
         const int16_t* book1 = g_au.book + (header & 0x0F) * 16;
         const int16_t* book2 = book1 + 8;
         int32_t residual[16];
-        for (int i = 0; i < 16; i += 2) {
-            const uint8_t byte = g_dmem[in++ & kDmemMask];
-            residual[i] = (((byte >> 4) ^ 8) - 8) * (1 << shift);
-            residual[i + 1] = (((byte & 15) ^ 8) - 8) * (1 << shift);
+        if (twoBit) {
+            for (int i = 0; i < 16; i += 4) {
+                const uint8_t byte = g_dmem[in++ & kDmemMask];
+                for (int k = 0; k < 4; ++k) residual[i + k] = ((((byte >> (6 - 2 * k)) & 3) ^ 2) - 2) * (1 << shift);
+            }
+        } else {
+            for (int i = 0; i < 16; i += 2) {
+                const uint8_t byte = g_dmem[in++ & kDmemMask];
+                residual[i] = (((byte >> 4) ^ 8) - 8) * (1 << shift);
+                residual[i + 1] = (((byte & 15) ^ 8) - 8) * (1 << shift);
+            }
         }
         for (int half = 0; half < 2; ++half) {
             const int32_t* res = residual + half * 8;
@@ -214,6 +223,132 @@ void poleFilter(uint8_t* r, uint32_t flags, int32_t gain, uint32_t stateAddr) {
     ramWrite16(r, stateAddr + 4u, (int16_t)previous2); ramWrite16(r, stateAddr + 6u, (int16_t)previous1);
 }
 
+// ---- Comandos propios de la familia NEAD -----------------------------------------------------
+// Mezclador de envolvente: rampas lineales de volumen cada 8 muestras; `invert` cambia la fase de un canal
+void envMixerNead(uint32_t w0, uint32_t w1) {
+    const uint32_t in = (w0 >> 12) & 0xFF0u;
+    const uint32_t count = alignUp((w0 >> 8) & 0xFFu, 8);  // muestras
+    const bool swapWet = (w0 >> 4) & 1u;
+    const int32_t invert[4] = { -(int32_t)((w0 >> 1) & 1u), -(int32_t)(w0 & 1u), -(int32_t)((w0 >> 3) & 1u), -(int32_t)((w0 >> 2) & 1u) };
+    const uint32_t dryLeft = (w1 >> 20) & 0xFF0u, dryRight = (w1 >> 12) & 0xFF0u;
+    uint32_t wetLeft = (w1 >> 4) & 0xFF0u, wetRight = (w1 << 4) & 0xFF0u;
+    if (swapWet) std::swap(wetLeft, wetRight);
+    auto add = [](uint32_t at, int32_t v) { dmemWrite(at, clamp16(dmemRead(at) + v)); };
+    for (uint32_t base = 0; base < count; base += 8) {
+        for (uint32_t i = base; i < base + 8; ++i) {
+            const int32_t sample = dmemRead(in + i * 2u);
+            const int16_t left = (int16_t)((int16_t)(((int64_t)sample * g_au.envValue[0]) >> 16) ^ invert[0]);
+            const int16_t right = (int16_t)((int16_t)(((int64_t)sample * g_au.envValue[1]) >> 16) ^ invert[1]);
+            const int16_t left2 = (int16_t)((int16_t)(((int64_t)left * g_au.envValue[2]) >> 16) ^ invert[2]);
+            const int16_t right2 = (int16_t)((int16_t)(((int64_t)right * g_au.envValue[2]) >> 16) ^ invert[3]);
+            add(dryLeft + i * 2u, left); add(dryRight + i * 2u, right);
+            add(wetLeft + i * 2u, left2); add(wetRight + i * 2u, right2);
+        }
+        for (int c = 0; c < 3; ++c) g_au.envValue[c] = (uint16_t)(g_au.envValue[c] + g_au.envStep[c]);
+    }
+}
+
+// Cambio de velocidad por repeticion (sin interpolar)
+void resampleHold(uint32_t pitch, uint32_t fraction) {
+    uint32_t in = g_au.in, position = fraction;
+    for (uint32_t n = 0; n < alignUp(g_au.count, 8) / 2; ++n) {
+        dmemWrite(g_au.out + n * 2u, dmemRead(in));
+        position += pitch << 1;
+        in += (position >> 16) * 2u;
+        position &= 0xFFFFu;
+    }
+}
+
+// Los microcodigos NEAD usan codigos >= 0x10 en todas sus tareas (p. ej. cargar y guardar bufer); la ABI1 no
+bool isNeadList(const uint8_t* r, uint32_t list, uint32_t size) {
+    for (uint32_t off = 0; off + 8 <= size; off += 8)
+        if ((ramRead8(r, list + off) & 0xE0u) == 0 && (ramRead8(r, list + off) & 0x10u)) return true;
+    return false;
+}
+
+// Devuelve false ante un comando que esta familia no define
+bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
+    const uint32_t flags = (w0 >> 16) & 0xFFu, address = w1 & kRdramMask;
+    switch (w0 >> 24) {
+        case 0x00: case 0x07: case 0x09: break;                                          // sin efecto
+        case 0x01: adpcm(r, flags, address, (flags & 0x04u) != 0); break;
+        case 0x02: clearBuffer(w0 & 0xFFFFu, w1 & 0xFFFu); break;
+        case 0x04: {                                                                     // ADDMIXER
+            const uint32_t count = (w0 >> 12) & 0xFF0u, from = w1 >> 16, to = w1 & 0xFFFFu;
+            for (uint32_t i = 0; i < count; i += 2) dmemWrite(to + i, clamp16(dmemRead(to + i) + dmemRead(from + i)));
+            break;
+        }
+        case 0x05: resample(r, flags, w0 & 0xFFFFu, address); break;
+        case 0x06: resampleHold(w0 & 0xFFFFu, w1 & 0xFFFFu); break;
+        case 0x08: g_au.in = (uint16_t)w0; g_au.out = (uint16_t)(w1 >> 16); g_au.count = (uint16_t)w1; break;
+        case 0x0A: if (w1 & 0xFFFFu) dmemMove(w0 & 0xFFFFu, w1 >> 16, w1 & 0xFFFFu); break;
+        case 0x0B: {                                                                     // LOADADPCM
+            const uint32_t bytes = std::min<uint32_t>(w0 & 0xFFFFu, sizeof(g_au.book));
+            for (uint32_t i = 0; i < bytes / 2; ++i) g_au.book[i] = ramRead16(r, address + i * 2u);
+            break;
+        }
+        case 0x0C: {                                                                     // MIXER
+            const uint32_t count = (w0 >> 12) & 0xFF0u, from = w1 >> 16, to = w1 & 0xFFFFu;
+            const int32_t gain = (int16_t)w0;
+            for (uint32_t i = 0; i < count; i += 2) dmemWrite(to + i, clamp16(dmemRead(to + i) + ((dmemRead(from + i) * gain) >> 15)));
+            break;
+        }
+        case 0x0D:                                                                       // INTERLEAVE
+            if (w0 & 0x00FFFFFFu) {  // forma posterior: el propio comando trae tamano y destino
+                const uint16_t out = g_au.out, count = g_au.count;
+                g_au.out = (uint16_t)w0; g_au.count = (uint16_t)((w0 >> 12) & 0xFF0u);
+                interleave(w1 >> 16, w1 & 0xFFFFu);
+                g_au.out = out; g_au.count = count;
+            } else if (g_au.count) interleave(w1 >> 16, w1 & 0xFFFFu);
+            break;
+        case 0x0E: poleFilter(r, flags, (int16_t)w0, address); break;
+        case 0x0F: g_au.loop = address; break;
+        case 0x10: {                                                                     // copia de bloques
+            uint32_t blocks = (w0 >> 16) & 0xFFu, from = w0 & 0xFFFFu, to = w1 >> 16;
+            const uint32_t size = alignUp(w1 & 0xFFFFu, 0x20);
+            do {
+                for (uint32_t i = 0; i < size; ++i) g_dmem[(to + i) & kDmemMask] = g_dmem[(from + i) & kDmemMask];
+                from += size; to += size;
+            } while (blocks > 1 && --blocks);
+            break;
+        }
+        case 0x11: {                                                                     // una muestra de cada dos
+            const uint32_t count = w0 & 0xFFFFu, from = w1 >> 16, to = w1 & 0xFFFFu;
+            for (uint32_t i = 0; i < count; ++i) dmemWrite(to + i * 2u, dmemRead(from + i * 4u));
+            break;
+        }
+        case 0x12:                                                                       // ENVSETUP1
+            g_au.envValue[2] = (uint16_t)((w0 >> 8) & 0xFF00u); g_au.envStep[2] = (uint16_t)w0;
+            g_au.envStep[0] = (uint16_t)(w1 >> 16); g_au.envStep[1] = (uint16_t)w1;
+            break;
+        case 0x13: envMixerNead(w0, w1); break;
+        case 0x14: case 0x15: {                                                          // LOADBUFF / SAVEBUFF
+            const uint32_t count = alignUp((w0 >> 12) & 0xFFFu, 8), dmem = w0 & 0xFFFu;
+            for (uint32_t i = 0; i < count; ++i) {
+                if ((w0 >> 24) == 0x14) g_dmem[(dmem + i) & kDmemMask] = ramRead8(r, address + i);
+                else ramWrite8(r, address + i, g_dmem[(dmem + i) & kDmemMask]);
+            }
+            break;
+        }
+        case 0x16: g_au.envValue[0] = (uint16_t)(w1 >> 16); g_au.envValue[1] = (uint16_t)w1; break;  // ENVSETUP2
+        case 0x18: {                                                                     // ganancia Q4.4
+            const int32_t gain = (int32_t)((w0 >> 16) & 0xFFu);
+            const uint32_t count = w0 & 0xFFFFu, at = w1 >> 16;
+            for (uint32_t i = 0; i < count; i += 2) dmemWrite(at + i, clamp16(((int32_t)dmemRead(at + i) * gain) >> 4));
+            break;
+        }
+        case 0x1A: {                                                                     // duplicar un bloque de 128 bytes
+            const uint32_t from = w0 & 0xFFFFu;
+            uint32_t to = w1 >> 16;
+            for (uint32_t n = 0; n < ((w0 >> 16) & 0xFFu); ++n, to += 128)
+                for (uint32_t i = 0; i < 128; ++i) g_dmem[(to + i) & kDmemMask] = g_dmem[(from + i) & kDmemMask];
+            break;
+        }
+        default: return false;
+    }
+    return true;
+}
+
 // ---- Salida: anillo sin bloqueos (un productor, un consumidor) y AAudio ----------------------
 constexpr uint32_t kRingFrames = 1u << 14;     // ~0,5 s a 32 kHz
 constexpr uint32_t kCushionFrames = 1024;      // colchon que no se le cuenta al juego (~32 ms)
@@ -222,6 +357,8 @@ std::atomic<uint32_t> g_head{ 0 }, g_tail{ 0 };
 std::atomic<uint32_t> g_rate{ 32000 }, g_deviceRate{ 0 }, g_peak{ 0 };
 std::atomic<uint64_t> g_framesIn{ 0 }, g_framesOut{ 0 }, g_silent{ 0 }, g_dropped{ 0 };
 std::atomic<bool> g_restart{ false }, g_paused{ false };
+std::atomic<bool> g_dropQueued{ false };  // al reanudar: el consumidor descarta lo acumulado
+bool g_closed = false;                    // flujo cerrado a proposito (app detenida); g_streamMutex
 std::atomic<int32_t> g_gain{ 256 };  // volumen en 1/256
 std::mutex g_streamMutex;
 AAudioStream* g_stream = nullptr;
@@ -236,6 +373,7 @@ aaudio_data_callback_result_t dataCallback(AAudioStream*, void*, void* audio, in
     const double step = device ? (double)g_rate.load(std::memory_order_relaxed) / device : 1.0;
     uint32_t tail = g_tail.load(std::memory_order_relaxed);
     const uint32_t head = g_head.load(std::memory_order_acquire);
+    if (g_dropQueued.exchange(false, std::memory_order_relaxed)) { tail = head; s_started = false; }  // solo este hilo mueve tail
     if (!s_started && head - tail >= kCushionFrames) s_started = true;
     int32_t i = 0;
     for (; i < frames && s_started && head != tail; ++i) {
@@ -269,6 +407,7 @@ uint64_t nowMs() {
 // Abre (o reabre) el flujo. Requiere g_streamMutex; nunca se llama desde un callback de AAudio.
 void ensureStreamLocked() {
     const uint32_t rate = g_rate.load();
+    if (g_closed) return;  // un hilo del juego rezagado no reabre el altavoz en segundo plano
     if (g_stream && !g_restart.load() && g_streamRate == rate) return;
     if (nowMs() < g_retryAt) return;
     if (g_stream) { AAudioStream_requestStop(g_stream); AAudioStream_close(g_stream); g_stream = nullptr; }
@@ -300,6 +439,16 @@ void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
     const uint32_t list = dataPtr & kRdramMask;
     if (!rdram || !dataSize || dataSize > 0x20000u || list + dataSize > 0x00800000u) return;
     ++g_tasks;
+    if (isNeadList(rdram, list, dataSize)) {
+        static bool s_logged = false;
+        if (!s_logged) { s_logged = true; AUD_LOGI("Audio HLE: microcodigo de segunda generacion (NEAD)"); }
+        for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {
+            const uint32_t w0 = (uint32_t)ramRead32(rdram, list + off), w1 = (uint32_t)ramRead32(rdram, list + off + 4);
+            ++g_commands;
+            if (!runNeadCommand(rdram, w0, w1) && g_unknown++ < 8) AUD_LOGI("Audio HLE: comando NEAD desconocido %08X %08X", w0, w1);
+        }
+        return;
+    }
     for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {
         const uint32_t w0 = (uint32_t)ramRead32(rdram, list + off), w1 = (uint32_t)ramRead32(rdram, list + off + 4);
         const uint32_t op = w0 >> 24, flags = (w0 >> 16) & 0xFFu;
@@ -381,12 +530,20 @@ void audio_out_set_volume(int percent) {
 void audio_out_set_paused(bool paused) {
     std::lock_guard<std::mutex> lock(g_streamMutex);
     g_paused.store(paused);
+    if (!paused) { g_closed = false; g_dropQueued.store(true); }  // lo acumulado sonaria con retraso: se descarta
     if (!g_stream) return;
     if (paused) AAudioStream_requestPause(g_stream);
-    else {  // lo acumulado en segundo plano sonaria con retraso: se descarta (el consumidor esta detenido)
-        g_tail.store(g_head.load(std::memory_order_acquire), std::memory_order_release);
-        AAudioStream_requestStart(g_stream);
-    }
+    else AAudioStream_requestStart(g_stream);
+}
+
+void audio_out_close(void) {
+    std::lock_guard<std::mutex> lock(g_streamMutex);
+    g_closed = true;
+    if (!g_stream) return;
+    AAudioStream_requestStop(g_stream);
+    AAudioStream_close(g_stream);  // espera a que termine el callback en curso
+    g_stream = nullptr; g_streamRate = 0;
+    AUD_LOGI("AAudio: flujo cerrado");
 }
 
 void audio_hle_take_perf(AudioPerf* out) {

@@ -37,5 +37,7 @@ MenuAction menu_key(MenuKey key);
 
 // true mientras haya algo nuevo que dibujar (animacion o cambios)
 bool menu_needs_redraw();
+// El contexto EGL se va a destruir: olvidar sus objetos
+void menu_gl_lost();
 // Dibuja el tirador o el panel sobre el cuadro actual
 void menu_draw(int width, int height);

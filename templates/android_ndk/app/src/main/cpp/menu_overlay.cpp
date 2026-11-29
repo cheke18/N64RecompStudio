@@ -343,7 +343,7 @@ GLuint makeTexture() {
 }
 
 void ensureGl() {
-    if (g_prog && glIsProgram(g_prog)) return;  // si no, el contexto EGL se ha recreado
+    if (g_prog) return;
     auto compile = [](GLenum type, const char* src) { GLuint sh = glCreateShader(type); glShaderSource(sh, 1, &src, nullptr); glCompileShader(sh); return sh; };
     GLuint vs = compile(GL_VERTEX_SHADER, "#version 300 es\nlayout(location=0)in vec2 p;layout(location=1)in vec2 u;out vec2 v;void main(){v=u;gl_Position=vec4(p,0,1);}");
     GLuint fs = compile(GL_FRAGMENT_SHADER, "#version 300 es\nprecision mediump float;in vec2 v;uniform sampler2D t;uniform vec4 uColor;out vec4 c;void main(){c=texture(t,v)*uColor;}");
@@ -540,6 +540,13 @@ MenuAction menu_key(MenuKey key) {
 bool menu_needs_redraw() {
     if (g_resetArmedUntil && nowNs() >= g_resetArmedUntil) { g_resetArmedUntil = 0; g_dirty = true; }
     return g_dirty || g_progress != (g_open ? 1.f : 0.f);
+}
+
+void menu_gl_lost() {
+    // El contexto libera programa, texturas y buffers; ensureGl los vuelve a crear
+    g_prog = g_vao = g_vbo = g_panelTex = g_handleTex = g_whiteTex = 0;
+    g_texW = g_texH = g_handleW = g_handleH = 0;
+    g_dirty = true;
 }
 
 void menu_draw(int width, int height) {
