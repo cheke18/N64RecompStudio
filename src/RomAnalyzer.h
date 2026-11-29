@@ -44,6 +44,10 @@ public:
     // Exporta los datos a un archivo .toml
     bool exportToml(const std::string& outputPath) const;
 
+    // Rangos de codigo real {vramInicio, vramFin} del juego, si se conocen (vacio = desconocidos).
+    // Fuera de ellos las entradas del .toml son datos o alias y no merece la pena recompilarlas.
+    std::vector<std::pair<uint32_t, uint32_t>> codeRanges() const;
+
     // Getters
     const RomHeader& getHeader() const { return header_; }
     const std::vector<FunctionInfo>& getFunctions() const { return functions_; }

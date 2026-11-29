@@ -435,6 +435,8 @@ copiedCount++;
                     if (body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
                         body.find("sw          $a2, 0x30($sp)") != std::string::npos &&
                         body.find("(0X14)), (ctx->r14))") != std::string::npos &&
+                        // SR inicial del hilo (0xFF03): descarta funciones del juego con el mismo marco de pila
+                        body.find("$zero, 0xFF03") != std::string::npos &&
                         body.find("n64_on_os_create_thread") == std::string::npos)
                     {
                         std::string hook = "\n    n64_on_os_create_thread(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7, (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));";
@@ -465,6 +467,8 @@ copiedCount++;
                              body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
                              body.find("sw          $a2, 0x30($sp)") != std::string::npos &&
                              body.find("break       7") != std::string::npos &&
+                             // osRecvMesg no compara validCount con msgCount (slt); osJamMesg/osSendMesg si
+                             body.find("slt         $at") == std::string::npos &&
                              body.find("n64_os_recv_mesg") == std::string::npos)
                     {
                         std::string hook = "\n    n64_os_recv_mesg(rdram, ctx); return;";

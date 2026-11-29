@@ -16,8 +16,9 @@
 - **Falso NMI corregido (28-nov-2026):** nunca enviar `0x68` a `gIntrMesgQueue` (`0x8033AE08`): es `MESG_NMI_REQUEST` y dejaba `gResetTimer=1`. Solo `0x66` (vblank).
 - **Arranque como el hardware:** IPL3 copia solo 1 MiB; se borra la BSS segun `entry.s` (`0x8033A580` + `0x2CEE0`). `ctx.f_odd` DEBE apuntar a `&ctx.f0.u32h` (antes un global de 4 bytes: corrupcion de memoria y constantes `double` rotas).
 - **Funciones recuperadas (28-nov-2026):** `RomAnalyzer.cpp` tiene segunda pasada (SM64 US): destinos `jal` con retornos tempranos, funciones apuntadas por tablas, split falso en `.engine` y seccion `.intro_geo` (`0x8016F000`, ROM `0x21F4C0`). Excluye funciones de hardware.
-- **ATENCION, NSME NO es reproducible reexportando:** la copia modificada de `third_party/N64Recomp` descarta EN SILENCIO toda funcion > 400 instrucciones (`func.words.size() <= 400` en `src/main.cpp`; 24 en SM64, incluida parte del audio). En NSME se generaron con `build_dbg/Debug/N64Recomp.exe` a mano (`recomp/funcs_large.c`), junto a `funcs_leaf.c/.h`, `funcs_missing.c/.h` y retoques en `func_table.c`, `missing_stubs.c` y `funcs_N.c`. Nada de esto esta en git: NO borrar ni reexportar NSME sin resolver el limite.
-- **Ganchos del exportador:** la firma de `osPiStartDma` anulaba 32 funciones del juego y el envio de display lists nunca se ejecutaba (comparacion de `r4` a 64 bits). Corregido: el gancho real va en `send_display_list` (`0x80246C10`). Quedan posibles falsos positivos de `osCreateThread` (`func_802df334`, `func_802e1618`).
+- **Exportacion reproducible (28-nov-2026, verificada en carpeta temporal):** una recompilacion + exportacion completa genera las mismas 4045 funciones que NSME (0 cuerpos distintos) y los mismos 5 ganchos. Las > 400 instrucciones (24), que `third_party/N64Recomp/build/Release` descarta en silencio, las recupera `RecompilerEngine.cpp` (`funcs_large.c`) con `third_party/N64Recomp/build_dbg/Debug/N64Recomp.exe`. DEPENDENCIA fuera de git: sin ese binario quedan sin recompilar (aparece ADVERTENCIA en el log). No recompilar `build_dbg` con el limite.
+- **OJO:** `exportAndroidProject` y `recompileRom` BORRAN su carpeta de destino. Para probar, exportar a una carpeta temporal, nunca sobre NSME.
+- **Ganchos del exportador (limpios):** solo `send_display_list` `0x80246C10`, `osCreateThread` `0x803226B0`, `osRecvMesg` `0x80322800`, `osSendMesg` `0x80322C20`, `osPiStartDma` `0x80324460`. Antes habia 32 falsos de DMA y 3 mas (create_thread / recv).
 - **goddard sin recompilar:** `load_mario_head` (`0x8037ED48`) se salta avanzando `sCurrentCmd` y las llamadas indirectas a goddard devuelven una display list vacia en `0x80700000`.
 - **Segmento `.engine` y `LevelCommandTable`:**
   - `func_80248824` (`load_engine_code_segment`) recompilado nativamente en `funcs_70.c`.
@@ -30,7 +31,6 @@
 ## Proximo Paso Pendiente (planificar antes de tocar)
 1. La pantalla de titulo se queda esperando: Start no llega al juego (revisar `osContInit` / lectura de mando HLE) -> sin selector de archivos todavia.
 2. `G_TEXRECT` (HUD y texto) sin implementar; rendimiento observado ~15 fps; audio sin implementar.
-3. Decidir como levantar el limite de 400 instrucciones para que una exportacion completa sea reproducible.
 
 ## Entorno Activo y Flujo Rapido de Compilacion / Prueba
 - **Emulador Android activo:** Hay un emulador Android conectado y listo via `E:\Programs\sdk\platform-tools\adb.exe` (IMPORTANTE: `adb` NO esta en el PATH global; invocar siempre `& "E:\Programs\sdk\platform-tools\adb.exe"` o anteponer `$env:PATH = "E:\Programs\sdk\platform-tools;" + $env:PATH`) (paquete `com.n64recomp.nsme`).

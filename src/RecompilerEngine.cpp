@@ -7,6 +7,9 @@
 #include <filesystem>
 #include <algorithm>
 #include <vector>
+#include <set>
+#include <regex>
+#include <cctype>
 
 namespace
 {
@@ -43,6 +46,209 @@ namespace
             }
         }
         return bestClose;
+    }
+
+    // ---- Funciones grandes -------------------------------------------------------------------
+    // La compilacion de N64Recomp en third_party/N64Recomp/build descarta SIN AVISAR las funciones
+    // de mas de 400 instrucciones. Se recompilan una a una con una build sin ese limite.
+    const size_t kMainRecompMaxInstructions = 400;
+    const std::string kFallbackExe = "third_party/N64Recomp/build_dbg/Debug/N64Recomp.exe";
+
+    std::filesystem::path findExecutable(const std::vector<std::filesystem::path>& candidates)
+    {
+        for (const auto& candidate : candidates)
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(candidate, ec)) return std::filesystem::weakly_canonical(candidate, ec);
+        }
+        return {};
+    }
+
+    std::string forwardSlashes(const std::filesystem::path& p)
+    {
+        std::string s = p.string();
+        std::replace(s.begin(), s.end(), '\\', '/');
+        return s;
+    }
+
+    std::string readFile(const std::filesystem::path& p)
+    {
+        std::ifstream in(p, std::ios::binary);
+        std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+        return s;
+    }
+
+    void runHidden(const std::filesystem::path& exe, const std::filesystem::path& config,
+                   const std::filesystem::path& workDir, DWORD timeoutMs)
+    {
+        std::string commandLine = "\"" + exe.string() + "\" \"" + forwardSlashes(config) + "\"";
+        SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+        HANDLE hLog = CreateFileA((workDir / "stdout.log").string().c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                  &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = hLog;
+        si.hStdError = hLog;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessA(nullptr, commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                           workDir.string().c_str(), &si, &pi))
+        {
+            if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT)
+            {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 2000);
+            }
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+    }
+
+    // Devuelve el bloque RECOMP_FUNC completo de `name`, o vacio si falta o esta truncado
+    std::string extractFunction(const std::string& content, const std::string& name)
+    {
+        const size_t begin = content.find("RECOMP_FUNC void " + name + "(");
+        if (begin == std::string::npos) return {};
+        size_t end = content.find("RECOMP_FUNC ", begin + 12);
+        std::string block = content.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+        while (!block.empty() && (block.back() == '\n' || block.back() == ' ')) block.pop_back();
+        const auto opened = std::count(block.begin(), block.end(), '{');
+        if (block.empty() || block.back() != '}' || opened != std::count(block.begin(), block.end(), '}')) return {};
+        return block + "\n";
+    }
+
+    // static_<seccion>_XXXXXXXX (destino fuera del subconjunto compilado) -> func_xxxxxxxx
+    void resolveStaticCalls(std::string& code, std::set<std::string>& referenced)
+    {
+        const std::regex staticName("static_[0-9]+_([0-9A-F]{8})");
+        std::string out;
+        auto last = code.cbegin();
+        for (std::sregex_iterator it(code.begin(), code.end(), staticName), stop; it != stop; ++it)
+        {
+            std::string lower = (*it)[1].str();
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            out.append(last, (*it)[0].first);
+            out += "func_" + lower;
+            last = (*it)[0].second;
+        }
+        out.append(last, code.cend());
+        code = std::move(out);
+
+        const std::regex call("(func_[0-9a-f]{8})\\(rdram, ctx\\)");
+        for (std::sregex_iterator it(code.begin(), code.end(), call), stop; it != stop; ++it)
+            referenced.insert((*it)[1].str());
+    }
+
+    struct TomlEntry { std::string name, sectionHeader, line; uint32_t vram = 0, size = 0; };
+
+    std::vector<TomlEntry> parseSymbols(const std::filesystem::path& path)
+    {
+        std::vector<TomlEntry> entries;
+        std::istringstream in(readFile(path));
+        const std::regex function("name = \"(\\w+)\", vram = 0x([0-9a-fA-F]+), size = 0x([0-9a-fA-F]+)");
+        std::string line, header;
+        while (std::getline(in, line))
+        {
+            std::smatch m;
+            if (line == "[[section]]") header.clear();
+            else if (line.rfind("rom", 0) == 0 || line.rfind("vram", 0) == 0 || line.rfind("size", 0) == 0 || line.rfind("name", 0) == 0)
+                header += line + "\n";
+            else if (std::regex_search(line, m, function))
+                entries.push_back({ m[1].str(), header, line,
+                                    static_cast<uint32_t>(std::stoul(m[2].str(), nullptr, 16)),
+                                    static_cast<uint32_t>(std::stoul(m[3].str(), nullptr, 16)) });
+        }
+        return entries;
+    }
+
+    // Genera funcs_large.c con las funciones que la pasada principal omitio por tamano
+    void recoverOversizedFunctions(const RomAnalyzer& analyzer, const std::filesystem::path& outDir,
+                                   const std::filesystem::path& appDir, std::vector<std::string>& logs)
+    {
+        std::set<std::string> defined;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(outDir, ec))
+        {
+            const std::string file = entry.path().filename().string();
+            if (file.rfind("funcs_", 0) != 0 || entry.path().extension() != ".c") continue;
+            std::istringstream in(readFile(entry.path()));
+            std::string line;
+            while (std::getline(in, line))
+                if (line.rfind("RECOMP_FUNC void ", 0) == 0) defined.insert(line.substr(17, line.find('(') - 17));
+        }
+
+        const auto ranges = analyzer.codeRanges();
+        std::vector<TomlEntry> pending;
+        std::set<std::string> seen;
+        for (const TomlEntry& e : parseSymbols(outDir / "symbols.toml"))
+        {
+            if (e.size / 4 <= kMainRecompMaxInstructions || defined.count(e.name) || !seen.insert(e.name).second) continue;
+            bool inCode = ranges.empty();
+            for (const auto& r : ranges) inCode = inCode || (e.vram >= r.first && e.vram < r.second);
+            if (inCode) pending.push_back(e);
+        }
+        if (pending.empty()) return;
+
+        const std::filesystem::path exe = findExecutable({ appDir / "N64Recomp_full.exe", appDir / kFallbackExe,
+                                                           appDir / "../../" / kFallbackExe, std::filesystem::path(kFallbackExe) });
+        if (exe.empty())
+        {
+            logs.push_back("ADVERTENCIA: " + std::to_string(pending.size()) + " funciones de mas de 400 instrucciones quedan SIN recompilar: falta " + kFallbackExe);
+            return;
+        }
+
+        const std::filesystem::path workRoot = outDir / "_large";
+        std::string bodies;
+        std::set<std::string> referenced, recovered;
+        std::vector<std::string> failed;
+        for (const TomlEntry& e : pending)
+        {
+            const std::filesystem::path dir = workRoot / e.name;
+            std::filesystem::create_directories(dir / "c", ec);
+            std::ofstream(dir / "symbols.toml", std::ios::trunc)
+                << "[[section]]\n" << e.sectionHeader << "\nfunctions = [\n" << e.line << "\n]\n";
+            std::ofstream(dir / "config.toml", std::ios::trunc)
+                << "[input]\nhas_entrypoint = false\nrom_file_path = \"" << forwardSlashes(outDir / "normalized.z64")
+                << "\"\nsymbols_file_path = \"" << forwardSlashes(dir / "symbols.toml")
+                << "\"\noutput_func_path = \"" << forwardSlashes(dir / "c")
+                << "\"\nfunctions_per_output_file = 50\nsingle_file_output = false\n";
+            runHidden(exe, dir / "config.toml", dir, 200000);
+
+            std::string body;
+            for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
+                if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
+            if (body.empty()) { failed.push_back(e.name); continue; }
+            resolveStaticCalls(body, referenced);
+            bodies += body + "\n";
+            recovered.insert(e.name);
+        }
+        std::filesystem::remove_all(workRoot, ec);
+
+        if (!recovered.empty())
+        {
+            const std::string signature = "(uint8_t* rdram, recomp_context* ctx);\n";
+            referenced.insert(recovered.begin(), recovered.end());
+            std::ofstream out(outDir / "funcs_large.c", std::ios::binary | std::ios::trunc);
+            out << "#include \"recomp.h\"\n\n";
+            for (const std::string& name : referenced) out << "void " << name << signature;
+            out << "\n" << bodies;
+
+            // Declararlas tambien en funcs.h, que la pasada principal no incluyo
+            std::string header = readFile(outDir / "funcs.h");
+            const size_t tail = header.rfind("#ifdef __cplusplus");
+            if (tail != std::string::npos)
+            {
+                std::string decls;
+                for (const std::string& name : recovered) decls += "void " + name + signature;
+                header.insert(tail, decls + "\n");
+                std::ofstream(outDir / "funcs.h", std::ios::binary | std::ios::trunc) << header;
+            }
+        }
+        logs.push_back("Funciones grandes recuperadas: " + std::to_string(recovered.size()) + " de " + std::to_string(pending.size()));
+        for (const auto& name : failed) logs.push_back("ADVERTENCIA: no se pudo recompilar " + name);
     }
 }
 
@@ -244,6 +450,12 @@ bool RecompilerEngine::recompileRom(
                 outFile.close();
             }
         }
+    }
+
+    {
+        char modulePath[MAX_PATH] = { 0 };
+        GetModuleFileNameA(nullptr, modulePath, MAX_PATH);
+        recoverOversizedFunctions(analyzer, absOutDir, std::filesystem::path(modulePath).parent_path(), logs);
     }
 
     int cFileCount = 0;

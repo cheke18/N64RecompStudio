@@ -368,6 +368,14 @@ namespace
     }
 }
 
+std::vector<std::pair<uint32_t, uint32_t>> RomAnalyzer::codeRanges() const
+{
+    if (header_.gameId.rfind("NSME", 0) != 0) return {};
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    for (const CodeRange& r : { kSm64Main, kSm64Engine, kSm64IntroGeo }) ranges.push_back({ r.vramStart, r.textEnd });
+    return ranges;
+}
+
 bool RomAnalyzer::exportToml(const std::string& outputPath) const
 {
     if (functions_.empty()) return false;
@@ -392,8 +400,7 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
             << std::hex << func.vramAddress << ", size = 0x"
             << func.size << std::dec << " },\n";
     }
-    if (header_.gameId.rfind("NSM", 0) == 0) out << "    { name = \"func_80248824\", vram = 0x80248824, size = 0x140 },\n";
-    if (header_.gameId.rfind("NSM", 0) == 0) out << "    { name = \"func_80248824\", vram = 0x80248824, size = 0x140 },\n";
+    if (header_.gameId.rfind("NSM", 0) == 0 && std::none_of(functions_.begin(), functions_.end(), [](const FunctionInfo& f) { return f.vramAddress == 0x80248824u; })) out << "    { name = \"func_80248824\", vram = 0x80248824, size = 0x140 },\n";
     const bool isSm64Us = header_.gameId.rfind("NSME", 0) == 0 && baseVram == 0x80246000u && romData_.size() >= 0x00108A10;
     if (isSm64Us)
     {
