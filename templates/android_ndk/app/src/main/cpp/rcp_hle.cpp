@@ -17,10 +17,11 @@
 struct GlVertex { float x, y, z, w, r, g, b, a, u, v; };
 // Estado RDP/RSP de un lote. cull: bit0 = CULL_FRONT, bit1 = CULL_BACK. tex: indice+1 en g_textures (0 = sin textura)
 // cycle: 0 = un ciclo de combinador, 1 = dos ciclos, 2 = copia directa de texels
+// decal: ZMODE_DEC, superficie pegada a otra ya dibujada (sombras, calcomanias)
 struct DrawState {
     uint32_t cc0, cc1, prim, env;
     int32_t tex;
-    uint8_t depthTest, depthCmp, depthWrite, blend, alphaTest, cull, cycle;
+    uint8_t depthTest, depthCmp, depthWrite, blend, alphaTest, cull, cycle, decal;
     bool operator==(const DrawState&) const = default;
 };
 struct DrawBatch { GLint first; GLsizei count; DrawState st; };
@@ -40,6 +41,7 @@ static const size_t MAX_TEXTURES = 1500;
 static const uint32_t GEO_ZBUFFER = 0x00000001u, GEO_LIGHTING = 0x00020000u;
 static const uint32_t GEO_TEXTURE_GEN = 0x00040000u, GEO_TEXTURE_GEN_LINEAR = 0x00080000u;
 static const uint32_t OTHERH_DEFAULT = 0x00002000u;  // un ciclo, filtrado bilineal
+static const uint32_t ZMODE_DECAL = 3u;              // otherModeL bits 10-11
 
 static std::vector<uint8_t> g_dmem(4096, 0);
 static std::vector<uint32_t> g_segments(16, 0);
@@ -462,6 +464,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     st.depthCmp = (g_otherL & 0x10u) != 0;
     st.depthWrite = geoZ && (g_otherL & 0x20u);
     if (!st.depthTest) st.depthCmp = st.depthWrite = 0;
+    st.decal = st.depthTest && ((g_otherL >> 10) & 3u) == ZMODE_DECAL;
     if (st.depthTest) g_stats.zbTris++;
     GlVertex v[3] = { g_vtxBuf[i0], g_vtxBuf[i1], g_vtxBuf[i2] };
     if (g_texOn && combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
@@ -756,11 +759,15 @@ void main(){
     // Solo se cambia en GL lo que difiere del lote anterior
     const DrawState* prev = nullptr;
     GLuint boundTex = ~0u;
+    // En la N64 las calcomanias pasan la prueba de profundidad contra la superficie que cubren; en GL hay que
+    // adelantarlas un poco para que no se alternen con ella (parpadeo)
+    glPolygonOffset(-2.0f, -2.0f);
     for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
         if (!prev || s.depthTest != prev->depthTest) { if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
         if (!prev || s.depthCmp != prev->depthCmp) glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
         if (!prev || s.depthWrite != prev->depthWrite) glDepthMask(s.depthWrite ? GL_TRUE : GL_FALSE);
+        if (!prev || s.decal != prev->decal) { if (s.decal) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL); }
         if (!prev || s.cull != prev->cull) { if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE); }
         if (!prev || s.blend != prev->blend) { if (s.blend) glEnable(GL_BLEND); else glDisable(GL_BLEND); }
         if (!prev || s.cc0 != prev->cc0 || s.cc1 != prev->cc1) {
@@ -782,6 +789,7 @@ void main(){
     ++g_perfRenders; g_perfGlDraws += (uint32_t)s_batches.size();
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+    glDisable(GL_POLYGON_OFFSET_FILL);
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0);
     glViewport(0, 0, viewportW, viewportH);
