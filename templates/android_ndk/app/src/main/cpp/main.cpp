@@ -715,9 +715,9 @@ static std::array<TouchButton, 10> padLayout(float w, float h) {
     return {{
         { 0x8000, w - u * 0.16f, h - u * 0.20f, u * 0.085f, 0.20f, 0.55f, 1.00f, GLYPH(kGlyphA) },      // A
         { 0x4000, w - u * 0.36f, h - u * 0.27f, u * 0.085f, 0.20f, 0.85f, 0.45f, GLYPH(kGlyphB) },      // B
-        { 0x2000, u * 0.17f,     h - u * 0.55f, u * 0.080f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphZ) },      // Z
+        { 0x2000, u * 0.18f,     h - u * 0.47f, u * 0.070f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphZ) },      // Z (bajo la cruceta)
         { 0x1000, w * 0.50f,     h - u * 0.10f, u * 0.055f, 0.95f, 0.30f, 0.30f, GLYPH(kGlyphStart) },  // Start
-        { 0x0020, u * 0.17f,     u * 0.13f,     u * 0.075f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphL) },      // L
+        { 0x0020, u * 0.18f,     u * 0.09f,     u * 0.070f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphL) },      // L (sobre la cruceta)
         { 0x0010, w - u * 0.17f, u * 0.13f,     u * 0.075f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphR) },      // R
         { 0x0008, cX,            cY - cOff,     cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphUp) },     // C-Up
         { 0x0004, cX,            cY + cOff,     cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphDown) },   // C-Down
@@ -748,6 +748,52 @@ static void drawStrokes(EglState& e, const TouchButton& btn, float alpha) {
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v.size() * sizeof(float)), v.data(), GL_STREAM_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(v.size() / 2)); glDeleteBuffers(1, &bId);
+}
+
+// Cruceta (D-Pad): `half` = media longitud de cada eje, `arm` = medio ancho del brazo. Cabe en el margen
+// izquierdo (0.38 u en pantallas 20:9) entre L y Z sin tapar la imagen 4:3 ni el stick.
+struct DPadGeometry { float cx, cy, half, arm; };
+static DPadGeometry dpadGeometry(float u) { return { u * 0.18f, u * 0.31f, u * 0.13f, u * 0.045f }; }
+
+// Bits del D-Pad para un toque (8 direcciones, admite diagonales). `inside`: el toque pertenece a la cruceta.
+static uint16_t dpadBits(const DPadGeometry& d, float x, float y, bool& inside) {
+    const float dx = x - d.cx, dy = y - d.cy, dist = std::hypot(dx, dy);
+    inside = dist <= d.half * 1.12f;
+    if (!inside || dist < d.arm * 0.6f) return 0;  // centro: zona muerta
+    const float edge = 0.3827f * dist;             // sin(22.5 grados)
+    uint16_t bits = 0;
+    if (-dy > edge) bits |= 0x0800;  // D-Up
+    if (dy > edge)  bits |= 0x0400;  // D-Down
+    if (-dx > edge) bits |= 0x0200;  // D-Left
+    if (dx > edge)  bits |= 0x0100;  // D-Right
+    return bits;
+}
+
+static void drawRect(EglState& e, float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+    const float l = (x0 / e.width) * 2.f - 1.f, rt = (x1 / e.width) * 2.f - 1.f;
+    const float t = 1.f - (y0 / e.height) * 2.f, bt = 1.f - (y1 / e.height) * 2.f;
+    const float v[] = { l, t, rt, t, l, bt,  rt, t, rt, bt, l, bt };
+    glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), r, g, b, a);
+    GLuint bId = 0; glGenBuffers(1, &bId); glBindBuffer(GL_ARRAY_BUFFER, bId);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STREAM_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glDrawArrays(GL_TRIANGLES, 0, 6); glDeleteBuffers(1, &bId);
+}
+
+static void drawDPad(EglState& e, const DPadGeometry& d, uint16_t pressed) {
+    struct Arm { uint16_t mask; float dx, dy; const float* strokes; };
+    const Arm arms[4] = { { 0x0800, 0.f, -1.f, kGlyphUp }, { 0x0400, 0.f, 1.f, kGlyphDown },
+                          { 0x0200, -1.f, 0.f, kGlyphLeft }, { 0x0100, 1.f, 0.f, kGlyphRight } };
+    drawRect(e, d.cx - d.arm, d.cy - d.arm, d.cx + d.arm, d.cy + d.arm, 0.75f, 0.75f, 0.80f, 0.35f);  // centro
+    for (const Arm& a : arms) {
+        const bool on = (pressed & a.mask) != 0;
+        // brazo desde el borde del cuadro central hasta la punta (sin solapes: la transparencia queda uniforme)
+        const float ax = d.cx + a.dx * (d.half + d.arm) * 0.5f, ay = d.cy + a.dy * (d.half + d.arm) * 0.5f;
+        const float hw = a.dx != 0.f ? (d.half - d.arm) * 0.5f : d.arm, hh = a.dy != 0.f ? (d.half - d.arm) * 0.5f : d.arm;
+        drawRect(e, ax - hw, ay - hh, ax + hw, ay + hh, 0.75f, 0.75f, 0.80f, on ? 0.85f : 0.35f);
+        const TouchButton glyph{ a.mask, ax, ay, d.arm * 0.85f, 0.f, 0.f, 0.f, a.strokes, 2 };
+        drawStrokes(e, glyph, on ? 1.0f : 0.65f);
+    }
 }
 
 static void renderFrame(EglState& e, uint32_t frameIdx) {
@@ -794,6 +840,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
         drawCircle(e, btn.cx, btn.cy, btn.r, btn.cr, btn.cg, btn.cb, on ? 0.85f : 0.35f);
         drawStrokes(e, btn, on ? 1.0f : 0.65f);
     }
+    drawDPad(e, dpadGeometry(std::min((float)e.width, (float)e.height)), pressed);
     glDisable(GL_BLEND); eglSwapBuffers(e.display, e.surface);
 }
 
@@ -820,6 +867,9 @@ static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
             }
             const float x = AMotionEvent_getX(ev, p), y = AMotionEvent_getY(ev, p);
             if (id != s_stickPointer) {
+                bool onDpad = false;
+                const uint16_t direction = dpadBits(dpadGeometry((float)std::min(w, h)), x, y, onDpad);
+                if (onDpad) { buttons |= direction; continue; }
                 // boton mas cercano dentro de su zona de toque (algo mayor que el dibujo)
                 const TouchButton* hit = nullptr;
                 float best = 1.35f;

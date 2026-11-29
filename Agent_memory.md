@@ -19,7 +19,7 @@
 - **Exportacion reproducible (28-nov-2026, verificada en carpeta temporal):** recompilacion + exportacion generan las mismas 4111 funciones que NSME (0 cuerpos distintos) y los mismos 8 ganchos. Las > 400 instrucciones (25), que `third_party/N64Recomp/build/Release` descarta en silencio, las recupera `RecompilerEngine.cpp` (`funcs_large.c`) con `third_party/N64Recomp/build_dbg/Debug/N64Recomp.exe` (destinos JAL como `[patches] stubs`). DEPENDENCIA fuera de git: sin ese binario quedan sin recompilar (ADVERTENCIA en el log). En NSME las funciones del menu se anadieron a mano en `recomp/funcs_menu.c/.h`.
 - **OJO:** `exportAndroidProject` y `recompileRom` BORRAN su carpeta de destino. Para probar, exportar a una carpeta temporal, nunca sobre NSME.
 - **Ganchos del exportador (limpios):** `send_display_list` `0x80246C10`, `osCreateThread` `0x803226B0`, `osRecvMesg` `0x80322800`, `osSendMesg` `0x80322C20`, `osPiStartDma` `0x80324460`, `osContInit` `0x80323CC0`, `osContStartReadData` `0x80323A60`, `osContGetReadData` `0x80323B24`.
-- **Mando (main.cpp):** HLE de los tres `osCont*`; overlay N64 completo (stick +-80, A, B, Z, Start, L, R, 4 botones C) con un unico layout `padLayout` para dibujar y tocar, multitactil. `func_80248824` es en realidad `init_controllers`.
+- **Mando (main.cpp):** HLE de los tres `osCont*`; overlay N64 completo (stick +-80, A, B, Z, Start, L, R, 4 botones C y cruceta D-Pad de 8 direcciones) con un unico layout (`padLayout` + `dpadGeometry`) para dibujar y tocar, multitactil. Columna izquierda: L, cruceta, Z, stick; no tapa la imagen 4:3 en pantallas ~20:9 o mas anchas (margen 0.38 u). Los 14 controles (D-Pad, L, Z, R, C) verificados en el emulador por los bits que lee el juego. `func_80248824` es en realidad `init_controllers`.
 - **Menu recompilado:** `.menu` = `0x8016F000`..`0x80177710` (ROM `0x21F4C0`). Verificado: titulo -> Start -> selector de archivos -> intro -> jardines del castillo con Mario en movimiento.
 - **goddard sin recompilar** (desde `0x80177710`): `load_mario_head` (`0x8037ED48`) se salta avanzando `sCurrentCmd`; las llamadas indirectas devuelven una display list vacia en `0x80700000` (y un valor != 0: cuidado si un script lo interpreta).
 - **Segmento `.engine` y `LevelCommandTable`:**
@@ -34,7 +34,7 @@
 1. `G_TEXRECT` sin implementar: faltan textos y HUD (selector de archivos sin nombres).
 2. Rendimiento ~11 cuadros por segundo en los jardines.
 3. EEPROM (guardado) y audio sin implementar.
-4. Sin comprobar en juego: botones Z, L, R, C y multitactil.
+4. Sin comprobar: multitactil (varios dedos a la vez). B invade el borde derecho de la imagen y Start queda sobre ella.
 
 ## Entorno Activo y Flujo Rapido de Compilacion / Prueba
 - **Emulador Android activo:** Hay un emulador Android conectado y listo via `E:\Programs\sdk\platform-tools\adb.exe` (IMPORTANTE: `adb` NO esta en el PATH global; invocar siempre `& "E:\Programs\sdk\platform-tools\adb.exe"` o anteponer `$env:PATH = "E:\Programs\sdk\platform-tools;" + $env:PATH`) (paquete `com.n64recomp.nsme`).
