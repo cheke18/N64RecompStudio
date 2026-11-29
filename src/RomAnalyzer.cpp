@@ -1,4 +1,5 @@
 #include "RomAnalyzer.h"
+#include "../templates/android_ndk/app/src/main/cpp/n64_boot.h"
 
 #include <mutex>
 #include <fstream>
@@ -82,6 +83,8 @@ bool RomAnalyzer::readHeader(const uint8_t* data, size_t size)
     while (!rawId.empty() && (rawId.back() == ' ' || rawId.back() == '\0')) rawId.pop_back();
     header_.gameId = rawId.empty() ? "N64X" : rawId;
     header_.size = static_cast<uint64_t>(size);
+    header_.cic = n64boot::detectCic(data, size);
+    header_.loadAddress = n64boot::loadAddress(header_.entryPoint, header_.cic);
     return true;
 }
 
@@ -228,7 +231,8 @@ namespace
         return refs;
     }
 
-    std::vector<CodeSection> detectCodeSections(const Bytes& rom, uint32_t entryPoint)
+    // loadAddress: donde IPL3 deja ROM 0x1000; cic 0 = desconocido (se deduce de los votos)
+    std::vector<CodeSection> detectCodeSections(const Bytes& rom, uint32_t loadAddress, int cic)
     {
         std::vector<CodeSection> sections;
         if (rom.n <= 0x2000) return sections;
@@ -238,7 +242,7 @@ namespace
         // Segmento principal: lo que IPL3 copia desde ROM 0x1000
         CodeSection primary;
         primary.rom = 0x1000;
-        primary.vram = (entryPoint >= 0x80000000u && entryPoint < 0x80800000u) ? entryPoint : 0x80000400u;
+        primary.vram = loadAddress;
         size_t mainEnd = 0x1000;
         size_t next = 0;
         for (; next < clusters.size(); ++next)
@@ -247,9 +251,9 @@ namespace
             const Vote v = voteBase(rom, c.start, c.textEnd);
             const uint32_t vramOfRom1000 = v.base - static_cast<uint32_t>(c.start - 0x1000);
             // El primer grupo fija la base; los siguientes se unen si concuerdan con ella
-            // IPL3 carga en el punto de entrada de la cabecera, o 1 MiB (CIC 6103) / 2 MiB (CIC 6106) por debajo
+            // Con CIC conocido la base es la de IPL3; si no, se admiten sus desplazamientos (0, 1 o 2 MiB)
             const uint32_t shift = primary.vram - vramOfRom1000;
-            const bool bootable = shift == 0 || shift == 0x100000u || shift == 0x200000u;
+            const bool bootable = shift == 0 || (cic == 0 && (shift == 0x100000u || shift == 0x200000u));
             if (next == 0 && c.start < 0x11000 && confident(v) && bootable) { primary.vram = vramOfRom1000; primary.votes = v.votes; primary.secondVotes = v.second; }
             else if (!(primary.votes && confident(v) && vramOfRom1000 == primary.vram)) break;
             mainEnd = c.textEnd;
@@ -395,12 +399,14 @@ namespace
 void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
 {
     const Bytes rom{ data, size };
-    sections_ = detectCodeSections(rom, header_.entryPoint);
+    sections_ = detectCodeSections(rom, header_.loadAddress, header_.cic);
     uint32_t counts[3] = {};
     compressed_ = findCompressedCode(rom, counts);
 
     detectionLog_.clear();
     auto hex = [](uint32_t v) { std::ostringstream s; s << "0x" << std::hex << std::uppercase << v; return s.str(); };
+    detectionLog_.push_back("Arranque: CIC " + (header_.cic ? std::to_string(header_.cic) : std::string("desconocido")) +
+        ", entrada de cabecera " + hex(header_.entryPoint) + ", carga en " + hex(header_.loadAddress));
     if (sections_.empty()) detectionLog_.push_back("Secciones: no se pudo deducir el segmento principal; se usa el punto de entrada.");
     for (size_t i = 0; i < sections_.size(); ++i)
     {
@@ -540,7 +546,7 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
 uint32_t RomAnalyzer::mainVram() const
 {
     if (!sections_.empty()) return sections_.front().vram;
-    return (header_.entryPoint >= 0x80000000u && header_.entryPoint < 0x80800000u) ? header_.entryPoint : 0x80000400u;
+    return header_.loadAddress;
 }
 
 bool RomAnalyzer::loadRom(const std::string& filePath)
@@ -643,7 +649,7 @@ namespace
         };
 
         // Destinos de JAL desde cualquier seccion de codigo
-        std::set<uint32_t> calls;
+        std::set<uint32_t> calls, crossCalls;  // crossCalls: llamadas desde otra seccion
         for (const CodeRange& c : callers)
         {
             for (uint32_t a = c.vramStart; a + 4 <= c.textEnd; a += 4)
@@ -651,7 +657,10 @@ namespace
                 const uint32_t insn = romWord(c.romStart + (a - c.vramStart));
                 if ((insn >> 26) != 0x03) continue;
                 const uint32_t target = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
-                if (target >= lo && target < hi) calls.insert(target);
+                if (target < lo || target >= hi) continue;
+                calls.insert(target);
+                // Solo en el segmento principal: las funciones de hardware de libultra viven en el
+                if (range.romStart == 0x1000 && c.romStart != range.romStart) crossCalls.insert(target);
             }
         }
 
@@ -676,7 +685,9 @@ namespace
             // Un puntero solo es creible si cae fuera de lo conocido y justo despues de un retorno
             if (!called && (p < lastEnd || covered[(p - lo) / 4] || !afterReturn(p))) continue;
             const uint32_t end = functionEnd(p);
-            if (end == 0 || end > hi || touchesHardware(p, end)) continue;
+            // Una de hardware llamada desde otra seccion debe figurar igualmente: sin su simbolo N64Recomp descarta
+            // a quien la llama (la propia funcion tampoco se recompila y el exportador le pone su stub)
+            if (end == 0 || end > hi || (touchesHardware(p, end) && !crossCalls.count(p))) continue;
 
             const bool hasFrame = (word(p) >> 16) == 0x27BDu && (word(p) & 0x8000u) != 0;
             bool valid = true, hasBound = false;

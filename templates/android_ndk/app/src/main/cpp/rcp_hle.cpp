@@ -8,6 +8,7 @@
 #include <atomic>
 #include <algorithm>
 #include <unordered_map>
+#include <string>
 #include <chrono>
 #include <condition_variable>
 
@@ -18,12 +19,20 @@ struct GlVertex { float x, y, z, w, r, g, b, a, u, v; };
 // Estado RDP/RSP de un lote. cull: bit0 = CULL_FRONT, bit1 = CULL_BACK. tex: indice+1 en g_textures (0 = sin textura)
 // cycle: 0 = un ciclo de combinador, 1 = dos ciclos, 2 = copia directa de texels
 // decal: ZMODE_DEC, superficie pegada a otra ya dibujada (sombras, calcomanias)
+// Recorte G_SETSCISSOR en fracciones de la pantalla N64 (0..65535, origen arriba a la izquierda)
+struct Scissor {
+    uint16_t x0, y0, x1, y1;
+    bool operator==(const Scissor&) const = default;
+};
 struct DrawState {
     uint32_t cc0, cc1, prim, env;
     int32_t tex;
     uint8_t depthTest, depthCmp, depthWrite, blend, alphaTest, cull, cycle, decal;
+    Scissor scissor;
     bool operator==(const DrawState&) const = default;
 };
+// Transformacion de G_VIEWPORT respecto a la pantalla completa, en espacio de recorte: x' = x*sx + w*tx
+struct Viewport { float sx, sy, tx, ty; };
 struct DrawBatch { GLint first; GLsizei count; DrawState st; };
 struct RspLight { float r, g, b, x, y, z; };
 struct FrameBuild { std::vector<GlVertex> verts; std::vector<DrawBatch> batches; };
@@ -42,6 +51,10 @@ static const uint32_t GEO_ZBUFFER = 0x00000001u, GEO_LIGHTING = 0x00020000u;
 static const uint32_t GEO_TEXTURE_GEN = 0x00040000u, GEO_TEXTURE_GEN_LINEAR = 0x00080000u;
 static const uint32_t OTHERH_DEFAULT = 0x00002000u;  // un ciclo, filtrado bilineal
 static const uint32_t ZMODE_DECAL = 3u;              // otherModeL bits 10-11
+static const Scissor SCISSOR_FULL = { 0, 0, 65535, 65535 };
+static const Viewport VIEWPORT_FULL = { 1.f, 1.f, 0.f, 0.f };
+// Familias de microcodigo grafico: cambian los codigos y el formato de vertices y triangulos
+enum Ucode { UCODE_FAST3D, UCODE_F3DEX, UCODE_F3DEX2 };
 
 static std::vector<uint8_t> g_dmem(4096, 0);
 static std::vector<uint32_t> g_segments(16, 0);
@@ -66,6 +79,9 @@ static std::unordered_map<uint64_t, int> g_texCache;      // solo el parser
 static uint32_t g_texGen = 1, g_submittedGen = 1;         // protegidos por g_triMutex
 static uint32_t g_geomMode = 0;
 static bool g_f3dex2 = false, g_texOn = false;
+static Scissor g_scissor = SCISSOR_FULL;
+static Viewport g_viewport = VIEWPORT_FULL;
+static uint32_t g_rdpHalf1 = 0;                          // destino de G_BRANCH_Z
 static float g_texScaleS = 1.f, g_texScaleT = 1.f;
 static RspLight g_lights[8];
 static int g_numDirLights = 1;
@@ -228,8 +244,37 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
             }
         }
         g_stats.vtx++;
+        cx = cx * g_viewport.sx + cw * g_viewport.tx; cy = cy * g_viewport.sy + cw * g_viewport.ty;
         g_vtxBuf[v0+i] = { cx, cy, cz, cw, cr, cg, cb, rdByte(r,vp+15)/255.f, tu, tv };  // PRIM/ENV los aplica el combinador
     }
+}
+
+// G_MV_VIEWPORT: Vp { s16 vscale[4]; s16 vtrans[4]; } en cuartos de pixel; el RSP invierte el eje Y
+static void loadViewport(const uint8_t* r, uint32_t a) {
+    if (a == 0 || a + 16 > 0x00800000u) return;
+    const float sx = rdBE16S(r, a) / 4.f, sy = rdBE16S(r, a+2) / 4.f, tx = rdBE16S(r, a+8) / 4.f, ty = rdBE16S(r, a+10) / 4.f;
+    if (sx == 0.f || sy == 0.f) return;
+    const float halfW = g_screenW * 0.5f, halfH = g_screenH * 0.5f;
+    g_viewport = { sx / halfW, sy / halfH, tx / halfW - 1.f, 1.f - ty / halfH };
+}
+
+// G_MODIFYVTX: cambia el color o las coordenadas de textura de un vertice ya cargado
+static void modifyVertex(uint32_t where, uint32_t index, uint32_t value) {
+    if (index >= 64u) return;
+    GlVertex& v = g_vtxBuf[index];
+    if (where == 0x10u) {
+        v.r = (value >> 24) / 255.f; v.g = ((value >> 16) & 255u) / 255.f; v.b = ((value >> 8) & 255u) / 255.f; v.a = (value & 255u) / 255.f;
+    } else if (where == 0x14u) {
+        v.u = (int16_t)(value >> 16) / 32.f; v.v = (int16_t)(value & 0xFFFFu) / 32.f;
+    }
+}
+
+static void setScissor(uint32_t w0, uint32_t w1) {
+    auto fraction = [](uint32_t quarterPixels, float size) {
+        return (uint16_t)std::lround(std::max(0.f, std::min(1.f, quarterPixels / 4.f / size)) * 65535.f);
+    };
+    g_scissor = { fraction((w0>>12)&0xFFFu, g_screenW), fraction(w0&0xFFFu, g_screenH),
+                  fraction((w1>>12)&0xFFFu, g_screenW), fraction(w1&0xFFFu, g_screenH) };
 }
 
 // Solo la direccion de una estructura Light (ejes de reflejo)
@@ -270,8 +315,10 @@ static void loadTile(const uint8_t* r, uint32_t w0, uint32_t w1) {
     uint32_t uls = ((w0>>12)&0xFFFu)>>2, ult = (w0&0xFFFu)>>2, lrs = ((w1>>12)&0xFFFu)>>2, lrt = (w1&0xFFFu)>>2;
     if (!(lrs >= uls) || !(lrt >= ult)) return;
     uint32_t rowBytes = (((lrs - uls + 1u) << g_timgSiz) + 1u) >> 1;
-    for (uint32_t y = ult; !(y > lrt) && !((y - ult) * t.line * 8u >= 4096u); ++y)
-        tmemCopy(r, g_timgAddr + (((y * g_timgWidth + uls) << g_timgSiz) >> 1), t.tmem * 8u + (y - ult) * t.line * 8u, rowBytes);
+    // En 32 bits el hardware reparte cada texel entre las dos mitades de TMEM y `line` cuenta solo una
+    const uint32_t stride = t.line * (g_timgSiz == 3u ? 16u : 8u);
+    for (uint32_t y = ult; !(y > lrt) && !((y - ult) * stride >= 4096u); ++y)
+        tmemCopy(r, g_timgAddr + (((y * g_timgWidth + uls) << g_timgSiz) >> 1), t.tmem * 8u + (y - ult) * stride, rowBytes);
     g_texDirty = true;
 }
 
@@ -444,7 +491,8 @@ static DrawState rdpState() {
 
 static float shiftScale(int s) { return s == 0 ? 1.f : (s <= 10 ? 1.f / (float)(1 << s) : (float)(1 << (16 - s))); }
 
-static void appendVerts(FrameBuild& f, const DrawState& st, const GlVertex* v, int n) {
+static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n) {
+    st.scissor = g_scissor;
     if (f.batches.empty() || !(f.batches.back().st == st))
         f.batches.push_back({ (GLint)f.verts.size(), 0, st });
     f.verts.insert(f.verts.end(), v, v + n);
@@ -533,17 +581,34 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     });
 }
 
+// La seccion de datos del microcodigo lleva su nombre: "RSP SW Version: 2.0..." (Fast3D),
+// "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2)
+static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
+    if (data == 0) return UCODE_FAST3D;
+    size = std::min(size ? size : 0x800u, 0x1000u);
+    if (data + size > 0x00800000u) return UCODE_FAST3D;
+    char text[0x1000];
+    for (uint32_t i = 0; i < size; ++i) { const uint8_t c = rdByte(rdram, data + i); text[i] = (c >= 32 && c < 127) ? (char)c : '\n'; }
+    const char tag[] = "RSP Gfx ucode ";
+    const char* end = text + size;
+    const char* found = std::search(text, const_cast<char*>(end), tag, tag + sizeof(tag) - 1);
+    if (found == end) return UCODE_FAST3D;
+    const std::string name(found + sizeof(tag) - 1, std::find(found, end, '\n'));
+    const bool v2 = name.find("fifo 2") != std::string::npos || name.find("xbus 2") != std::string::npos ||
+                    name.find("F3DEX2") != std::string::npos || name.find("F3DZEX") != std::string::npos;
+    static std::string s_last;
+    if (name != s_last) { s_last = name; RCP_LOGI("RCP microcodigo: %s -> %s", name.c_str(), v2 ? "F3DEX2" : "F3DEX"); }
+    return v2 ? UCODE_F3DEX2 : UCODE_F3DEX;
+}
+
 extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     std::lock_guard<std::mutex> parseLock(g_parseMutex);
     if (!rdram || !(rdramSize >= 0x00800000u) || rcp_hle_read_dmem(0xFC0u) != 1u) return;
     uint32_t rawDl = rcp_hle_read_dmem(0xFF0u), dlAddr = resolveAddr(rawDl);
     if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
     PerfScope perfSubmit(g_perfSubmitNs); ++g_perfTasks;
-    uint32_t uc = resolveAddr(rcp_hle_read_dmem(0xFD8u)); bool f2 = false;
-    if (uc > 0 && !(uc + 64 >= 0x00800000u)) {
-        char sig[65] = {0}; for (int i=0;!(i>=64);++i) { uint8_t c=rdByte(rdram,uc+i); sig[i]=(c>=32&&!(c>=127))?(char)c:' '; }
-        if (std::strstr(sig, "F3DEX2") || std::strstr(sig, "F3DZEX")) f2 = true;
-    }
+    const Ucode ucode = detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
+    const bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
     setIdentity(g_projMtx); setIdentity(g_mvStack[0]); g_mvTop = 0; updateMvp();
     g_primColor = g_envColor = 0xFFFFFFFFu; g_cc0 = CC_SHADE0; g_cc1 = CC_SHADE1; g_otherL = 0; g_otherH = OTHERH_DEFAULT;
     g_texTile = 0; g_texDirty = true; g_curTex = 0;
@@ -552,6 +617,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     }
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_stats = {};
+    g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
     FrameBuild frame; frame.verts.reserve(8192);
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
     while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768)) {
@@ -565,6 +631,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0x01u) { uint32_t n=(w0>>12)&0xFFu; loadVertices(rdram, resolveAddr(w1), ((w0&0xFFu)/2u)-n, n); }
             else if (op == 0x05u) pushTri(frame, ((w0>>16)&0xFFu)/2, ((w0>>8)&0xFFu)/2, (w0&0xFFu)/2);
             else if (op == 0x06u) { pushTri(frame, ((w0>>16)&0xFFu)/2, ((w0>>8)&0xFFu)/2, (w0&0xFFu)/2); pushTri(frame, ((w1>>16)&0xFFu)/2, ((w1>>8)&0xFFu)/2, (w1&0xFFu)/2); }
+            else if (op == 0x07u) { pushTri(frame, ((w0>>16)&0xFFu)/2, ((w0>>8)&0xFFu)/2, (w0&0xFFu)/2); pushTri(frame, ((w1>>16)&0xFFu)/2, ((w1>>8)&0xFFu)/2, (w1&0xFFu)/2); }  // G_QUAD
+            else if (op == 0x02u) modifyVertex((w0>>16)&0xFFu, (w0&0xFFFFu)/2u, w1);   // G_MODIFYVTX
+            else if (op == 0xE1u) g_rdpHalf1 = w1;
+            else if (op == 0x04u) { const uint32_t t = resolveAddr(g_rdpHalf1); if (t > 0) pc = t; }  // G_BRANCH_Z: detalle cercano
+            else if (op == 0xDCu && (w0&0xFFu)==8u) loadViewport(rdram, resolveAddr(w1));
             else if (op == 0xD9u) g_geomMode = (g_geomMode & (w0 & 0x00FFFFFFu)) | w1;
             else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }
             else if (op == 0xE2u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_L
@@ -581,8 +652,17 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBCu && (w0&0xFFu)==6) { uint32_t s=((w0>>8)&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0x01u) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)((w0>>16)&0xFFu), false);
             else if (op == 0xBDu) { if (g_mvTop > 0) { g_mvTop--; updateMvp(); } }
-            else if (op == 0x04u) loadVertices(rdram, resolveAddr(w1), (w0>>16)&0x0Fu, ((w0>>20)&0x0Fu)+1u);
-            else if (op == 0xBFu) pushTri(frame, ((w1>>16)&0xFFu)/10, ((w1>>8)&0xFFu)/10, (w1&0xFFu)/10);
+            else if (op == 0x04u && !ex) loadVertices(rdram, resolveAddr(w1), (w0>>16)&0x0Fu, ((w0>>20)&0x0Fu)+1u);
+            else if (op == 0x04u) loadVertices(rdram, resolveAddr(w1), ((w0>>16)&0xFFu)/2u, (w0>>10)&0x3Fu);
+            else if (op == 0xBFu) { const int d = ex ? 2 : 10; pushTri(frame, ((w1>>16)&0xFFu)/d, ((w1>>8)&0xFFu)/d, (w1&0xFFu)/d); }
+            else if (op == 0xB1u && ex) {  // G_TRI2
+                pushTri(frame, ((w0>>16)&0xFFu)/2, ((w0>>8)&0xFFu)/2, (w0&0xFFu)/2);
+                pushTri(frame, ((w1>>16)&0xFFu)/2, ((w1>>8)&0xFFu)/2, (w1&0xFFu)/2);
+            }
+            else if (op == 0xB2u && ex) modifyVertex((w0>>16)&0xFFu, (w0&0xFFFFu)/2u, w1);   // G_MODIFYVTX
+            else if (op == 0xB4u && ex) g_rdpHalf1 = w1;
+            else if (op == 0xB0u && ex) { const uint32_t t = resolveAddr(g_rdpHalf1); if (t > 0) pc = t; }  // G_BRANCH_Z
+            else if (op == 0x03u && ((w0>>16)&0xFFu) == 0x80u) loadViewport(rdram, resolveAddr(w1));
             else if (op == 0xB7u) g_geomMode |= w1;    // G_SETGEOMETRYMODE
             else if (op == 0xB6u) g_geomMode &= ~w1;   // G_CLEARGEOMETRYMODE
             else if (op == 0xBBu) { g_texOn = (w0&0xFFu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }  // G_TEXTURE
@@ -608,6 +688,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 pc += 16;
             }
         }
+        else if (op == 0xEDu) setScissor(w0, w1);                 // G_SETSCISSOR
         else if (op == 0xFDu) { g_timgSiz = (w0>>19)&3u; g_timgWidth = (w0&0xFFFu)+1u; g_timgAddr = resolveAddr(w1); }  // G_SETTIMG
         else if (op == 0xF5u) setTile(w0, w1);                    // G_SETTILE
         else if (op == 0xF2u) setTileSize(w0, w1);                // G_SETTILESIZE
@@ -643,7 +724,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         static size_t s_maxTris = 0; bool newMax = nTris > s_maxTris; if (newMax) s_maxTris = nTris;
         if (!(dc > 5) || (dc % 120 == 0) || newMax)
             RCP_LOGI("RCP Frame #%u (%s): dl=0x%08X tris=%zu batches=%zu vtx=%u lit=%u mtx=%u zbTris=%u cullTris=%u texTris=%u rects=%u zclr=%u textures=%zu%s",
-                     dc, f2?"F3DEX2":"Fast3D", rawDl, nTris, nBatches, g_stats.vtx, g_stats.litVtx, g_stats.mtx,
+                     dc, f2 ? "F3DEX2" : ex ? "F3DEX" : "Fast3D", rawDl, nTris, nBatches, g_stats.vtx, g_stats.litVtx, g_stats.mtx,
                      g_stats.zbTris, g_stats.cullTris, g_stats.texTris, g_stats.rects, g_stats.zClears, g_texCache.size(), newMax ? " [max]" : "");
     }
 }
@@ -751,7 +832,8 @@ void main(){
     if (s_batches.empty()) { glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0); return; }
     float asp = (float)viewportW / (float)viewportH, tAsp = 4.f / 3.f;
     int vw = (asp > tAsp) ? (int)(viewportH * tAsp) : viewportW, vh = (asp > tAsp) ? viewportH : (int)(viewportW / tAsp);
-    glViewport((viewportW - vw) / 2, (viewportH - vh) / 2, vw, vh);
+    const int vx = (viewportW - vw) / 2, vy = (viewportH - vh) / 2;
+    glViewport(vx, vy, vw, vh);
     glUseProgram(g_rcpProg);
     glDepthMask(GL_TRUE); glClearDepthf(1.f); glClear(GL_DEPTH_BUFFER_BIT);
     glFrontFace(GL_CCW); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -762,8 +844,14 @@ void main(){
     // En la N64 las calcomanias pasan la prueba de profundidad contra la superficie que cubren; en GL hay que
     // adelantarlas un poco para que no se alternen con ella (parpadeo)
     glPolygonOffset(-2.0f, -2.0f);
+    glEnable(GL_SCISSOR_TEST);
     for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
+        if (!prev || !(s.scissor == prev->scissor)) {
+            const int x0 = (int)std::lround(s.scissor.x0 / 65535.f * vw), x1 = (int)std::lround(s.scissor.x1 / 65535.f * vw);
+            const int y0 = (int)std::lround(s.scissor.y0 / 65535.f * vh), y1 = (int)std::lround(s.scissor.y1 / 65535.f * vh);
+            glScissor(vx + x0, vy + vh - y1, std::max(0, x1 - x0), std::max(0, y1 - y0));  // GL cuenta desde abajo
+        }
         if (!prev || s.depthTest != prev->depthTest) { if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
         if (!prev || s.depthCmp != prev->depthCmp) glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
         if (!prev || s.depthWrite != prev->depthWrite) glDepthMask(s.depthWrite ? GL_TRUE : GL_FALSE);
@@ -789,7 +877,7 @@ void main(){
     ++g_perfRenders; g_perfGlDraws += (uint32_t)s_batches.size();
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
-    glDisable(GL_POLYGON_OFFSET_FILL);
+    glDisable(GL_POLYGON_OFFSET_FILL); glDisable(GL_SCISSOR_TEST);
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0);
     glViewport(0, 0, viewportW, viewportH);

@@ -407,6 +407,13 @@ logs.push_back("ERROR: El directorio de recompilacion no existe: " + recompOutpu
 return false;
 }
 logs.push_back("Validando directorios de entrada");
+{
+    std::ostringstream boot;
+    boot << "Arranque: CIC " << (header.cic ? std::to_string(header.cic) : std::string("desconocido"))
+         << "; el runtime cargara el segmento principal en 0x"
+         << std::hex << std::uppercase << header.loadAddress << " (cabecera 0x" << header.entryPoint << ")";
+    logs.push_back(boot.str());
+}
 std::filesystem::remove_all(androidOutDir, ec);
 if (ec)
 {
@@ -461,6 +468,9 @@ return false;
                         std::string hexAddr = lineC.substr(fnTag + 10, 8);
                         lineC += " n64_trace_func(0x" + hexAddr + "u);";
                     }
+                    // Una carga hacia $zero (solo para tocar la memoria) se genera como `0 = ...`, que no compila
+                    const size_t first = lineC.find_first_not_of(" 	");
+                    if (first != std::string::npos && lineC.compare(first, 4, "0 = ") == 0) lineC.replace(first, 4, "(void)");
                     size_t eqPos = lineC.find(") = ");
                     size_t semiPos = lineC.rfind(';');
                     if (eqPos != std::string::npos && semiPos != std::string::npos && semiPos > eqPos + 4)
@@ -569,6 +579,11 @@ copiedCount++;
                              body.find("break       7") != std::string::npos &&
                              // osRecvMesg no compara validCount con msgCount (slt); osJamMesg/osSendMesg si
                              body.find("slt         $at") == std::string::npos &&
+                             // y recorre la cola: validCount, first, msgCount y el vector de mensajes
+                             std::regex_search(body, std::regex(R"(lw\s+\$\w+, 0x8\(\$)")) &&
+                             std::regex_search(body, std::regex(R"(lw\s+\$\w+, 0xC\(\$)")) &&
+                             std::regex_search(body, std::regex(R"(lw\s+\$\w+, 0x10\(\$)")) &&
+                             std::regex_search(body, std::regex(R"(lw\s+\$\w+, 0x14\(\$)")) &&
                              body.find("n64_os_recv_mesg") == std::string::npos)
                     {
                         std::string hook = "\n    n64_os_recv_mesg(rdram, ctx); return;";
@@ -588,27 +603,7 @@ copiedCount++;
                         bodyEnd += hook.size();
                         modifiedOs = true;
                     }
-                    // Firma universal de osSpTaskLoad: escribe en SP_MEM_ADDR_REG (0x04040000) y lee 0x10($a0)
-                    else if (body.find("0x404") != std::string::npos &&
-                             body.find("0x10($a0)") != std::string::npos &&
-                             body.find("n64_os_sp_task_load") == std::string::npos)
-                    {
-                        std::string hook = "\n    n64_os_sp_task_load(rdram, ctx); return;";
-                        fullC.insert(bodyStart + 1, hook);
-                        bodyEnd += hook.size();
-                        modifiedOs = true;
-                    }
-                    // Firma universal de osSpTaskStartGo: escribe en SP_STATUS_REG (0x04040010)
-                    else if ((body.find("0x404") != std::string::npos || body.find("0X404") != std::string::npos) &&
-                             body.find("0x10($") != std::string::npos &&
-                             body.size() < 1200 &&
-                             body.find("n64_os_sp_task_start_go") == std::string::npos)
-                    {
-                        std::string hook = "\n    n64_os_sp_task_start_go(rdram, ctx); return;";
-                        fullC.insert(bodyStart + 1, hook);
-                        bodyEnd += hook.size();
-                        modifiedOs = true;
-                    }
+                    // Las tareas del RSP no necesitan gancho: llegan por los registros SP_* (MMIO)
                     // send_display_list: spTask->state = 0 y envia MESG_START_GFX_SPTASK (0x67)
                     if (body.find("(0X48)), (0)") != std::string::npos &&
                         body.find("addiu       $a1, $zero, 0x67") != std::string::npos &&

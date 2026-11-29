@@ -1,5 +1,6 @@
 #include "rcp_hle.h"
 #include "audio_hle.h"
+#include "n64_boot.h"
 #include <cstdio>
 #include <string>
 #include <unistd.h>
@@ -12,6 +13,7 @@
 #include <GLES3/gl3.h>
 #include <atomic>
 static std::atomic<uint32_t> g_lastThread5Fn{ 0 };
+static bool g_isSm64 = false;  // activa los apanios propios de Super Mario 64
 static const uint32_t s_engDataWords[] = { 0x00000000u, 0x00000000u, 0xFFFF0000u, 0x8038BDA0u, 0x00000000u, 0x8037E2C4u, 0x8037E388u, 0x8037E404u, 0x8037E47Cu, 0x8037E4FCu, 0x8037E580u, 0x8037E5B8u, 0x8037E620u, 0x8037E650u, 0x8037E6D4u, 0x8037E780u, 0x8037E7F8u, 0x8037E878u, 0x8037E8E8u, 0x8037E988u, 0x8037EA18u, 0x8037EA70u, 0x8037EA98u, 0x8037EB04u, 0x8037EB98u, 0x8037EBD4u, 0x8037EC14u, 0x8037EC54u, 0x8037ECA4u, 0x8037ECF8u, 0x8037ED48u, 0x8037EDF8u, 0x8037EE48u, 0x8037EEA8u, 0x8037EF00u, 0x8037EF70u, 0x8037F010u, 0x8037F130u, 0x8037F164u, 0x8037F214u, 0x8037F2A4u, 0x8037F45Cu, 0x8037F36Cu, 0x8037F67Cu, 0x8037F994u, 0x8037F790u, 0x80380014u, 0x8038007Cu, 0x803800BCu, 0x80380160u, 0x803801A0u, 0x8037FE94u, 0x8037FF14u, 0x80380274u, 0x8037F920u, 0x8038024Cu, 0x803801E0u, 0x8037FDE4u, 0x8037FE2Cu, 0x80380300u, 0x8038039Cu, 0x803803ECu, 0x8037FF94u, 0x8037FB18u, 0x8037FC38u, 0x80380434u, 0x00000000u, 0x803854CCu, 0x8038425Cu, 0x803841B8u, 0x80384224u, 0x8038438Cu, 0x80384450u, 0x803844C0u, 0x80384554u, 0x803845E8u, 0x80384634u, 0x80384188u, 0x803841A0u, 0x80384678u, 0x80384C5Cu, 0x803846D0u, 0x80384CF0u, 0x8038475Cu, 0x80384D70u, 0x80384E04u, 0x803849F8u, 0x80384854u, 0x80384928u, 0x80384AB4u, 0x80384B90u, 0x8038503Cu, 0x803850CCu, 0x80385084u, 0x80383F24u, 0x80383F94u, 0x80384164u, 0x80384F8Cu, 0x80385114u, 0x803851D0u, 0x80383EE4u, 0x80383E5Cu, 0x8038528Cu, 0x8038546Cu, 0x803842E4u, 0x803843E0u, 0x80384E9Cu, 0x80384F08u, 0x803840B4u, 0x803856A0u, 0x803853ACu, 0x8038401Cu, 0x80385700u, 0x8038531Cu, 0x8038575Cu, 0x8038586Cu, 0x803857A0u, 0x803857E4u, 0x80385A60u, 0x80385B4Cu, 0x80383EA0u, 0x803847D4u, 0x80385AF0u, 0x400921FBu, 0x54442D18u, 0x8037AC74u, 0x8037AD04u, 0x8037ADC0u, 0x8037AE5Cu, 0x8037AF18u, 0x3F6AAAABu, 0x3E2AAAABu, 0x3F155555u, 0x3F155555u, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3F2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3F155555u, 0x3F155555u, 0x3E2AAAABu, 0x3F6AAAABu, 0x00000000u, 0x8037E1D4u, 0x8037E1ECu, 0x8037E20Cu, 0x8037E228u, 0x8037E244u, 0x8037E25Cu, 0x8037E278u, 0x8037E290u, 0x80380478u, 0x80380490u, 0x803804A8u, 0x803804C0u, 0x803804D8u, 0x80380528u, 0x80380540u, 0x80380558u, 0x80380570u, 0x80380588u, 0x00000000u, 0x00000000u, 0x61726561u, 0x20202025u, 0x78000000u, 0x64672025u, 0x64000000u, 0x64772025u, 0x64000000u, 0x64722025u, 0x64000000u, 0x25640000u, 0x25640000u, 0x25640000u, 0x6C697374u, 0x616C2025u, 0x64000000u, 0x73746174u, 0x62672025u, 0x64000000u, 0x6D6F7665u, 0x62672025u, 0x64000000u, 0x469C4000u, 0x469C4000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0x3F847AE1u, 0x47AE147Bu, 0xBF847AE1u, 0x47AE147Bu, 0xBFE69FBEu, 0x76C8B439u, 0x3FE69FBEu, 0x76C8B439u, 0x3F1A36E2u, 0xEB1C432Du, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FBCu, 0x80382FCCu, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FBCu, 0x46947000u, 0x00000000u };
 
 static uint8_t s_engineData[0x3E4] = {0}; static bool s_hasEngineData = false;
@@ -469,7 +471,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     int32_t flag = (int32_t)ctx->r6;
     if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
 
-    if (mq == 0x8033AF78u) {
+    if (g_isSm64 && mq == 0x8033AF78u) {
         if ((uint32_t)n64_mem_read32(rdram, 0x8038B8B8u) != 0x8037E2C4u) for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(rdram, 0x8038B8A4u + k*4u, s_engDataWords[k]);
         static bool s_loggedEng = false; if (!s_loggedEng) { s_loggedEng = true; LOGI("ENGINE .data restaurado: 0x8038B8B8=0x%08X", (uint32_t)n64_mem_read32(rdram, 0x8038B8B8u)); } 
     }
@@ -597,7 +599,7 @@ extern "C" void n64_log_jalr(uint32_t vram, int found) {
         if (s_missing.size() < 64 && s_missing.insert(vram).second) LOGE("LOOKUP sin funcion: 0x%08X (tid=%u)", vram, tl_threadId);
     }
     static int s_j = 0;
-    if (g_dmaCount.load() >= 22 && s_j < 20) { ++s_j;
+    if (g_isSm64 && g_dmaCount.load() >= 22 && s_j < 20) { ++s_j;
         if (vram == 0u) { for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(g_rdram, 0x8038B8A4u + k*4u, s_engDataWords[k]); } uint32_t spc = (uint32_t)n64_mem_read32(g_rdram, 0x8038BE28u); uint32_t scmd = (spc >= 0x80000400u && spc < 0x80800000u) ? (uint32_t)(uint8_t)n64_mem_read8(g_rdram, spc) : 0xFFu; LOGI("JALR #%d: target=0x%08X caller=0x%08X pc=0x%08X cmd=0x%02X", s_j, vram, g_lastFuncCall.load(), spc, scmd);
     }
 }
@@ -765,23 +767,16 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
     off_t size = AAsset_getLength(asset);
     const uint8_t* buf = (const uint8_t*)AAsset_getBuffer(asset);
     if (buf && size > 0x1000) {
-        uint32_t rawEp = readBE32(buf + 0x08);
-        g_entryPoint = rawEp;
-        for (size_t i = 0; i < 64 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
-            uint32_t insn = readBE32(buf + 0x1000 + i * 4);
-            if ((insn >> 26) == 3u) {
-                uint32_t target = (rawEp & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
-                if (target >= 0x80000400u && target < 0x80800000u) {
-                    g_entryPoint = target;
-                    LOGI("JAL de arranque detectado -> bootproc=0x%08X", target);
-                    break;
-                }
-            }
-        }
+        const uint32_t headerEntry = readBE32(buf + 0x08);
+        const int cic = n64boot::detectCic(buf, (size_t)size);
+        const uint32_t loadAddr = n64boot::loadAddress(headerEntry, cic);  // 6103 / 6106 cargan mas abajo
+        g_isSm64 = std::memcmp(buf + 0x3B, "NSM", 3) == 0;
+        LOGI("ROM %.4s: CIC %d, entrada de cabecera 0x%08X, carga en 0x%08X", (const char*)(buf + 0x3B), cic, headerEntry, loadAddr);
         n64_mmio_init(buf, (size_t)size, g_rdram);
-                        uint32_t rawEp2 = g_entryPoint;
+        // entry.s (inicio del codigo cargado) acaba saltando a bootproc con `jr` o `jal`
+        g_entryPoint = loadAddr;
         std::vector<uint32_t> regs(32, 0);
-        for (size_t i = 0; i < 32 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
+        for (size_t i = 0; i < 64 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
             uint32_t insn = readBE32(buf + 0x1000 + i * 4);
             uint32_t op = insn >> 26;
             uint32_t rs = (insn >> 21) & 0x1Fu;
@@ -791,19 +786,19 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             else if ((op == 0x08u || op == 0x09u) && rt > 0) regs.at(rt) = regs.at(rs) + (int32_t)(int16_t)imm;
             else if (op == 0x0Du && rt > 0) regs.at(rt) = regs.at(rs) | (uint32_t)imm;
             else if (op == 0x03u) {
-                uint32_t target = (rawEp2 & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+                uint32_t target = (loadAddr & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
                 if (target >= 0x80000400u && target < 0x80800000u) { g_entryPoint = target; LOGI("BOOTPROC (JAL) = 0x%08X", target); break; }
             } else if (op == 0u && (insn & 0x3Fu) == 0x08u) {
                 uint32_t target = regs.at(rs);
                 if (target >= 0x80000400u && target < 0x80800000u) { g_entryPoint = target; LOGI("BOOTPROC (JR r%u) = 0x%08X", rs, target); break; }
             }
         }
-        
+
                 // Escanear el cuerpo de bootproc (g_entryPoint) para extraer sus JAL y entrypoints de osCreateThread ($a2 = r6)
         g_bootCalls.clear();
         g_threadEntries.clear();
-        if (g_entryPoint >= 0x80000400u && g_entryPoint < 0x80800000u) {
-            size_t bpOff = 0x1000 + (size_t)(g_entryPoint - 0x80000400u);
+        if (g_entryPoint >= loadAddr && g_entryPoint - loadAddr < 0x100000u) {
+            size_t bpOff = 0x1000 + (size_t)(g_entryPoint - loadAddr);
             std::vector<uint32_t> bregs(32, 0);
             for (size_t k = 0; k < 80 && (bpOff + k * 4 + 4) <= (size_t)size; ++k) {
                 uint32_t insn = readBE32(buf + bpOff + k * 4);
@@ -824,10 +819,20 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                 } else if (insn == 0x03E00008u) break; // jr $ra
             }
         }
-        uint32_t off = (rawEp2 >= 0x80000000u && rawEp2 < 0x80800000u) ? (rawEp2 - 0x80000000u) : 0x400u;
+        const uint32_t off = loadAddr - 0x80000000u;
         // IPL3 solo copia 1 MiB desde ROM 0x1000
         size_t payload = std::min<size_t>(std::min<size_t>((size_t)(size - 0x1000), 0x100000), (8 * 1024 * 1024) - off);
         for (size_t i = 0; i < payload; ++i) g_rdram[(off + i) ^ 3u] = buf[0x1000 + i];
+        // Variables que IPL3 deja en la memoria baja y que libultra y los juegos consultan
+        auto setWord = [](uint32_t at, uint32_t value) {
+            for (uint32_t b = 0; b < 4; ++b) g_rdram[(at + b) ^ 3u] = (uint8_t)(value >> (24 - 8 * b));
+        };
+        const char country = (char)buf[0x3E];
+        const bool pal = std::strchr("DFIPSUXY", country) != nullptr && country != 0;
+        setWord(0x300u, country == 'B' ? 2u : pal ? 0u : 1u);  // osTvType: PAL 0, NTSC 1, MPAL 2
+        setWord(0x308u, 0xB0000000u);                          // osRomBase
+        setWord(0x30Cu, 0u);                                   // osResetType: encendido en frio
+        setWord(0x318u, 0x00800000u);                          // osMemSize: 8 MiB (con Expansion Pak)
         // entry.s (que no se ejecuta: se salta directo a bootproc) borra la BSS. Patron estandar de libultra:
         // lui t0,hi; lui t1,lenHi; addiu t0,t0,lo; ori t1,t1,lenLo
         const uint32_t e0 = readBE32(buf + 0x1000), e1 = readBE32(buf + 0x1004), e2 = readBE32(buf + 0x1008), e3 = readBE32(buf + 0x100C);
@@ -1227,8 +1232,15 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     const uint64_t t0 = perfNowNs();
     const uint32_t fbW = 320, fbH = 240;
     uint32_t orig = g_viOrigin.load() & 0x007FFFFFu;
+    // Si el RCP ha entregado un cuadro hace poco, el framebuffer en RDRAM no se ha dibujado (contiene restos):
+    // solo se muestra el de la CPU cuando el juego no usa el RCP
+    static uint32_t s_rcpFrames = 0;
+    static uint64_t s_rcpSeenNs = 0;
+    const uint32_t rcpFrames = rcp_hle_get_draw_calls();
+    if (rcpFrames != s_rcpFrames) { s_rcpFrames = rcpFrames; s_rcpSeenNs = t0; }
+    const bool rcpActive = s_rcpSeenNs != 0 && t0 - s_rcpSeenNs < 1000000000ull;
     bool hasPx = false;
-    if (orig + fbW * fbH * 2 <= 8 * 1024 * 1024) {
+    if (!rcpActive && orig + fbW * fbH * 2 <= 8 * 1024 * 1024) {
         const uint8_t* s = g_rdram + orig;
         for (uint32_t i = 0; i < fbW * fbH; ++i) {
             uint16_t p = ((uint16_t)s[i * 2] << 8) | s[i * 2 + 1];
@@ -1236,7 +1248,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
             e.rgbaBuffer[i] = 0xFF000000u | ((((p >> 1) & 31) * 255 / 31) << 16) | ((((p >> 6) & 31) * 255 / 31) << 8) | (((p >> 11) & 31) * 255 / 31);
         }
     }
-    if (!hasPx) {
+    if (!rcpActive && !hasPx) {
         uint32_t fill = std::min<uint32_t>(240, 20 + g_dmaCount.load() * 12 + ((frameIdx * 4) % 240) / 4);
         for (uint32_t y = 0; y < fbH; ++y)
             for (uint32_t x = 0; x < fbW; ++x)
@@ -1246,13 +1258,19 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     glViewport(0, 0, e.width, e.height); glClearColor(0.04f, 0.05f, 0.08f, 1.f); glClear(GL_COLOR_BUFFER_BIT);
     float asp = (float)e.width / e.height, tAsp = 4.f / 3.f;
     float sx = (asp > tAsp) ? (tAsp / asp) : 1.f, sy = (asp > tAsp) ? 1.f : (asp / tAsp);
+    if (rcpActive) {  // fondo negro en la zona de juego (4:3, igual que el viewport del RCP)
+        const int gw = (asp > tAsp) ? (int)(e.height * tAsp) : e.width, gh = (asp > tAsp) ? e.height : (int)(e.width / tAsp);
+        glEnable(GL_SCISSOR_TEST); glScissor((e.width - gw) / 2, (e.height - gh) / 2, gw, gh);
+        glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT); glDisable(GL_SCISSOR_TEST);
+    }
     glUseProgram(e.texProg); glBindVertexArray(e.vao); glBindTexture(GL_TEXTURE_2D, e.tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, e.rgbaBuffer.data());
+    if (!rcpActive) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, e.rgbaBuffer.data());
     const float q[] = { -sx,-sy,0,1, sx,-sy,1,1, -sx,sy,0,0, sx,sy,1,0 };
     GLuint vbo = 0; glGenBuffers(1, &vbo); glBindBuffer(GL_ARRAY_BUFFER, vbo); glBufferData(GL_ARRAY_BUFFER, sizeof(q), q, GL_STREAM_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void*)0);
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); glDeleteBuffers(1, &vbo);
+    if (!rcpActive) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDeleteBuffers(1, &vbo);
 
     const uint64_t t1 = perfNowNs();
     rcp_hle_render_gl(e.width, e.height);
@@ -1368,7 +1386,7 @@ extern "C" void android_main(struct android_app* state) {
             s_statusFrame = f;
             LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u",
                  g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(),
-                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load()); {
+                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load()); if (g_isSm64) {
             uint32_t p68=(uint32_t)n64_mem_read32(g_rdram,0x8033B068u), p6c=(uint32_t)n64_mem_read32(g_rdram,0x8033B06Cu);
             uint32_t g0=(uint32_t)n64_mem_read32(g_rdram,0x80207D50u), g1=(uint32_t)n64_mem_read32(g_rdram,0x80207D54u);
             uint32_t e0=(p6c>=0x80207D70u && p6c<0x80250000u)?(uint32_t)n64_mem_read32(g_rdram,p6c-0x10u):0u;

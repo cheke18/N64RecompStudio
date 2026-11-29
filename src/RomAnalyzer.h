@@ -13,6 +13,8 @@ struct RomHeader {
     std::string format; // "Big Endian (.z64)", "Little Endian (.n64)", "Byte-swapped (.v64)"
     uint64_t size;
     uint32_t entryPoint = 0x80000400;
+    int cic = 0;                          // chip de arranque (6101...7102); 0 = desconocido
+    uint32_t loadAddress = 0x80000400;    // direccion del segmento principal (6103 / 6106 la desplazan)
 };
 
 struct FunctionInfo {
