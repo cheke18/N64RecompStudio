@@ -23,12 +23,15 @@ struct FunctionInfo {
     uint32_t size;
 };
 
-// Seccion de codigo sin comprimir deducida de la ROM (la primera es el segmento principal)
+// Seccion de codigo deducida de la ROM (la primera es el segmento principal)
 struct CodeSection {
     uint32_t rom = 0, vram = 0, size = 0, textEnd = 0;  // textEnd: fin del codigo (vram)
     uint32_t votes = 0, secondVotes = 0;                // destinos JAL que apoyan la direccion elegida y la segunda
     bool fromLoadReference = false;                     // limites tomados de una referencia de carga del juego
     bool recompile = true;                              // false si se solapa en vram con otra seccion
+    // > 0: codigo extraido de un bloque comprimido; `rom` es su posicion en la imagen ampliada. Pueden compartir
+    // vram entre si: sus funciones llevan el sufijo _c<block> y el runtime elige segun lo cargado en RDRAM
+    uint32_t block = 0, packedRom = 0;
 };
 
 // Bloque comprimido cuyo contenido parece codigo (solo informativo)
@@ -73,6 +76,9 @@ public:
     // Establece los datos de la ROM cargada
     void setRomData(const std::vector<uint8_t>& romData) { romData_ = romData; }
     const std::vector<uint8_t>& getRomData() const { return romData_; }
+    // Imagen para recompilar: la ROM y, a continuacion, los bloques de codigo descomprimidos
+    const std::vector<uint8_t>& getRecompRom() const { return recompRom_.empty() ? romData_ : recompRom_; }
+    bool hasCompressedSections() const { return !recompRom_.empty(); }
     
     // Agrega un mensaje al log (thread-safe)
     void addLog(const std::string& message) {
@@ -83,6 +89,7 @@ public:
 
 private:
     void detectSections(const uint8_t* data, size_t size);
+    void addCompressedSections(const uint8_t* data, size_t size);
     uint32_t mainVram() const;
 
     std::vector<CodeSection> sections_;
@@ -91,6 +98,7 @@ private:
     RomHeader header_;
     std::vector<FunctionInfo> functions_;
     std::vector<uint8_t> romData_; // Almacena los datos de la ROM cargada
+    std::vector<uint8_t> recompRom_; // ROM + codigo descomprimido (vacio si no hay)
     std::string filePath_; // Ruta del archivo cargado
     std::vector<std::string> logs_; // Mensajes de log
     std::mutex logMutex_; // Protege logs_ contra acceso concurrente de hilos

@@ -120,8 +120,9 @@ namespace
         return block + "\n";
     }
 
-    // static_<seccion>_XXXXXXXX (destino fuera del subconjunto compilado) -> func_xxxxxxxx
-    void resolveStaticCalls(std::string& code, std::set<std::string>& referenced)
+    // static_<seccion>_XXXXXXXX (destino fuera del subconjunto compilado) -> func_xxxxxxxx, con el sufijo de la
+    // seccion si es un bloque comprimido (el destino esta en la misma seccion)
+    void resolveStaticCalls(std::string& code, std::set<std::string>& referenced, const std::string& suffix)
     {
         const std::regex staticName("static_[0-9]+_([0-9A-F]{8})");
         std::string out;
@@ -131,13 +132,13 @@ namespace
             std::string lower = (*it)[1].str();
             std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             out.append(last, (*it)[0].first);
-            out += "func_" + lower;
+            out += "func_" + lower + suffix;
             last = (*it)[0].second;
         }
         out.append(last, code.cend());
         code = std::move(out);
 
-        const std::regex call("(func_[0-9a-f]{8})\\(rdram, ctx\\)");
+        const std::regex call("(func_[0-9a-f]{8}(?:_c[0-9]+)?)\\(rdram, ctx\\)");
         for (std::sregex_iterator it(code.begin(), code.end(), call), stop; it != stop; ++it)
             referenced.insert((*it)[1].str());
     }
@@ -187,15 +188,24 @@ namespace
                                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
             if ((insn >> 26) != 0x03) continue;
             const uint32_t vram = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
-            const TomlEntry* callee = nullptr;
+            // El destino de la propia seccion; si no, todos los candidatos de otras (con dos o mas N64Recomp
+            // resuelve la llamada en ejecucion)
+            std::vector<const TomlEntry*> callees;
             for (const TomlEntry& c : all)
-                if (c.vram == vram && (!callee || c.sectionHeader == target.sectionHeader)) callee = &c;
-            if (!callee || !added.insert(vram).second) continue;
-            auto section = std::find_if(sections.begin(), sections.end(),
-                                        [&](const auto& s) { return s.first == callee->sectionHeader; });
-            if (section == sections.end()) section = sections.insert(sections.end(), { callee->sectionHeader, {} });
-            section->second.push_back(callee);
-            stubs.push_back(callee->name);
+            {
+                if (c.vram != vram) continue;
+                if (c.sectionHeader == target.sectionHeader) { callees.assign(1, &c); break; }
+                if (callees.size() < 2 && (callees.empty() || callees.back()->sectionHeader != c.sectionHeader)) callees.push_back(&c);
+            }
+            if (callees.empty() || !added.insert(vram).second) continue;
+            for (const TomlEntry* callee : callees)
+            {
+                auto section = std::find_if(sections.begin(), sections.end(),
+                                            [&](const auto& s) { return s.first == callee->sectionHeader; });
+                if (section == sections.end()) section = sections.insert(sections.end(), { callee->sectionHeader, {} });
+                section->second.push_back(callee);
+                stubs.push_back(callee->name);
+            }
         }
 
         std::ofstream symbols(dir / "symbols.toml", std::ios::trunc);
@@ -217,6 +227,12 @@ namespace
             for (const std::string& name : stubs) config << "\"" << name << "\", ";
             config << "]\n";
         }
+    }
+
+    // ROM que lee N64Recomp: con bloques comprimidos, la imagen ampliada
+    std::filesystem::path recompRomPath(const RomAnalyzer& analyzer, const std::filesystem::path& outDir)
+    {
+        return outDir / (analyzer.hasCompressedSections() ? "recomp_rom.z64" : "normalized.z64");
     }
 
     // Genera funcs_large.c con las funciones que la pasada principal omitio por tamano
@@ -264,14 +280,14 @@ namespace
         {
             const std::filesystem::path dir = workRoot / e.name;
             std::filesystem::create_directories(dir / "c", ec);
-            writeSubset(e, symbols, analyzer.getRomData(), outDir / "normalized.z64", dir);
+            writeSubset(e, symbols, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
             runHidden(exe, dir / "config.toml", dir, 200000);
 
             std::string body;
             for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
                 if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
             if (body.empty()) { failed.push_back(e.name); continue; }
-            resolveStaticCalls(body, referenced);
+            resolveStaticCalls(body, referenced, e.name.size() > 13 ? e.name.substr(13) : std::string());
             bodies += body + "\n";
             recovered.insert(e.name);
         }
@@ -339,6 +355,13 @@ bool RecompilerEngine::recompileRom(
         outFile.write(reinterpret_cast<const char*>(romData.data()), static_cast<std::streamsize>(romData.size()));
         outFile.close();
     }
+    if (analyzer.hasCompressedSections())
+    {
+        const auto& image = analyzer.getRecompRom();
+        std::ofstream outFile((absOutDir / "recomp_rom.z64").string(), std::ios::binary | std::ios::trunc);
+        outFile.write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
+        if (!outFile) { logs.push_back("ERROR: No se pudo escribir recomp_rom.z64"); return false; }
+    }
 
     logs.insert(logs.end(), analyzer.getDetectionLog().begin(), analyzer.getDetectionLog().end());
 
@@ -349,7 +372,7 @@ bool RecompilerEngine::recompileRom(
     }
 
     {
-        const std::string romFile = absOutDirStr + "/normalized.z64";
+        const std::string romFile = forwardSlashes(recompRomPath(analyzer, absOutDir));
         const std::string symbolsFile = absOutDirStr + "/symbols.toml";
 
         std::ofstream outFile((absOutDir / "config.toml").string(), std::ios::trunc);

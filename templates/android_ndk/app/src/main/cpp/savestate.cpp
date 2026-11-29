@@ -143,6 +143,17 @@ bool quiescent(uint8_t* rdram) {
     return any;
 }
 
+bool outranked(uint8_t* rdram) {
+    GameThread* self = t_self;
+    if (!self || !self->key) return false;  // el hilo de arranque no tiene estructura OSThread
+    auto priority = [rdram](uint32_t key) { return n64_mem_read32(rdram, (uint64_t)(0x80000000u + key + 4u)); };
+    const int32_t mine = priority(self->key);
+    std::lock_guard<std::mutex> lk(g_listMutex);
+    for (const GameThread* t : g_threads)
+        if (t != self && t->key && !t->finished && t->everBlocked && !t->blocked && priority(t->key) > mine) return true;
+    return false;
+}
+
 Result save(const std::string& path, const char gameId[4], const std::vector<Region>& regions, std::string& error) {
     Writer w;
     w.raw(kMagic, 8); w.u32(kVersion); w.raw(gameId, 4);

@@ -3,6 +3,8 @@ set(CMAKE_JOB_POOL_COMPILE compile)
 set(CMAKE_JOB_POOL_LINK link)
 set(ENV{CMAKE_BUILD_PARALLEL_LEVEL} "4")
 add_compile_options(-O1 -g0)
+# Los asserts del codigo recompilado (p. ej. NAN_CHECK) abortarian donde la consola sigue adelante
+add_compile_definitions(NDEBUG)
 cmake_minimum_required(VERSION 3.22.1)
 project(n64recomp_port C CXX)
 

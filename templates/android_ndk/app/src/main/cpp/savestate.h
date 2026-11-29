@@ -34,6 +34,9 @@ void waitLeave();
 // Todos los hilos del juego estan detenidos en una espera sin mensajes
 bool quiescent(uint8_t* rdram);
 
+// El hilo actual tiene por encima (OSThread.priority) algun hilo del juego que ahora mismo esta ejecutando
+bool outranked(uint8_t* rdram);
+
 Result save(const std::string& path, const char gameId[4], const std::vector<Region>& regions, std::string& error);
 Result load(const std::string& path, const char gameId[4], const std::vector<Region>& regions, std::string& error);
 

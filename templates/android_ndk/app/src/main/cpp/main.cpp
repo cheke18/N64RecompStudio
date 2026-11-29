@@ -16,6 +16,8 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 static std::atomic<uint32_t> g_lastThread5Fn{ 0 };
 static bool g_isSm64 = false;  // activa los apanios propios de Super Mario 64
 static const uint32_t s_engDataWords[] = { 0x00000000u, 0x00000000u, 0xFFFF0000u, 0x8038BDA0u, 0x00000000u, 0x8037E2C4u, 0x8037E388u, 0x8037E404u, 0x8037E47Cu, 0x8037E4FCu, 0x8037E580u, 0x8037E5B8u, 0x8037E620u, 0x8037E650u, 0x8037E6D4u, 0x8037E780u, 0x8037E7F8u, 0x8037E878u, 0x8037E8E8u, 0x8037E988u, 0x8037EA18u, 0x8037EA70u, 0x8037EA98u, 0x8037EB04u, 0x8037EB98u, 0x8037EBD4u, 0x8037EC14u, 0x8037EC54u, 0x8037ECA4u, 0x8037ECF8u, 0x8037ED48u, 0x8037EDF8u, 0x8037EE48u, 0x8037EEA8u, 0x8037EF00u, 0x8037EF70u, 0x8037F010u, 0x8037F130u, 0x8037F164u, 0x8037F214u, 0x8037F2A4u, 0x8037F45Cu, 0x8037F36Cu, 0x8037F67Cu, 0x8037F994u, 0x8037F790u, 0x80380014u, 0x8038007Cu, 0x803800BCu, 0x80380160u, 0x803801A0u, 0x8037FE94u, 0x8037FF14u, 0x80380274u, 0x8037F920u, 0x8038024Cu, 0x803801E0u, 0x8037FDE4u, 0x8037FE2Cu, 0x80380300u, 0x8038039Cu, 0x803803ECu, 0x8037FF94u, 0x8037FB18u, 0x8037FC38u, 0x80380434u, 0x00000000u, 0x803854CCu, 0x8038425Cu, 0x803841B8u, 0x80384224u, 0x8038438Cu, 0x80384450u, 0x803844C0u, 0x80384554u, 0x803845E8u, 0x80384634u, 0x80384188u, 0x803841A0u, 0x80384678u, 0x80384C5Cu, 0x803846D0u, 0x80384CF0u, 0x8038475Cu, 0x80384D70u, 0x80384E04u, 0x803849F8u, 0x80384854u, 0x80384928u, 0x80384AB4u, 0x80384B90u, 0x8038503Cu, 0x803850CCu, 0x80385084u, 0x80383F24u, 0x80383F94u, 0x80384164u, 0x80384F8Cu, 0x80385114u, 0x803851D0u, 0x80383EE4u, 0x80383E5Cu, 0x8038528Cu, 0x8038546Cu, 0x803842E4u, 0x803843E0u, 0x80384E9Cu, 0x80384F08u, 0x803840B4u, 0x803856A0u, 0x803853ACu, 0x8038401Cu, 0x80385700u, 0x8038531Cu, 0x8038575Cu, 0x8038586Cu, 0x803857A0u, 0x803857E4u, 0x80385A60u, 0x80385B4Cu, 0x80383EA0u, 0x803847D4u, 0x80385AF0u, 0x400921FBu, 0x54442D18u, 0x8037AC74u, 0x8037AD04u, 0x8037ADC0u, 0x8037AE5Cu, 0x8037AF18u, 0x3F6AAAABu, 0x3E2AAAABu, 0x3F155555u, 0x3F155555u, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3F2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3E2AAAABu, 0x3F155555u, 0x3F155555u, 0x3E2AAAABu, 0x3F6AAAABu, 0x00000000u, 0x8037E1D4u, 0x8037E1ECu, 0x8037E20Cu, 0x8037E228u, 0x8037E244u, 0x8037E25Cu, 0x8037E278u, 0x8037E290u, 0x80380478u, 0x80380490u, 0x803804A8u, 0x803804C0u, 0x803804D8u, 0x80380528u, 0x80380540u, 0x80380558u, 0x80380570u, 0x80380588u, 0x00000000u, 0x00000000u, 0x61726561u, 0x20202025u, 0x78000000u, 0x64672025u, 0x64000000u, 0x64772025u, 0x64000000u, 0x64722025u, 0x64000000u, 0x25640000u, 0x25640000u, 0x25640000u, 0x6C697374u, 0x616C2025u, 0x64000000u, 0x73746174u, 0x62672025u, 0x64000000u, 0x6D6F7665u, 0x62672025u, 0x64000000u, 0x469C4000u, 0x469C4000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0xC62BE000u, 0x3F847AE1u, 0x47AE147Bu, 0xBF847AE1u, 0x47AE147Bu, 0xBFE69FBEu, 0x76C8B439u, 0x3FE69FBEu, 0x76C8B439u, 0x3F1A36E2u, 0xEB1C432Du, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FBCu, 0x80382FCCu, 0x80382FBCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FCCu, 0x80382FBCu, 0x80382FBCu, 0x46947000u, 0x00000000u };
@@ -48,6 +50,7 @@ static uint32_t getN64TickCount() {
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "N64RecompPort", __VA_ARGS__)
 
 alignas(4096) static uint8_t g_rdram[16 * 1024 * 1024];
+extern "C" uint8_t* n64_rdram_base = g_rdram;  // func_table.c distingue overlays por su codigo en RDRAM
 static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_addr_buf;
 
 static uint32_t g_entryPoint = 0x80000400u;
@@ -64,7 +67,17 @@ static std::atomic<uint32_t> g_mmioOps{ 0 };
 static std::atomic<uint32_t> g_lastMmioRead{ 0 };
 static std::atomic<uint32_t> g_lastMmioWrite{ 0 };
 extern "C" std::atomic<uint32_t> g_lastFuncCall{ 0 };
+// Segundo plano (app oculta o sin foco): ningun hilo hace trabajo hasta que vuelve
+static std::atomic<bool> g_background{ false };
+static std::mutex g_backgroundMutex;
+static std::condition_variable g_backgroundCv;
+static void waitWhileBackground() {
+    std::unique_lock<std::mutex> lk(g_backgroundMutex);
+    g_backgroundCv.wait(lk, [] { return !g_background.load(); });
+}
 extern "C" void n64_trace_func(uint32_t vram) {  // se llama en cada funcion recompilada: sin barreras de memoria
+    // Detiene tambien a los hilos del juego que dan vueltas sin esperar ningun mensaje
+    if (__builtin_expect(g_background.load(std::memory_order_relaxed), 0)) waitWhileBackground();
     g_lastFuncCall.store(vram, std::memory_order_relaxed); if (tl_threadId == 5) g_lastThread5Fn.store(vram, std::memory_order_relaxed);
 }
 
@@ -490,6 +503,14 @@ extern "C" void n64_on_os_vi_set_event(uint8_t* rdram, recomp_context* ctx) {  /
     updateNativeEventsLocked();
 }
 
+// En la consola solo corre un hilo a la vez y manda la prioridad: quien despierta deja que antes lleguen a su
+// siguiente espera los hilos mas prioritarios que esten ejecutando (p. ej. el planificador antes que el audio).
+// El plazo evita bloqueos si uno de ellos no vuelve a esperar. Se llama con g_mqMutex tomado
+static void yieldToHigherPriority(uint8_t* rdram, std::unique_lock<std::mutex>& lk) {
+    const uint64_t limit = perfNowNs() + 4000000ull;
+    while (savestate::outranked(rdram) && perfNowNs() < limit) g_mqCv.wait_for(lk, std::chrono::microseconds(200));
+}
+
 extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     uint32_t mq = (uint32_t)ctx->r4;
     uint32_t msgOutPtr = (uint32_t)ctx->r5;
@@ -536,6 +557,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)((first + 1) % msgCount));
             n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount - 1));
             if (flag == 1) { QueueHistory& h = g_queueHistory[mq]; h.tick = g_vblankTick; h.periodic = h.pulsed; }
+            if (waitMark.on) yieldToHigherPriority(rdram, lk);
             ctx->r2 = 0;
             return;
         }
@@ -552,8 +574,11 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         if (paused) start = perfNowNs();  // la pausa no cuenta para el plazo
         const uint64_t waited = perfNowNs() - start;
         if (waited >= 5000000000ull) break;
+        const bool firstWait = !waitMark.on;
         savestate::waitEnter(mq, msgOutPtr, paused); waitMark.on = true;
-        g_mqCv.wait_for(lk, std::chrono::milliseconds(4));  // el plazo cubre escrituras que no pasan por send
+        if (firstWait) g_mqCv.notify_all();
+        if (g_background.load()) g_mqCv.wait(lk, [] { return !g_background.load(); });
+        else g_mqCv.wait_for(lk, std::chrono::milliseconds(4));  // el plazo cubre escrituras que no pasan por send
     }
     ctx->r2 = -1;
 }
@@ -575,11 +600,78 @@ static void pulseOsEventQueues(uint8_t* rdram, bool vblank) {
 
 static void flushSaves();
 
+// ---- Temporizadores (osSetTimer) -------------------------------------------------------------
+// La interrupcion de comparacion de la CPU no existe: el exportador engancha osSetTimer y un hilo entrega el
+// mensaje a su hora. El tiempo del juego no avanza en pausa. Protegido por g_timerMutex (se toma antes que g_mqMutex)
+struct GuestTimer { uint32_t addr, mq, msg, unused; uint64_t due, interval; };  // due e interval en ns de juego
+static std::mutex g_timerMutex;
+static std::condition_variable g_timerCv;
+static std::vector<GuestTimer> g_timers;
+static uint64_t g_gameTimeNs = 0;
+static uint64_t cyclesToNs(uint64_t cycles) { return cycles > (1ull << 50) ? (1ull << 55) : cycles * 64u / 3u; }  // 46,875 MHz
+
+static void timerThreadMain() {
+    auto last = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lk(g_timerMutex);
+    for (;;) {
+        if (g_timers.empty()) g_timerCv.wait(lk, [] { return !g_timers.empty(); });
+        else g_timerCv.wait_for(lk, std::chrono::milliseconds(2));
+        if (g_background.load()) { lk.unlock(); waitWhileBackground(); lk.lock(); last = std::chrono::steady_clock::now(); }
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t elapsed = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count();
+        last = now;
+        if (g_emuPaused.load()) continue;
+        g_gameTimeNs += std::min<uint64_t>(elapsed, 20000000ull);
+        bool sent = false;
+        for (size_t i = 0; i < g_timers.size();) {
+            GuestTimer& t = g_timers[i];
+            // Mientras esta armado, el enlace `next` de su OSTimer apunta a si mismo; osStopTimer lo pone a cero
+            const bool armed = (uint32_t)n64_mem_read32(g_rdram, t.addr) == t.addr;
+            if (armed && g_gameTimeNs < t.due) { ++i; continue; }
+            if (armed) {
+                std::lock_guard<std::mutex> queues(g_mqMutex);
+                sent = postEventLocked(g_rdram, { t.mq, t.msg }) || sent;
+            }
+            if (armed && t.interval) { t.due = std::max(t.due + t.interval, g_gameTimeNs); ++i; continue; }
+            if (armed) { n64_mem_write32(g_rdram, t.addr, 0); n64_mem_write32(g_rdram, t.addr + 4u, 0); }
+            g_timers.erase(g_timers.begin() + (std::ptrdiff_t)i);
+        }
+        if (sent) g_mqCv.notify_all();
+    }
+}
+
+extern "C" void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx) {  // (OSTimer*, countdown, interval, cola, mensaje)
+    const uint32_t timer = (uint32_t)ctx->r4;
+    if (timer < 0x80000400u || timer >= 0x807FFFE0u) { ctx->r2 = -1; return; }
+    auto arg = [&](uint32_t at) { return (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + at)); };
+    const uint64_t countdown = ((uint64_t)(uint32_t)ctx->r6 << 32) | (uint32_t)ctx->r7;
+    const uint64_t interval = ((uint64_t)arg(0x10) << 32) | arg(0x14);
+    const uint32_t mq = arg(0x18), msg = arg(0x1C);
+    {
+        std::lock_guard<std::mutex> lk(g_timerMutex);
+        for (size_t i = 0; i < g_timers.size();) if (g_timers[i].addr == timer) g_timers.erase(g_timers.begin() + (std::ptrdiff_t)i); else ++i;
+        // Los campos de la estructura, como los deja libultra
+        n64_mem_write32(rdram, timer, timer); n64_mem_write32(rdram, timer + 4u, timer);
+        n64_mem_write32(rdram, timer + 8u, (uint32_t)(interval >> 32)); n64_mem_write32(rdram, timer + 12u, (uint32_t)interval);
+        n64_mem_write32(rdram, timer + 16u, (uint32_t)(countdown >> 32)); n64_mem_write32(rdram, timer + 20u, (uint32_t)countdown);
+        n64_mem_write32(rdram, timer + 24u, mq); n64_mem_write32(rdram, timer + 28u, msg);
+        if (g_timers.size() < 64)
+            g_timers.push_back({ timer, mq, msg, 0, g_gameTimeNs + cyclesToNs(countdown ? countdown : interval), cyclesToNs(interval) });
+    }
+    g_timerCv.notify_all();
+    ctx->r2 = 0;
+}
+
 // Reloj de VBlank independiente del dibujado: 60 Hz sobre un calendario fijo
 static void vblankThreadMain() {
     const std::chrono::nanoseconds period(16666667);
     auto next = std::chrono::steady_clock::now();
     for (;;) {
+        if (g_background.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));  // los hilos del juego acaban lo que tenian
+            flushSaves();
+            waitWhileBackground();
+        }
         next += period;
         const auto now = std::chrono::steady_clock::now();
         if (next + period * 4 < now) next = now;  // tras una pausa larga no soltar una rafaga
@@ -647,7 +739,11 @@ void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx) {
     if (++s_miss <= 25) LOGI("LOOKUP_FUNC fallback #%d -> r2=1 (t5Fn=0x%08X)", s_miss, g_lastThread5Fn.load());
     ctx->r2 = 1;
 }
-    void pause_self(uint8_t* r) { (void)r; std::this_thread::sleep_for(std::chrono::milliseconds(16)); }
+    void pause_self(uint8_t* r) {
+        (void)r;
+        if (g_background.load()) waitWhileBackground();
+        else std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
 }
 
 static uint32_t readBE32(const uint8_t* p) {
@@ -1357,7 +1453,7 @@ static void logPerf() {
 }
 
 // ---- Pausa, estados guardados y menu lateral -------------------------------------------------
-static bool g_appPaused = false;  // la app esta en segundo plano
+static bool g_activityResumed = true, g_hasFocus = true;  // ciclo de vida de la actividad
 static struct android_app* g_androidApp = nullptr;
 static uint16_t g_keyBits = 0, g_axisBits = 0;  // mando fisico: botones por teclas y por ejes (hilo de render)
 
@@ -1369,20 +1465,26 @@ static void releaseControllers() {
     g_padDirty = true;
 }
 
-static void updateAudioPause() { audio_out_set_paused(g_appPaused || g_emuPaused.load()); }
-
-static void setEmulationPaused(bool paused) {
-    if (g_emuPaused.load() == paused) return;
+// La emulacion se detiene con el menu abierto o en segundo plano; el audio la acompana
+static void updatePause() {
+    const bool background = !g_activityResumed || !g_hasFocus;
+    const bool paused = background || menu_is_open();
+    const bool wasBackground = g_background.load(), wasPaused = g_emuPaused.load();
+    if (background == wasBackground && paused == wasPaused) return;
     {
         std::lock_guard<std::mutex> lk(g_mqMutex);
+        std::lock_guard<std::mutex> gate(g_backgroundMutex);
         if (!paused) refreshQueueClockLocked();
-        g_stepVblanks = 0;
+        if (paused != wasPaused) g_stepVblanks = 0;
         g_emuPaused = paused;
+        g_background = background;
     }
     g_mqCv.notify_all();
-    updateAudioPause();
+    g_backgroundCv.notify_all();
+    if (paused != wasPaused || background != wasBackground) audio_out_set_paused(paused);
     if (paused) flushSaves();
-    LOGI("Emulacion %s", paused ? "en pausa" : "reanudada");
+    if (background != wasBackground) LOGI("App en %s", background ? "segundo plano: juego y audio detenidos" : "primer plano");
+    if (paused != wasPaused) LOGI("Emulacion %s", paused ? "en pausa" : "reanudada");
 }
 
 // Estado de la consola que no esta en la RDRAM
@@ -1391,6 +1493,8 @@ struct HostState {
     uint32_t viRetrace, nativeEvents, miIntr, miMask, viOrigin, viWidth, piDram, piCart, siDram, tlbUsed;
     uint8_t pif[64];
     uint32_t dmem[1024];
+    uint32_t timerCount, unused;
+    GuestTimer timers[64];  // due = tiempo que faltaba al guardar
 };
 static HostState g_hostState;
 
@@ -1402,6 +1506,12 @@ static void captureHostState() {
     h.piDram = g_piDramAddr; h.piCart = g_piCartAddr; h.siDram = g_siDramAddr; h.tlbUsed = g_n64TlbUsed;
     std::memcpy(h.pif, g_pifRam, sizeof(h.pif));
     for (uint32_t i = 0; i < 1024; ++i) h.dmem[i] = rcp_hle_read_dmem(i * 4u);
+    h.timerCount = (uint32_t)std::min<size_t>(g_timers.size(), 64);
+    std::memset(h.timers, 0, sizeof(h.timers));
+    for (uint32_t i = 0; i < h.timerCount; ++i) {
+        h.timers[i] = g_timers[i];
+        h.timers[i].due = g_timers[i].due > g_gameTimeNs ? g_timers[i].due - g_gameTimeNs : 0;
+    }
 }
 
 static void applyHostState() {
@@ -1412,6 +1522,8 @@ static void applyHostState() {
     g_piDramAddr = h.piDram; g_piCartAddr = h.piCart; g_siDramAddr = h.siDram; g_n64TlbUsed = h.tlbUsed;
     std::memcpy(g_pifRam, h.pif, sizeof(h.pif));
     for (uint32_t i = 0; i < 1024; ++i) rcp_hle_write_dmem(i * 4u, h.dmem[i]);
+    g_timers.assign(h.timers, h.timers + std::min<uint32_t>(h.timerCount, 64));
+    for (GuestTimer& t : g_timers) t.due += g_gameTimeNs;
 }
 
 static std::vector<savestate::Region> stateRegions() {
@@ -1455,6 +1567,7 @@ static void stateTick() {
     savestate::Result result = savestate::Result::Retry;
     std::string error = "el juego está ocupado";
     {
+        std::lock_guard<std::mutex> timers(g_timerMutex);  // antes que g_mqMutex, como el hilo de temporizadores
         std::lock_guard<std::mutex> lk(g_mqMutex);
         if (savestate::quiescent(g_rdram)) {
             std::lock_guard<std::mutex> saves(g_saveMutex);
@@ -1522,8 +1635,8 @@ static void restartApp() {
 static void applyMenu(MenuAction action) {
     switch (action) {
         case MenuAction::None: return;
-        case MenuAction::Opened: setEmulationPaused(true); releaseControllers(); refreshSlotInfo(); break;
-        case MenuAction::Closed: g_stateOp = {}; releaseControllers(); setEmulationPaused(false); break;
+        case MenuAction::Opened: updatePause(); releaseControllers(); refreshSlotInfo(); break;
+        case MenuAction::Closed: g_stateOp = {}; releaseControllers(); updatePause(); break;
         case MenuAction::SettingsChanged: applySettings(); break;
         case MenuAction::SaveState: if (!g_stateOp.active) startStateOp(false); break;
         case MenuAction::LoadState: if (!g_stateOp.active) startStateOp(true); break;
@@ -1706,9 +1819,14 @@ static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
 static void handleCmd(struct android_app* app, int32_t cmd) {
     if (cmd == APP_CMD_INIT_WINDOW && app->window) initEgl(app->window, g_egl);
     else if (cmd == APP_CMD_TERM_WINDOW) destroyEgl(g_egl);
-    else if (cmd == APP_CMD_PAUSE) { flushSaves(); g_appPaused = true; updateAudioPause(); }
-    else if (cmd == APP_CMD_RESUME) { g_appPaused = false; updateAudioPause(); }
-    else if (cmd == APP_CMD_LOST_FOCUS) { releaseControllers(); menu_pointer_cancel(); }  // no dejar botones pulsados
+    else if (cmd == APP_CMD_PAUSE) { g_activityResumed = false; updatePause(); flushSaves(); }
+    else if (cmd == APP_CMD_RESUME) { g_activityResumed = true; updatePause(); }
+    else if (cmd == APP_CMD_GAINED_FOCUS) { g_hasFocus = true; updatePause(); g_padDirty = true; }
+    else if (cmd == APP_CMD_LOST_FOCUS) {
+        g_hasFocus = false;
+        releaseControllers(); menu_pointer_cancel();  // no dejar botones pulsados
+        updatePause();
+    }
 }
 
 extern "C" void android_main(struct android_app* state) {
@@ -1722,12 +1840,15 @@ extern "C" void android_main(struct android_app* state) {
     applySettings();
     std::thread(cpuThreadMain).detach();
     static std::once_flag s_vblankOnce;
-    std::call_once(s_vblankOnce, [] { std::thread(vblankThreadMain).detach(); });
+    std::call_once(s_vblankOnce, [] { std::thread(vblankThreadMain).detach(); std::thread(timerThreadMain).detach(); });
     uint32_t f = 0, frameSeq = 0;
     uint64_t lastDraw = 0;
     while (state && !state->destroyRequested) {
         int ev = 0; struct android_poll_source* src = nullptr;
-        while (ALooper_pollOnce(0, nullptr, &ev, (void**)&src) >= 0) { if (src) src->process(state, src); if (state->destroyRequested) break; }
+        // En segundo plano se bloquea hasta el siguiente evento de Android: ni dibuja ni consulta
+        while (ALooper_pollOnce(g_background.load() ? -1 : 0, nullptr, &ev, (void**)&src) >= 0) { if (src) src->process(state, src); if (state->destroyRequested) break; }
+        if (state->destroyRequested) break;
+        if (g_background.load()) continue;
         static uint32_t s_statusFrame = 0;
         if (f % 120 == 1 && s_statusFrame != f) {
             s_statusFrame = f;

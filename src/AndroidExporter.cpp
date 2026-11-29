@@ -11,6 +11,7 @@
 #include <cctype>
 #include <string>
 #include <regex>
+#include <map>
 #include <vector>
 
 namespace
@@ -124,7 +125,8 @@ namespace
     // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
     const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom)
     {
-        if (fname.size() < 13) return nullptr;
+        // Las funciones de bloques comprimidos (sufijo _cN) son del juego, nunca de libultra
+        if (fname.size() < 13 || (fname.rfind("func_", 0) == 0 && fname.size() != 13)) return nullptr;
         const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + fname.size() - 8, nullptr, 16));
         size_t start = 0;
         for (const RomSection& s : sections)
@@ -159,6 +161,40 @@ namespace
         if (loops) return "n64_os_unmap_tlb_all";
         if (indexFromA0 && !pageMask) return "n64_os_unmap_tlb";
         return nullptr;  // p. ej. osMapTLBRdb: solo depuracion
+    }
+
+    // Huella de cada funcion para distinguir overlays: FNV-1a de sus instrucciones (de 64 repartidas si es mayor)
+    struct FunctionSignature { uint32_t words = 0, hash = 0; };
+
+    std::map<std::string, FunctionSignature> readSignatures(const std::filesystem::path& symbols, const std::vector<uint8_t>& rom)
+    {
+        std::map<std::string, FunctionSignature> out;
+        std::ifstream in(symbols);
+        std::string line;
+        uint32_t sectionRom = 0, sectionVram = 0;
+        const std::regex function(R"(name = \"(\w+)\", vram = 0x([0-9a-fA-F]+), size = 0x([0-9a-fA-F]+))");
+        while (std::getline(in, line))
+        {
+            if (line.rfind("rom = ", 0) == 0) sectionRom = static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16));
+            else if (line.rfind("vram = ", 0) == 0) sectionVram = static_cast<uint32_t>(std::strtoul(line.c_str() + 7, nullptr, 16));
+            std::smatch m;
+            if (!std::regex_search(line, m, function)) continue;
+            const uint32_t vram = static_cast<uint32_t>(std::stoul(m[2].str(), nullptr, 16));
+            const uint32_t words = static_cast<uint32_t>(std::stoul(m[3].str(), nullptr, 16)) / 4u;
+            const size_t start = static_cast<size_t>(sectionRom) + (vram - sectionVram);
+            if (!words || start + words * 4ull > rom.size()) continue;
+            uint32_t hash = 2166136261u;
+            const uint32_t samples = (std::min)(words, 64u);
+            for (uint32_t s = 0; s < samples; ++s)
+            {
+                const size_t at = start + static_cast<size_t>(static_cast<uint64_t>(words) * s / samples) * 4u;
+                const uint32_t w = (static_cast<uint32_t>(rom[at]) << 24) | (static_cast<uint32_t>(rom[at + 1]) << 16) |
+                                   (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
+                hash = (hash ^ w) * 16777619u;
+            }
+            out[m[1].str()] = { words, hash };
+        }
+        return out;
     }
 
     // Reconoce por su codigo (libultra compilada con IDO) las dos funciones que registran colas de eventos
@@ -520,6 +556,8 @@ copiedCount++;
                     size_t bodyStart = fullC.find('{', pos);
                     size_t bodyEnd = fullC.find("\n;}", bodyStart);
                     if (bodyStart == std::string::npos || bodyEnd == std::string::npos) break;
+                    // Bloques comprimidos (func_XXXXXXXX_cN): son codigo del juego, sin ganchos de libultra
+                    if (pos + 30 < fullC.size() && fullC[pos + 30] == '_') { pos = bodyEnd + 3; continue; }
                     std::string body = fullC.substr(bodyStart, bodyEnd - bodyStart);
 
                     // Mando (libultra): se sustituyen por la lectura tactil de main.cpp
@@ -625,6 +663,23 @@ copiedCount++;
                         bodyEnd += hook.size();
                         modifiedOs = true;
                     }
+                    // osSetTimer: borra los enlaces del OSTimer y copia sus argumentos (los dos ultimos de la pila).
+                    // No hay interrupcion de comparacion: el runtime lleva los temporizadores
+                    if (body.find("addiu       $sp, $sp, -0x20") != std::string::npos &&
+                        body.find("sw          $a2, 0x28($sp)") != std::string::npos &&
+                        body.find("sw          $a3, 0x2C($sp)") != std::string::npos &&
+                        std::regex_search(body, std::regex(R"(sw\s+\$zero, 0x0\(\$t\d\))")) &&
+                        std::regex_search(body, std::regex(R"(sw\s+\$zero, 0x4\(\$t\d\))")) &&
+                        std::regex_search(body, std::regex(R"(lw\s+\$t\d, 0x3C\(\$sp\))")) &&
+                        std::regex_search(body, std::regex(R"(sw\s+\$t\d, 0x18\(\$t\d\))")) &&
+                        std::regex_search(body, std::regex(R"(sw\s+\$t\d, 0x1C\(\$t\d\))")) &&
+                        body.find("n64_os_set_timer") == std::string::npos)
+                    {
+                        const std::string hook = "\n    n64_os_set_timer(rdram, ctx); return;";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
                     // osSetEventMesg / osViSetEvent: el runtime necesita saber a que cola avisar en cada
                     // interrupcion. La funcion original sigue ejecutandose.
                     if (const char* hookName = libultraEventHook(body))
@@ -671,7 +726,10 @@ copiedCount++;
         }
 
         const std::vector<RomSection> romSections = readRomSections(std::filesystem::path(recompOutputDir) / "symbols.toml");
-        std::ifstream romIn(std::filesystem::path(recompOutputDir) / "normalized.z64", std::ios::binary);
+        // Con bloques comprimidos las secciones apuntan a la imagen ampliada
+        std::filesystem::path romImage = std::filesystem::path(recompOutputDir) / "recomp_rom.z64";
+        if (!std::filesystem::exists(romImage, ec)) romImage = std::filesystem::path(recompOutputDir) / "normalized.z64";
+        std::ifstream romIn(romImage, std::ios::binary);
         const std::vector<uint8_t> romBytes((std::istreambuf_iterator<char>(romIn)), std::istreambuf_iterator<char>());
         // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones de hardware reconocidas
         auto stubBody = [&](const std::string& fname) -> std::string {
@@ -767,7 +825,9 @@ copiedCount++;
                 }
             }
         }
-        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::sort(entries.begin(), entries.end());
+        const std::map<std::string, FunctionSignature> signatures = readSignatures(
+            std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes);
 
         std::ofstream tblOut(recompDir / "func_table.c", std::ios::trunc);
         if (tblOut.is_open())
@@ -778,22 +838,59 @@ copiedCount++;
                 tblOut << "extern void " << kv.second << "(uint8_t* rdram, recomp_context* ctx);\n";
             }
             tblOut << "\ntypedef struct { uint32_t vram; recomp_func_t* fn; } FuncEntry;\n";
+            // fn = 0: varias funciones comparten la direccion; se busca en kOverlays
+            std::vector<size_t> shared;  // indices de `entries` que comparten direccion
             tblOut << "static const FuncEntry kFuncTable[] = {\n";
-            for (const auto& kv : entries)
+            for (size_t i = 0; i < entries.size();)
             {
-                tblOut << "    { 0x" << std::hex << kv.first << "u, " << kv.second << " },\n";
+                size_t end = i + 1;
+                while (end < entries.size() && entries[end].first == entries[i].first) ++end;
+                tblOut << "    { 0x" << std::hex << entries[i].first << "u, " << (end - i == 1 ? entries[i].second : std::string("0")) << " },\n";
+                if (end - i > 1) for (size_t k = i; k < end; ++k) shared.push_back(k);
+                i = end;
             }
             tblOut << "};\n\n";
-            tblOut << "static void missing_lookup(uint8_t* r, recomp_context* c) { (void)r; (void)c; }\nrecomp_func_t* get_function(int32_t vram) {\n";
+            tblOut << "static void missing_lookup(uint8_t* r, recomp_context* c) { (void)r; (void)c; }\n";
+            if (!shared.empty())
+            {
+                tblOut << "// Overlays que comparten VRAM: se elige la funcion cuyas instrucciones estan en RDRAM\n";
+                tblOut << "extern uint8_t* n64_rdram_base;\n";
+                tblOut << "typedef struct { uint32_t vram, words, signature; recomp_func_t* fn; } OverlayEntry;\n";
+                tblOut << "static const OverlayEntry kOverlays[] = {\n";
+                for (size_t k : shared)
+                {
+                    const auto found = signatures.find(entries[k].second);
+                    const FunctionSignature s = found != signatures.end() ? found->second : FunctionSignature{};
+                    tblOut << "    { 0x" << std::hex << entries[k].first << "u, 0x" << s.words << "u, 0x" << s.hash << "u, " << entries[k].second << " },\n";
+                }
+                tblOut << "};\n";
+                tblOut << "static recomp_func_t* overlay_lookup(uint32_t vram) {\n"
+                          "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + (vram & 0x007FFFFFu));\n"
+                          "    const size_t count = sizeof(kOverlays) / sizeof(kOverlays[0]);\n"
+                          "    size_t lo = 0, hi = count;  // primer candidato de la direccion (tabla ordenada)\n"
+                          "    while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (kOverlays[mid].vram < vram) lo = mid + 1; else hi = mid; }\n"
+                          "    for (size_t i = lo; i < count && kOverlays[i].vram == vram; ++i) {\n"
+                          "        const OverlayEntry* e = &kOverlays[i];\n"
+                          "        if (!e->words || (vram & 0x007FFFFFu) + e->words * 4u > 0x00800000u) continue;\n"
+                          "        const uint32_t samples = e->words < 64u ? e->words : 64u;\n"
+                          "        uint32_t hash = 2166136261u;\n"
+                          "        for (uint32_t s = 0; s < samples; ++s) hash = (hash ^ code[(uint64_t)e->words * s / samples]) * 16777619u;\n"
+                          "        if (hash == e->signature) return e->fn;\n"
+                          "    }\n"
+                          "    return missing_lookup;  // ningun overlay con esa direccion esta cargado\n"
+                          "}\n";
+            }
+            tblOut << "\nrecomp_func_t* get_function(int32_t vram) {\n";
             tblOut << "    uint32_t target = (uint32_t)vram;\n";
             tblOut << "    size_t lo = 0, hi = sizeof(kFuncTable) / sizeof(kFuncTable[0]);\n";
             tblOut << "    while (lo < hi) {\n";
             tblOut << "        size_t mid = lo + (hi - lo) / 2;\n";
-            tblOut << "        if (kFuncTable[mid].vram == target) return kFuncTable[mid].fn;\n";
+            if (shared.empty()) tblOut << "        if (kFuncTable[mid].vram == target) return kFuncTable[mid].fn;\n";
+            else tblOut << "        if (kFuncTable[mid].vram == target) return kFuncTable[mid].fn ? kFuncTable[mid].fn : overlay_lookup(target);\n";
             tblOut << "        if (kFuncTable[mid].vram < target) lo = mid + 1;\n";
             tblOut << "        else hi = mid;\n";
             tblOut << "    }\n";
-            tblOut << "    void missing_lookup(uint8_t* r, recomp_context* c); return missing_lookup;\n";
+            tblOut << "    return missing_lookup;\n";
             tblOut << "}\n";
             logs.push_back("Tabla de funciones VRAM generada: " + std::to_string(entries.size()) + " entradas.");
         }
