@@ -447,6 +447,12 @@ copiedCount++;
                              body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
                              body.find("sw          $a3, 0x34($sp)") != std::string::npos &&
                              body.find("break       7") == std::string::npos &&
+                             // osPiStartDma arma el OSIoMesg: tipo 0xB/0xC (DMA lectura/escritura) y argumentos 5..7 desde la pila.
+                             // Sin esto la firma coincidia con decenas de funciones del juego y las anulaba.
+                             body.find("$zero, 0xB\n") != std::string::npos &&
+                             body.find("$zero, 0xC\n") != std::string::npos &&
+                             body.find("0x38($sp)") != std::string::npos &&
+                             body.find("0x40($sp)") != std::string::npos &&
                              body.find("n64_os_pi_start_dma") == std::string::npos)
                     {
                         std::string hook = "\n    n64_os_pi_start_dma(rdram, ctx); return;";
@@ -499,11 +505,12 @@ copiedCount++;
                         bodyEnd += hook.size();
                         modifiedOs = true;
                     }
+                    // send_display_list: spTask->state = 0 y envia MESG_START_GFX_SPTASK (0x67)
                     if (body.find("(0X48)), (0)") != std::string::npos &&
-                        true &&
+                        body.find("addiu       $a1, $zero, 0x67") != std::string::npos &&
                         body.find("n64_os_sp_task_start_go") == std::string::npos)
                     {
-                        std::string hook = "\n    if (ctx->r4 >= 0x80000400u && ctx->r4 < 0x80800000u) n64_os_sp_task_start_go(rdram, ctx);";
+                        std::string hook = "\n    n64_os_sp_task_start_go(rdram, ctx);";
                         fullC.insert(bodyStart + 1, hook);
                         bodyEnd += hook.size();
                         modifiedOs = true;
@@ -582,7 +589,7 @@ copiedCount++;
                                 continue;
                             }
                         }
-                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; }\n";
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ctx->r2 = 0; }\n";
                         stubCount++;
                     }
                 }
@@ -615,7 +622,7 @@ copiedCount++;
                                 continue;
                             }
                         }
-                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; }\n";
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ctx->r2 = 0; }\n";
                         stubCount++;
                     }
                 }

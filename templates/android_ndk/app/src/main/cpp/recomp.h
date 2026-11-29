@@ -465,9 +465,12 @@ recomp_func_t* get_function(int32_t vram);
 
 void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx);
 void n64_log_jalr(uint32_t vram, int found);
+void n64_goddard_stub(uint8_t* rdram, recomp_context* ctx);
 static inline recomp_func_t* n64_lookup_safe(int32_t vram) {
     recomp_func_t* fn = get_function(vram);
     n64_log_jalr((uint32_t)vram, fn != 0);
+    /* goddard (cabeza de Mario, SM64) no esta recompilado */
+    if ((uint32_t)vram >= 0x8016F000u && (uint32_t)vram < 0x801C0000u && fn == get_function(0)) return n64_goddard_stub;
     return fn ? fn : n64_missing_func_stub;
 }
 #define LOOKUP_FUNC(val) n64_lookup_safe((int32_t)(val))

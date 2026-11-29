@@ -5,6 +5,8 @@
 #include <iomanip>
 #include <sstream>
 #include <set>
+#include <map>
+#include <iterator>
 #include <algorithm>
 
 RomAnalyzer::RomAnalyzer() {}
@@ -215,6 +217,157 @@ bool RomAnalyzer::loadRom(const std::string& filePath)
     return true;
 }
 
+namespace
+{
+    // Segunda pasada: funciones que la deteccion por prologo/primer `jr ra` pierde:
+    //  - destinos de JAL descartados porque tienen retornos tempranos;
+    //  - funciones (hoja o no) que solo se alcanzan a traves de tablas de punteros.
+    struct CodeRange { uint32_t vramStart; uint32_t textEnd; size_t romStart; };
+    // Limites de .text especificos de SM64 US
+    const CodeRange kSm64Main{ 0x80246000u, 0x8032D560u, 0x1000 };
+    const CodeRange kSm64Engine{ 0x80378800u, 0x8038B8A0u, 0x000F5580 };
+    // Callbacks geo de la intro (logo, copyright, fondo) al inicio del segmento goddard
+    const CodeRange kSm64IntroGeo{ 0x8016F000u, 0x80170280u, 0x0021F4C0 };
+
+    // `known` (vram -> size) son las funciones ya exportadas; no se modifican.
+    // Devuelve pares {vram, size} de las funciones nuevas.
+    std::vector<std::pair<uint32_t, uint32_t>> findMissingFunctions(
+        const std::vector<uint8_t>& rom, const CodeRange& range, const std::vector<CodeRange>& callers,
+        const std::map<uint32_t, uint32_t>& known)
+    {
+        constexpr uint32_t kJrRa = 0x03E00008u;
+        const uint32_t lo = range.vramStart, hi = range.textEnd;
+        std::vector<std::pair<uint32_t, uint32_t>> found;
+        if (hi <= lo || range.romStart + (hi - lo) > rom.size()) return found;
+
+        auto romWord = [&](size_t off) -> uint32_t {
+            return (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
+                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
+        };
+        auto word = [&](uint32_t vram) { return romWord(range.romStart + (vram - lo)); };
+        auto signExt = [](uint32_t insn) { return static_cast<int32_t>(static_cast<int16_t>(insn & 0xFFFFu)); };
+        auto branchTarget = [&](uint32_t insn, uint32_t vram, uint32_t& target) {
+            const uint32_t op = insn >> 26;
+            const bool isBranch = (op >= 0x04 && op <= 0x07) || (op >= 0x14 && op <= 0x17) || op == 0x01 ||
+                                  (op == 0x11 && ((insn >> 21) & 0x1Fu) == 0x08);
+            if (isBranch) target = vram + 4 + static_cast<uint32_t>(signExt(insn) * 4);
+            return isBranch;
+        };
+        // Fin real: primer `jr ra` (o `j`) que ningun salto condicional anterior rebasa. 0 = no encontrado
+        auto functionEnd = [&](uint32_t start) -> uint32_t {
+            uint32_t farthest = start, target = 0;
+            for (uint32_t cur = start; cur + 4 <= hi; cur += 4)
+            {
+                const uint32_t insn = word(cur);
+                if (branchTarget(insn, cur, target)) farthest = (std::max)(farthest, target);
+                if ((insn == kJrRa || (insn >> 26) == 0x02) && cur >= farthest) return cur + 8;
+            }
+            return 0;
+        };
+
+        // Direcciones ya cubiertas por funciones conocidas (hasta su fin real, sin pisar la siguiente)
+        std::vector<bool> covered((hi - lo) / 4, false);
+        for (auto it = known.begin(); it != known.end(); ++it)
+        {
+            const uint32_t start = it->first;
+            if (start < lo || start >= hi) continue;
+            auto nextIt = std::next(it);
+            const uint32_t next = (nextIt != known.end() && nextIt->first < hi) ? nextIt->first : hi;
+            const uint32_t declared = start + it->second;
+            const uint32_t real = functionEnd(start);
+            const uint32_t end = (std::max)(declared, (std::min)(real ? real : declared, next));
+            for (uint32_t a = start; a < end && a < hi; a += 4) covered[(a - lo) / 4] = true;
+        }
+
+        // Referencias: palabras de 32 bits en toda la ROM y pares lui + addiu/ori en el codigo
+        std::set<uint32_t> refs;
+        auto addRef = [&](uint32_t v) { if (v >= lo && v < hi && (v & 3u) == 0) refs.insert(v); };
+        for (size_t off = 0x1000; off + 4 <= rom.size(); off += 4) addRef(romWord(off));
+        uint32_t hiRegs[32] = {};
+        bool hiSet[32] = {};
+        for (uint32_t a = lo; a + 4 <= hi; a += 4)
+        {
+            const uint32_t insn = word(a), op = insn >> 26, rs = (insn >> 21) & 0x1Fu, rt = (insn >> 16) & 0x1Fu;
+            if (op == 0x0F) { hiRegs[rt] = insn << 16; hiSet[rt] = true; }
+            else if (op == 0x09 && hiSet[rs]) addRef(hiRegs[rs] + static_cast<uint32_t>(signExt(insn)));
+            else if (op == 0x0D && hiSet[rs]) addRef(hiRegs[rs] + (insn & 0xFFFFu));
+        }
+
+        // La candidata debe venir justo despues de un retorno (admitiendo relleno de ceros)
+        auto afterReturn = [&](uint32_t p) {
+            uint32_t a = p - 4;
+            while (a >= lo + 4 && word(a) == 0 && word(a - 4) != kJrRa) a -= 4;
+            return a >= lo + 4 && word(a - 4) == kJrRa;
+        };
+
+        // Destinos de JAL desde cualquier seccion de codigo
+        std::set<uint32_t> calls;
+        for (const CodeRange& c : callers)
+        {
+            for (uint32_t a = c.vramStart; a + 4 <= c.textEnd; a += 4)
+            {
+                const uint32_t insn = romWord(c.romStart + (a - c.vramStart));
+                if ((insn >> 26) != 0x03) continue;
+                const uint32_t target = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
+                if (target >= lo && target < hi) calls.insert(target);
+            }
+        }
+
+        // Funciones de hardware (cop0, cache, registros RCP 0xA4xxxxxx): se dejan al HLE
+        auto touchesHardware = [&](uint32_t from, uint32_t to) {
+            for (uint32_t a = from; a < to; a += 4)
+            {
+                const uint32_t insn = word(a), op = insn >> 26;
+                if (op == 0x10 || op == 0x2F) return true;
+                if (op == 0x0F && (insn & 0xFF00u) == 0xA400u) return true;
+            }
+            return false;
+        };
+
+        std::set<uint32_t> candidates(calls);
+        candidates.insert(refs.begin(), refs.end());
+        uint32_t lastEnd = lo;
+        for (uint32_t p : candidates)
+        {
+            if (known.count(p) || word(p) == 0) continue;
+            const bool called = calls.count(p) != 0;
+            // Un puntero solo es creible si cae fuera de lo conocido y justo despues de un retorno
+            if (!called && (p < lastEnd || covered[(p - lo) / 4] || !afterReturn(p))) continue;
+            const uint32_t end = functionEnd(p);
+            if (end == 0 || end > hi || touchesHardware(p, end)) continue;
+
+            const bool hasFrame = (word(p) >> 16) == 0x27BDu && (word(p) & 0x8000u) != 0;
+            bool valid = true, hasBound = false;
+            for (uint32_t a = p; valid && a < end; a += 4)
+            {
+                const uint32_t insn = word(a), op = insn >> 26, funct = insn & 0x3Fu;
+                uint32_t target = 0;
+                // Sin llamada directa ni prologo, solo se admite una funcion hoja estricta
+                if (!called && !hasFrame && (op == 0x02 || op == 0x03 || (op == 0 && funct == 0x09))) valid = false;
+                else if (op == 0x0B) hasBound = true;                                           // sltiu
+                else if (!called && op == 0 && funct == 0x08 && insn != kJrRa)
+                {
+                    // `jr reg` solo se admite como tabla de saltos de un switch: sltiu ... lw reg; jr reg
+                    const uint32_t prev = (a > p) ? word(a - 4) : 0;
+                    valid = hasBound && (prev >> 26) == 0x23 && ((prev >> 16) & 0x1Fu) == ((insn >> 21) & 0x1Fu);
+                }
+                else if (branchTarget(insn, a, target) && (target < p || target >= end)) valid = false;
+            }
+            if (!valid) continue;
+
+            found.push_back({ p, end - p });
+            if (!called) lastEnd = end;
+        }
+        return found;
+    }
+
+    void writeFunctionEntry(std::ofstream& out, uint32_t vram, uint32_t size)
+    {
+        out << "    { name = \"func_" << std::hex << std::nouppercase << vram
+            << "\", vram = 0x" << vram << ", size = 0x" << size << std::dec << " },\n";
+    }
+}
+
 bool RomAnalyzer::exportToml(const std::string& outputPath) const
 {
     if (functions_.empty()) return false;
@@ -241,6 +394,16 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
     }
     if (header_.gameId.rfind("NSM", 0) == 0) out << "    { name = \"func_80248824\", vram = 0x80248824, size = 0x140 },\n";
     if (header_.gameId.rfind("NSM", 0) == 0) out << "    { name = \"func_80248824\", vram = 0x80248824, size = 0x140 },\n";
+    const bool isSm64Us = header_.gameId.rfind("NSME", 0) == 0 && baseVram == 0x80246000u && romData_.size() >= 0x00108A10;
+    if (isSm64Us)
+    {
+        std::map<uint32_t, uint32_t> known;
+        for (const auto& func : functions_)
+            if (func.vramAddress >= 0x80001000u && func.vramAddress < 0x80378800u) known[func.vramAddress] = func.size;
+        known[0x80248824u] = 0x140u;
+        for (const auto& fn : findMissingFunctions(romData_, kSm64Main, { kSm64Main, kSm64Engine }, known))
+            writeFunctionEntry(out, fn.first, fn.second);
+    }
     out << "]\n";
 
     // Seccion overlay .engine de Super Mario 64 (rom=0x000F5580 -> vram=0x80378800, size=0x13490)
@@ -279,22 +442,44 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
         out << "functions = [\n";
 
         std::vector<uint32_t> ovSorted(ovEntries.begin(), ovEntries.end());
+        std::map<uint32_t, uint32_t> ovKnown;
         for (size_t i = 0; i < ovSorted.size(); ++i)
         {
             uint32_t s = ovSorted[i];
             uint32_t hard = (i + 1 < ovSorted.size()) ? ovSorted[i + 1] : ovVramEnd;
             uint32_t fEnd = hard;
+            bool returned = false;
             for (uint32_t cur = s; cur + 4 <= hard; cur += 4)
             {
                 size_t off = ovRomStart + static_cast<size_t>(cur - ovVramStart);
-                if (readInstrOv(off) == 0x03E00008u) { fEnd = (std::min)(cur + 8, hard); break; }
+                if (readInstrOv(off) == 0x03E00008u) { fEnd = (std::min)(cur + 8, hard); returned = true; break; }
+            }
+            // Un `addiu sp` que no es la primera instruccion parte la funcion en dos: seguir hasta su retorno
+            for (uint32_t cur = hard; isSm64Us && !returned && cur + 8 <= ovVramEnd; cur += 4)
+            {
+                size_t off = ovRomStart + static_cast<size_t>(cur - ovVramStart);
+                if (readInstrOv(off) == 0x03E00008u) { fEnd = cur + 8; returned = true; }
             }
             if (fEnd > s)
             {
                 out << "    { name = \"func_" << std::hex << std::nouppercase << s
                     << "\", vram = 0x" << s << ", size = 0x" << (fEnd - s) << std::dec << " },\n";
+                ovKnown[s] = fEnd - s;
             }
         }
+        if (isSm64Us)
+        {
+            for (const auto& fn : findMissingFunctions(romData_, kSm64Engine, { kSm64Main, kSm64Engine }, ovKnown))
+                writeFunctionEntry(out, fn.first, fn.second);
+        }
+        out << "]\n";
+    }
+    if (header_.gameId.rfind("NSME", 0) == 0 && romData_.size() >= kSm64IntroGeo.romStart + 0x1280)
+    {
+        out << "\n[[section]]\nrom = 0x21f4c0\nvram = 0x8016f000\nsize = 0x1280\n";
+        out << "name = \".intro_geo\"\n\nfunctions = [\n";
+        for (const auto& fn : findMissingFunctions(romData_, kSm64IntroGeo, { kSm64IntroGeo }, {}))
+            writeFunctionEntry(out, fn.first, fn.second);
         out << "]\n";
     }
     out.close();

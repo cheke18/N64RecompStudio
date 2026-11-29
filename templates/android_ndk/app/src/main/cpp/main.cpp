@@ -40,7 +40,6 @@ static uint32_t getN64TickCount() {
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "N64RecompPort", __VA_ARGS__)
 
 alignas(4096) static uint8_t g_rdram[16 * 1024 * 1024];
-static uint32_t g_f_odd_buf = 0; static uint32_t* g_f_odd = &g_f_odd_buf;
 static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_addr_buf;
 
 static uint32_t g_entryPoint = 0x80000400u;
@@ -95,7 +94,7 @@ static void runOsThreadEntry(uint32_t id, uint32_t entry, uint32_t arg, uint32_t
     recomp_context tctx{};
     tctx.r4 = (int32_t)arg;
     tctx.r29 = (sp >= 0x80000400u && sp < 0x80800000u) ? (int64_t)(int32_t)sp : 0xFFFFFFFF807EF000ULL;
-    tctx.f_odd = g_f_odd;
+    tctx.f_odd = &tctx.f0.u32h;  // FR=0: $f(n) impar = mitad alta de $f(n-1)
 
     tl_threadId = id; LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); for(int i=0;i<5;++i){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK #%d: t5Fn=0x%08X lastFn=0x%08X dma=%u sp=%u draws=%u", i+1, g_lastThread5Fn.load(), g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); } }).detach(); }
     if (sigsetjmp(t_jmpBuf, 1) == 0) {
@@ -127,7 +126,8 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
 
 #include <set>
 static std::mutex g_mqMutex;
-static std::set<uint32_t> g_blockingQueues;
+static std::set<uint32_t> g_blockingQueues;   // solo para registrar cada cola una vez
+static std::multiset<uint32_t> g_waitingQueues; // colas con un hilo bloqueado ahora mismo
 
 static std::vector<uint8_t> g_romCopy;
 extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx);
@@ -154,9 +154,8 @@ extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
         uint32_t dp = (ta >= 0x80000400u && ta < 0x80800000u) ? (uint32_t)n64_mem_read32(rdram, ta + 0x30u) : 0u;
         LOGI("DBG_SPTASK #%d: r4=0x%08X w0=0x%08X data_ptr=0x%08X", s_dbgSp, ta, w0, dp);
     }
-    uint32_t taskVaddr = (ctx->r4 >= 0x80000400u && ctx->r4 < 0x80800000u)
-        ? (uint32_t)ctx->r4
-        : g_loadedSpTaskAddr;
+    const uint32_t a0 = (uint32_t)ctx->r4;  // r4 llega extendido en signo a 64 bits
+    uint32_t taskVaddr = (a0 >= 0x80000400u && a0 < 0x80800000u) ? a0 : g_loadedSpTaskAddr;
 
     uint32_t taskType = 0;
     if (taskVaddr >= 0x80000400u && taskVaddr + 0x40u < 0x80800000u) {
@@ -209,26 +208,31 @@ extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
     }
     ctx->r2 = 0;
 }
-extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
-    uint32_t mq = (uint32_t)ctx->r4;
-    uint32_t msg = (uint32_t)ctx->r5;
-    if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
-
-    std::lock_guard<std::mutex> lk(g_mqMutex);
+// Requiere g_mqMutex tomado
+static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg) {
     int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
     int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
     int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
     uint32_t msgArr    = (uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u));
 
     if (msgCount <= 0) msgCount = 1;
-    if (validCount >= msgCount) { ctx->r2 = -1; return; }
+    if (validCount >= msgCount) return -1;
 
     int32_t slot = (first + validCount) % msgCount;
     if (msgArr >= 0x80000400u && msgArr < 0x80800000u) {
         n64_mem_write32(rdram, (uint64_t)(msgArr + (uint32_t)(slot * 4)), msg);
     }
     n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount + 1));
-    ctx->r2 = 0;
+    return 0;
+}
+
+extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t mq = (uint32_t)ctx->r4;
+    uint32_t msg = (uint32_t)ctx->r5;
+    if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
+
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    ctx->r2 = enqueueMesgLocked(rdram, mq, msg);
 }
 
 extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
@@ -241,29 +245,16 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         if ((uint32_t)n64_mem_read32(rdram, 0x8038B8B8u) != 0x8037E2C4u) for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(rdram, 0x8038B8A4u + k*4u, s_engDataWords[k]);
         static bool s_loggedEng = false; if (!s_loggedEng) { s_loggedEng = true; LOGI("ENGINE .data restaurado: 0x8038B8B8=0x%08X", (uint32_t)n64_mem_read32(rdram, 0x8038B8B8u)); } 
     }
-    if (mq == 0x8033B010u) {
-        uint32_t p68 = (uint32_t)n64_mem_read32(rdram, 0x8033B068u);
-        uint32_t taskDl = (p68 >= 0x80050000u && p68 < 0x80380000u) ? (uint32_t)n64_mem_read32(rdram, p68 + 0x30u) : 0u; uint32_t c0 = (taskDl >= 0x80050000u && taskDl < 0x80380000u) ? taskDl : 0x80207D50u, c1 = 0x80220D90u, c2 = 0x80214550u;
-        for (int ci = 0; ci < 3; ++ci) {
-            uint32_t dlStart = (ci == 0) ? c0 : ((ci == 1) ? c1 : c2);
-            uint32_t w0 = (uint32_t)n64_mem_read32(rdram, dlStart);
-            if ((w0 >> 24) >= 0xB0u || (w0 >> 24) == 0x01u || (w0 >> 24) == 0x04u || (w0 >> 24) == 0x06u || (w0 >> 24) == 0xDAu || (w0 >> 24) == 0xDEu) {
-                if (p68 >= 0x80050000u && p68 < 0x80380000u) {
-                    for (uint32_t k = 0; k < 0x40u; k += 4u)
-                        rcp_hle_write_dmem(0xFC0u + k, (uint32_t)n64_mem_read32(rdram, p68 + k));
-                }
-                rcp_hle_write_dmem(0xFC0u, 1u);
-                rcp_hle_write_dmem(0xFF0u, dlStart);
-                g_spTasks.fetch_add(1u);
-                rcp_hle_submit_task(rdram, 0x00800000u);
-                break;
-            }
-        }
-    }
     if (flag == 1) {
         std::lock_guard<std::mutex> lk(g_mqMutex);
         if (g_blockingQueues.insert(mq).second) LOGI("osRecvMesg BLOCKING en mq=0x%08X", mq);
     }
+    // Una cola puede vivir en la pila: solo es valido escribir en ella mientras su duenio espera
+    struct WaitScope {
+        uint32_t q; bool on;
+        WaitScope(uint32_t queue, bool active) : q(queue), on(active) { if (on) { std::lock_guard<std::mutex> lk(g_mqMutex); g_waitingQueues.insert(q); } }
+        ~WaitScope() { if (on) { std::lock_guard<std::mutex> lk(g_mqMutex); auto it = g_waitingQueues.find(q); if (it != g_waitingQueues.end()) g_waitingQueues.erase(it); } }
+    } waitScope(mq, flag == 1);
 
     for (int spins = 0; spins < 5000; ++spins) {
         {
@@ -300,17 +291,9 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
 }
 
 static void pulseOsEventQueues(uint8_t* rdram) {
-    std::vector<uint32_t> qs;
-    {
-        std::lock_guard<std::mutex> lk(g_mqMutex);
-        qs.assign(g_blockingQueues.begin(), g_blockingQueues.end());
-    }
-    for (uint32_t mq : qs) {
-        recomp_context tmp{};
-        tmp.r4 = (int32_t)mq;
-        tmp.r5 = 0;
-        n64_os_send_mesg(rdram, &tmp);
-    }
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it))
+        enqueueMesgLocked(rdram, *it, 0);
 }
 extern "C" void n64_on_os_start_thread(uint8_t* rdram, uint32_t tAddr) {
     (void)rdram;
@@ -338,10 +321,30 @@ extern "C" {
     void do_break(uint32_t v) { LOGE("do_break 0x%08X", v); }
     void recomp_syscall_handler(uint8_t* r, recomp_context* c, int32_t v) { (void)r; (void)c; (void)v; }
 extern "C" void n64_log_jalr(uint32_t vram, int found) {
+    // level_cmd_load_mario_head (cmd 0x19) es un stub vacio porque llama a goddard (no recompilado): avanzar el script
+    if (vram == 0x8037ED48u) {
+        uint32_t cmd = (uint32_t)n64_mem_read32(g_rdram, 0x8038BE28u);
+        if (cmd >= 0x80000400u && cmd < 0x80800000u && (uint8_t)n64_mem_read8(g_rdram, cmd) == 0x19u) {
+            n64_mem_write32(g_rdram, 0x8038BE28u, cmd + 4u); LOGI("load_mario_head omitido (goddard): sCurrentCmd 0x%08X -> 0x%08X", cmd, cmd + 4u);
+        }
+    }
+    // Llamada indirecta a una direccion sin funcion recompilada (get_function devuelve un no-op): registrar una vez
+    if (get_function((int32_t)vram) == get_function(0)) {
+        static std::mutex s_mu; static std::set<uint32_t> s_missing; std::lock_guard<std::mutex> lk(s_mu);
+        if (s_missing.size() < 64 && s_missing.insert(vram).second) LOGE("LOOKUP sin funcion: 0x%08X (tid=%u)", vram, tl_threadId);
+    }
     static int s_j = 0;
     if (g_dmaCount.load() >= 22 && s_j < 20) { ++s_j;
         if (vram == 0u) { for (uint32_t k = 0; k < (uint32_t)(sizeof(s_engDataWords)/4); ++k) n64_mem_write32(g_rdram, 0x8038B8A4u + k*4u, s_engDataWords[k]); } uint32_t spc = (uint32_t)n64_mem_read32(g_rdram, 0x8038BE28u); uint32_t scmd = (spc >= 0x80000400u && spc < 0x80800000u) ? (uint32_t)(uint8_t)n64_mem_read8(g_rdram, spc) : 0xFFu; LOGI("JALR #%d: target=0x%08X caller=0x%08X pc=0x%08X cmd=0x%02X", s_j, vram, g_lastFuncCall.load(), spc, scmd);
     }
+}
+// goddard no esta recompilado: gdm_gettestdl debe devolver una display list valida (fisica), no basura.
+// Se usa una lista vacia (G_ENDDL) en la zona de expansion, que SM64 no utiliza.
+void n64_goddard_stub(uint8_t* rdram, recomp_context* ctx) {
+    if (g_romCopy.size() < 0x40 || std::memcmp(g_romCopy.data() + 0x3B, "NSME", 4) != 0) return;  // solo SM64 US
+    n64_mem_write32(rdram, 0x80700000u, 0xB8000000u);
+    n64_mem_write32(rdram, 0x80700004u, 0u);
+    ctx->r2 = 0x00700000;
 }
 void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
@@ -506,8 +509,20 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             }
         }
         uint32_t off = (rawEp2 >= 0x80000000u && rawEp2 < 0x80800000u) ? (rawEp2 - 0x80000000u) : 0x400u;
-        size_t payload = std::min<size_t>((size_t)(size - 0x1000), (8 * 1024 * 1024) - off);
+        // IPL3 solo copia 1 MiB desde ROM 0x1000
+        size_t payload = std::min<size_t>(std::min<size_t>((size_t)(size - 0x1000), 0x100000), (8 * 1024 * 1024) - off);
         for (size_t i = 0; i < payload; ++i) g_rdram[(off + i) ^ 3u] = buf[0x1000 + i];
+        // entry.s (que no se ejecuta: se salta directo a bootproc) borra la BSS. Patron estandar de libultra:
+        // lui t0,hi; lui t1,lenHi; addiu t0,t0,lo; ori t1,t1,lenLo
+        const uint32_t e0 = readBE32(buf + 0x1000), e1 = readBE32(buf + 0x1004), e2 = readBE32(buf + 0x1008), e3 = readBE32(buf + 0x100C);
+        if ((e0 >> 16) == 0x3C08u && (e1 >> 16) == 0x3C09u && (e2 >> 16) == 0x2508u && (e3 >> 16) == 0x3529u) {
+            const uint32_t bss = ((e0 & 0xFFFFu) << 16) + (uint32_t)(int32_t)(int16_t)(e2 & 0xFFFFu);
+            const uint32_t len = ((e1 & 0xFFFFu) << 16) | (e3 & 0xFFFFu);
+            if (bss >= 0x80000400u && (uint64_t)bss + len <= 0x80800000ull) {
+                std::memset(g_rdram + (bss - 0x80000000u), 0, len);
+                LOGI("BSS borrada como entry.s: 0x%08X + 0x%X bytes", bss, len);
+            }
+        }
     }
     AAsset_close(asset);
     return true;
@@ -522,7 +537,7 @@ static void cpuThreadMain() {
 
     recomp_context ctx{};
     ctx.r29 = 0xFFFFFFFF807FFF00ULL;
-    ctx.f_odd = g_f_odd;
+    ctx.f_odd = &ctx.f0.u32h;
 
     recomp_func_t* entryFn = get_function((int32_t)g_entryPoint);
     g_cpuRunning = true;
@@ -707,24 +722,6 @@ extern "C" void android_main(struct android_app* state) {
     while (state && !state->destroyRequested) {
         int ev = 0; struct android_poll_source* src = nullptr;
         while (ALooper_pollOnce(0, nullptr, &ev, (void**)&src) >= 0) { if (src) src->process(state, src); if (state->destroyRequested) break; }
-                {
-            uint32_t p68 = (uint32_t)n64_mem_read32(g_rdram, 0x8033B068u);
-            if (p68 >= 0x80050000u && p68 < 0x80380000u) {
-                uint32_t c0=0x80214550u, c1=0x80207D50u, c2=0x80220D90u; uint32_t* cands = &c0; for (int ci=0; ci<3; ++ci) { uint32_t dlStart = (ci==0)?c0:((ci==1)?c1:c2);
-                
-                    uint32_t w0 = (uint32_t)n64_mem_read32(g_rdram, dlStart);
-                    if ((w0 >> 24) >= 0xB0u || (w0 >> 24) == 0x01u || (w0 >> 24) == 0x04u || (w0 >> 24) == 0x06u || (w0 >> 24) == 0xDAu || (w0 >> 24) == 0xDEu) {
-                        for (uint32_t k = 0; k < 0x40u; k += 4u)
-                            rcp_hle_write_dmem(0xFC0u + k, (uint32_t)n64_mem_read32(g_rdram, p68 + k));
-                        rcp_hle_write_dmem(0xFC0u, 1u);
-                        rcp_hle_write_dmem(0xFF0u, dlStart);
-                        g_spTasks.fetch_add(1u);
-                        rcp_hle_submit_task(g_rdram, sizeof(g_rdram));
-                        break;
-                    }
-                }
-            }
-        }
         if (f % 120 == 1) {
             LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u",
                  g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(),

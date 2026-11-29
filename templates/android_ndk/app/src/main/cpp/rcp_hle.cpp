@@ -7,16 +7,31 @@
 #include <mutex>
 #include <atomic>
 #include <algorithm>
+#include <unordered_map>
 
 #define RCP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 
 // x,y,z,w en espacio de recorte (MVP ya aplicada); u,v en texeles.
 struct GlVertex { float x, y, z, w, r, g, b, a, u, v; };
-// cull: bit0 = CULL_FRONT, bit1 = CULL_BACK
-struct DrawBatch { GLint first; GLsizei count; bool depth; uint8_t cull; };
+// Estado RDP/RSP de un lote. cull: bit0 = CULL_FRONT, bit1 = CULL_BACK. tex: indice+1 en g_textures (0 = sin textura)
+struct DrawState {
+    uint32_t cc0, cc1, prim, env;
+    int32_t tex;
+    uint8_t depthTest, depthCmp, depthWrite, blend, alphaTest, cull;
+    bool operator==(const DrawState&) const = default;
+};
+struct DrawBatch { GLint first; GLsizei count; DrawState st; };
 struct RspLight { float r, g, b, x, y, z; };
 struct FrameBuild { std::vector<GlVertex> verts; std::vector<DrawBatch> batches; };
 struct FrameStats { uint32_t vtx, litVtx, mtx, zbTris, cullTris, texTris, rects, zClears; };
+// Descriptor de tile RDP (G_SETTILE / G_SETTILESIZE). uls..lrt en 10.2; line y tmem en palabras de 64 bits
+struct TileDesc { uint8_t fmt, siz, palette, cms, cmt, masks, maskt, shifts, shiftt; uint16_t line, tmem, uls, ult, lrs, lrt; };
+struct TexImage { int w, h; uint8_t wrapS, wrapT; std::vector<uint32_t> rgba; };  // wrap: 0 repeat, 1 mirror, 2 clamp
+
+// G_SETCOMBINE equivalente a "color y alfa = SHADE"
+static const uint32_t CC_SHADE0 = (15u<<20) | (31u<<15) | (7u<<12) | (7u<<9);
+static const uint32_t CC_SHADE1 = (15u<<28) | (4u<<15) | (7u<<12) | (4u<<9);
+static const size_t MAX_TEXTURES = 1500;
 
 // Bits de geometry mode comunes a Fast3D y F3DEX2 (los de culling cambian segun ucode)
 static const uint32_t GEO_ZBUFFER = 0x00000001u, GEO_LIGHTING = 0x00020000u;
@@ -27,7 +42,20 @@ static std::vector<GlVertex> g_vtxBuf(64);
 static float g_projMtx[16], g_mvStack[16][16], g_mvp[16];
 static int g_mvTop = 0;
 static float g_fillR = 0.f, g_fillG = 0.f, g_fillB = 0.f;
-static float g_primR = 1.f, g_primG = 1.f, g_primB = 1.f, g_primA = 1.f;
+static uint32_t g_primColor = 0xFFFFFFFFu, g_envColor = 0xFFFFFFFFu;
+static uint32_t g_cc0 = CC_SHADE0, g_cc1 = CC_SHADE1, g_otherL = 0;
+// Texturas: TMEM de 4 KB, paleta (mitad alta de TMEM), 8 tiles
+static uint8_t g_tmem[4096];
+static uint16_t g_tlut[256];
+static TileDesc g_tiles[8];
+static uint32_t g_timgAddr = 0, g_timgWidth = 1;
+static uint8_t g_timgSiz = 0;
+static int g_texTile = 0, g_curTex = 0;
+static bool g_texDirty = true;
+static float g_texW = 1.f, g_texH = 1.f;
+static std::vector<TexImage> g_textures;                  // protegido por g_triMutex
+static std::unordered_map<uint64_t, int> g_texCache;      // solo el parser
+static uint32_t g_texGen = 1, g_submittedGen = 1;         // protegidos por g_triMutex
 static uint32_t g_geomMode = 0;
 static bool g_f3dex2 = false, g_texOn = false;
 static float g_texScaleS = 1.f, g_texScaleT = 1.f;
@@ -146,7 +174,7 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
             g_stats.litVtx++;
         }
         g_stats.vtx++;
-        g_vtxBuf[v0+i] = { cx, cy, cz, cw, cr*g_primR, cg*g_primG, cb*g_primB, (rdByte(r,vp+15)/255.f)*g_primA, tu, tv };
+        g_vtxBuf[v0+i] = { cx, cy, cz, cw, cr, cg, cb, rdByte(r,vp+15)/255.f, tu, tv };  // PRIM/ENV los aplica el combinador
     }
 }
 
@@ -156,9 +184,134 @@ static void loadLight(const uint8_t* r, uint32_t a, int slot) {
                        (float)(int8_t)rdByte(r,a+8), (float)(int8_t)rdByte(r,a+9), (float)(int8_t)rdByte(r,a+10) };
 }
 
-static void appendVerts(FrameBuild& f, bool depth, uint8_t cull, const GlVertex* v, int n) {
-    if (f.batches.empty() || f.batches.back().depth != depth || f.batches.back().cull != cull)
-        f.batches.push_back({ (GLint)f.verts.size(), 0, depth, cull });
+// ---- TMEM y comandos de textura -------------------------------------------------------------
+
+static void tmemCopy(const uint8_t* r, uint32_t src, uint32_t dst, uint32_t bytes) {
+    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= 4096u); ++i) g_tmem[dst + i] = rdByte(r, src + i);
+}
+
+static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
+    const TileDesc& t = g_tiles[(w1>>24)&7u];
+    uint32_t uls = (w0>>12)&0xFFFu, ult = w0&0xFFFu, lrs = (w1>>12)&0xFFFu;  // enteros, no 10.2
+    uint32_t src = g_timgAddr + (((ult * g_timgWidth + uls) << g_timgSiz) >> 1);
+    tmemCopy(r, src, t.tmem * 8u, ((lrs + 1u) << g_timgSiz) >> 1);
+    g_texDirty = true;
+}
+
+static void loadTile(const uint8_t* r, uint32_t w0, uint32_t w1) {
+    const TileDesc& t = g_tiles[(w1>>24)&7u];
+    uint32_t uls = ((w0>>12)&0xFFFu)>>2, ult = (w0&0xFFFu)>>2, lrs = ((w1>>12)&0xFFFu)>>2, lrt = (w1&0xFFFu)>>2;
+    if (!(lrs >= uls) || !(lrt >= ult)) return;
+    uint32_t rowBytes = (((lrs - uls + 1u) << g_timgSiz) + 1u) >> 1;
+    for (uint32_t y = ult; !(y > lrt) && !((y - ult) * t.line * 8u >= 4096u); ++y)
+        tmemCopy(r, g_timgAddr + (((y * g_timgWidth + uls) << g_timgSiz) >> 1), t.tmem * 8u + (y - ult) * t.line * 8u, rowBytes);
+    g_texDirty = true;
+}
+
+static void loadTlut(const uint8_t* r, uint32_t w1) {
+    const TileDesc& t = g_tiles[(w1>>24)&7u];
+    uint32_t count = ((w1>>14)&0x3FFu) + 1u, base = (t.tmem >= 256u) ? t.tmem - 256u : 0u;
+    for (uint32_t i = 0; !(i >= count) && !(i >= 256u); ++i) g_tlut[(base + i) & 255u] = rdBE16U(r, g_timgAddr + i * 2u);
+    g_texDirty = true;
+}
+
+static void setTile(uint32_t w0, uint32_t w1) {
+    TileDesc& t = g_tiles[(w1>>24)&7u];
+    t.fmt = (w0>>21)&7u; t.siz = (w0>>19)&3u; t.line = (w0>>9)&0x1FFu; t.tmem = w0&0x1FFu;
+    t.palette = (w1>>20)&0xFu; t.cmt = (w1>>18)&3u; t.maskt = (w1>>14)&0xFu; t.shiftt = (w1>>10)&0xFu;
+    t.cms = (w1>>8)&3u; t.masks = (w1>>4)&0xFu; t.shifts = w1&0xFu;
+    g_texDirty = true;
+}
+
+static void setTileSize(uint32_t w0, uint32_t w1) {
+    TileDesc& t = g_tiles[(w1>>24)&7u];
+    t.uls = (w0>>12)&0xFFFu; t.ult = w0&0xFFFu; t.lrs = (w1>>12)&0xFFFu; t.lrt = w1&0xFFFu;
+    g_texDirty = true;
+}
+
+// Dimension efectiva y modo de envoltura de un eje a partir de mask y clamp/mirror
+static int texAxis(int tileSize, int mask, int cm, uint8_t& wrap) {
+    wrap = 2;
+    if (mask == 0 || mask > 10) return tileSize;
+    int m = 1 << mask;
+    if ((cm & 2) && !(tileSize > m)) return tileSize;
+    wrap = (cm & 1) ? 1 : 0;
+    return m;
+}
+
+static inline uint32_t rgba32(uint32_t r, uint32_t g, uint32_t b, uint32_t a) { return r | (g << 8) | (b << 16) | (a << 24); }
+static inline uint32_t from5551(uint16_t c) {
+    uint32_t r = (c>>11)&31u, g = (c>>6)&31u, b = (c>>1)&31u;
+    return rgba32((r<<3)|(r>>2), (g<<3)|(g>>2), (b<<3)|(b>>2), (c&1u) ? 255u : 0u);
+}
+
+static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x) {
+    auto byteAt = [](uint32_t p) -> uint32_t { return g_tmem[p & 4095u]; };
+    uint32_t v = 0;
+    if (t.siz == 0) { uint32_t b = byteAt(row + x/2); v = (x & 1) ? (b & 15u) : (b >> 4); }
+    else if (t.siz == 1) v = byteAt(row + x);
+    else if (t.siz == 2) v = (byteAt(row + x*2) << 8) | byteAt(row + x*2 + 1);
+    else return rgba32(byteAt(row + x*4), byteAt(row + x*4 + 1), byteAt(row + x*4 + 2), byteAt(row + x*4 + 3));
+    switch (t.fmt) {
+        case 2:  // CI4 / CI8 con paleta RGBA16
+            return from5551(g_tlut[(t.siz == 0 ? t.palette * 16u + v : v) & 255u]);
+        case 3: {  // IA4 / IA8 / IA16
+            if (t.siz == 0) { uint32_t i = (v >> 1) * 255u / 7u; return rgba32(i, i, i, (v & 1u) ? 255u : 0u); }
+            if (t.siz == 1) { uint32_t i = (v >> 4) * 17u; return rgba32(i, i, i, (v & 15u) * 17u); }
+            return rgba32(v >> 8, v >> 8, v >> 8, v & 255u);
+        }
+        case 4: { uint32_t i = (t.siz == 0) ? v * 17u : (v & 255u); return rgba32(i, i, i, i); }  // I4 / I8
+        default:  // RGBA16
+            if (t.siz == 2) return from5551((uint16_t)v);
+            { uint32_t i = (t.siz == 0) ? v * 17u : v; return rgba32(i, i, i, i); }
+    }
+}
+
+// Devuelve indice+1 de la textura del tile activo, decodificandola solo si su contenido no esta en cache
+static int resolveTexture() {
+    const TileDesc& t = g_tiles[g_texTile];
+    int tw = ((int)t.lrs - (int)t.uls) / 4 + 1, th = ((int)t.lrt - (int)t.ult) / 4 + 1;
+    uint8_t ws = 2, wt = 2;
+    int w = texAxis(std::max(tw, 1), t.masks, t.cms, ws), h = texAxis(std::max(th, 1), t.maskt, t.cmt, wt);
+    w = std::min(std::max(w, 1), 1024); h = std::min(std::max(h, 1), 1024);
+    uint32_t rowBytes = (((uint32_t)w << t.siz) + 1u) >> 1;
+    uint32_t stride = t.line * (t.siz == 3 ? 16u : 8u);
+    if (stride == 0) stride = (rowBytes + 7u) & ~7u;
+    if (w * h > 128 * 128) h = std::max(1, std::min(h, (int)(4096u / std::max(1u, stride))));  // no cabe en TMEM
+    g_texW = (float)w; g_texH = (float)h;
+
+    uint64_t key = 1469598103934665603ull;
+    auto mix = [&key](uint32_t v) { key ^= v; key *= 1099511628211ull; };
+    mix(t.fmt); mix(t.siz); mix((uint32_t)w); mix((uint32_t)h); mix(ws); mix(wt);
+    for (int y = 0; !(y >= h); ++y)
+        for (uint32_t x = 0; !(x >= rowBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & 4095u]);
+    if (t.fmt == 2) {
+        uint32_t first = (t.siz == 0) ? t.palette * 16u : 0u, n = (t.siz == 0) ? 16u : 256u;
+        for (uint32_t i = 0; !(i >= n); ++i) mix(g_tlut[(first + i) & 255u]);
+    }
+    auto hit = g_texCache.find(key);
+    if (hit != g_texCache.end()) return hit->second;
+
+    TexImage img{ w, h, ws, wt, std::vector<uint32_t>((size_t)w * h) };
+    for (int y = 0; !(y >= h); ++y)
+        for (int x = 0; !(x >= w); ++x) img.rgba[(size_t)y * w + x] = decodeTexel(t, t.tmem * 8u + y * stride, x);
+    int id;
+    { std::lock_guard<std::mutex> lk(g_triMutex); g_textures.push_back(std::move(img)); id = (int)g_textures.size(); }
+    g_texCache[key] = id;
+    if (!(id > 24)) RCP_LOGI("RCP TEX #%d fmt=%u siz=%u %dx%d wrap=%u/%u tmem=0x%03X", id, t.fmt, t.siz, w, h, ws, wt, t.tmem * 8u);
+    return id;
+}
+
+static bool combinerUsesTexel(uint32_t c0, uint32_t c1) {
+    auto tx = [](uint32_t s) { return s == 1u || s == 2u; };
+    uint32_t a = (c0>>20)&15u, c = (c0>>15)&31u, b = (c1>>28)&15u, d = (c1>>15)&7u;
+    uint32_t aa = (c0>>12)&7u, ac = (c0>>9)&7u, ab = (c1>>12)&7u, ad = (c1>>9)&7u;
+    return tx(a) || tx(b) || tx(d) || tx(c) || c == 8u || c == 9u || tx(aa) || tx(ab) || tx(ac) || tx(ad);
+}
+
+static void appendVerts(FrameBuild& f, const DrawState& st, const GlVertex* v, int n) {
+    if (f.batches.empty() || !(f.batches.back().st == st))
+        f.batches.push_back({ (GLint)f.verts.size(), 0, st });
     f.verts.insert(f.verts.end(), v, v + n);
     f.batches.back().count += n;
 }
@@ -169,11 +322,28 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     uint8_t cull = (uint8_t)(((g_geomMode & cullFront) ? 1 : 0) | ((g_geomMode & cullBack) ? 2 : 0));
     if (cull) g_stats.cullTris++;
     if (cull == 3) return;
-    bool depth = (g_geomMode & GEO_ZBUFFER) != 0;
-    if (depth) g_stats.zbTris++;
-    if (g_texOn) g_stats.texTris++;
+    const bool geoZ = (g_geomMode & GEO_ZBUFFER) != 0;
+    DrawState st{};
+    st.cc0 = g_cc0; st.cc1 = g_cc1; st.prim = g_primColor; st.env = g_envColor; st.cull = cull;
+    st.depthTest = geoZ && (g_otherL & 0x30u);              // Z_CMP | Z_UPD
+    st.depthCmp = (g_otherL & 0x10u) != 0;
+    st.depthWrite = geoZ && (g_otherL & 0x20u);
+    st.blend = (g_otherL & 0x4000u) != 0;                   // FORCE_BL (superficies translucidas)
+    st.alphaTest = !st.blend && (g_otherL & 0x1000u) != 0;  // CVG_X_ALPHA (recortes)
+    if (st.depthTest) g_stats.zbTris++;
     GlVertex v[3] = { g_vtxBuf[i0], g_vtxBuf[i1], g_vtxBuf[i2] };
-    appendVerts(f, depth, cull, v, 3);
+    if (g_texOn && combinerUsesTexel(g_cc0, g_cc1)) {
+        if (g_texDirty) { g_curTex = resolveTexture(); g_texDirty = false; }
+        st.tex = g_curTex; g_stats.texTris++;
+        const TileDesc& t = g_tiles[g_texTile];
+        auto shiftScale = [](int s) { return s == 0 ? 1.f : (s <= 10 ? 1.f / (float)(1 << s) : (float)(1 << (16 - s))); };
+        const float ss = shiftScale(t.shifts), st2 = shiftScale(t.shiftt);
+        for (GlVertex& q : v) {  // texeles -> [0,1]; +0.5 por el filtrado bilineal
+            q.u = (q.u * ss - t.uls / 4.f + 0.5f) / g_texW;
+            q.v = (q.v * st2 - t.ult / 4.f + 0.5f) / g_texH;
+        }
+    }
+    appendVerts(f, st, v, 3);
 }
 
 extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
@@ -187,7 +357,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (std::strstr(sig, "F3DEX2") || std::strstr(sig, "F3DZEX")) f2 = true;
     }
     setIdentity(g_projMtx); setIdentity(g_mvStack[0]); g_mvTop = 0; updateMvp();
-    g_primR = g_primG = g_primB = g_primA = 1.f;
+    g_primColor = g_envColor = 0xFFFFFFFFu; g_cc0 = CC_SHADE0; g_cc1 = CC_SHADE1; g_otherL = 0;
+    g_texTile = 0; g_texDirty = true; g_curTex = 0;
+    if (!(g_texCache.size() < MAX_TEXTURES)) {  // vaciar la cache solo entre cuadros
+        std::lock_guard<std::mutex> lk(g_triMutex); g_textures.clear(); g_texCache.clear(); ++g_texGen;
+    }
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_stats = {};
     FrameBuild frame; frame.verts.reserve(8192);
@@ -196,7 +370,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         uint32_t w0 = rdBE32(rdram, pc), w1 = rdBE32(rdram, pc+4); pc += 8; uint8_t op = (uint8_t)(w0 >> 24);
         if (f2) {
             if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; continue; } break; }
-            else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); if (((w0>>16)&0xFFu)==0 && !(sp>=18)) stk[sp++]=pc; if (t>0&&!(t>=0x00800000u)) pc=t; else break; }
+            else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) stk[sp++]=pc; pc=t; }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==6) { uint32_t s=(w0&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0xDAu) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)(w0&0xFFu), true);
             else if (op == 0xD8u) { g_mvTop = std::max(0, g_mvTop - (int)(w1/64u)); updateMvp(); }
@@ -204,12 +378,14 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0x05u) pushTri(frame, ((w0>>16)&0xFFu)/2, ((w0>>8)&0xFFu)/2, (w0&0xFFu)/2);
             else if (op == 0x06u) { pushTri(frame, ((w0>>16)&0xFFu)/2, ((w0>>8)&0xFFu)/2, (w0&0xFFu)/2); pushTri(frame, ((w1>>16)&0xFFu)/2, ((w1>>8)&0xFFu)/2, (w1&0xFFu)/2); }
             else if (op == 0xD9u) g_geomMode = (g_geomMode & (w0 & 0x00FFFFFFu)) | w1;
-            else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }
+            else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }
+            else if (op == 0xE2u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_L
+                if (sft >= 0 && len < 32u) { uint32_t m = ((1u<<len)-1u) << sft; g_otherL = (g_otherL & ~m) | (w1 & m); } }
             else if (op == 0xDCu && (w0&0xFFu)==10u) { int off = (int)(((w0>>8)&0xFFu)*8u); loadLight(rdram, resolveAddr(w1), off/24 - 2); }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==2u) g_numDirLights = std::min((int)(w1/24u), 7);
         } else {
             if (op == 0xB8u) { if (sp > 0) { pc = stk[--sp]; continue; } break; }
-            else if (op == 0x06u) { uint32_t t = resolveAddr(w1); if (((w0>>16)&0xFFu)==0 && !(sp>=18)) stk[sp++]=pc; if (t>0&&!(t>=0x00800000u)) pc=t; else break; }
+            else if (op == 0x06u) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) stk[sp++]=pc; pc=t; }
             else if (op == 0xBCu && (w0&0xFFu)==6) { uint32_t s=((w0>>8)&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0x01u) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)((w0>>16)&0xFFu), false);
             else if (op == 0xBDu) { if (g_mvTop > 0) { g_mvTop--; updateMvp(); } }
@@ -217,11 +393,22 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBFu) pushTri(frame, ((w1>>16)&0xFFu)/10, ((w1>>8)&0xFFu)/10, (w1&0xFFu)/10);
             else if (op == 0xB7u) g_geomMode |= w1;    // G_SETGEOMETRYMODE
             else if (op == 0xB6u) g_geomMode &= ~w1;   // G_CLEARGEOMETRYMODE
-            else if (op == 0xBBu) { g_texOn = (w0&0xFFu) != 0; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }  // G_TEXTURE
+            else if (op == 0xBBu) { g_texOn = (w0&0xFFu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }  // G_TEXTURE
+            else if (op == 0xB9u) { uint32_t sft = (w0>>8)&0xFFu, len = w0&0xFFu;  // G_SETOTHERMODE_L (render mode)
+                if (sft < 32u && len > 0u && !(len > 32u)) { uint32_t m = (len >= 32u ? 0xFFFFFFFFu : ((1u<<len)-1u)) << sft; g_otherL = (g_otherL & ~m) | (w1 & m); } }
             else if (op == 0x03u) { uint32_t idx = (w0>>16)&0xFFu; if (idx>=0x86u && !(idx>0x94u)) loadLight(rdram, resolveAddr(w1), (int)(idx-0x86u)/2); }  // G_MOVEMEM G_MV_Ln
             else if (op == 0xBCu && (w0&0xFFu)==2u) g_numDirLights = std::max(0, std::min((int)((w1 - 0x80000000u)/32u) - 1, 7));  // G_MW_NUMLIGHT
         }
-        if (op == 0xFAu) { g_primR=((w1>>24)&0xFFu)/255.f; g_primG=((w1>>16)&0xFFu)/255.f; g_primB=((w1>>8)&0xFFu)/255.f; g_primA=(w1&0xFFu)/255.f; }
+        if (op == 0xFAu) g_primColor = w1;                        // G_SETPRIMCOLOR (RGBA)
+        else if (op == 0xFBu) g_envColor = w1;                    // G_SETENVCOLOR
+        else if (op == 0xFCu) { g_cc0 = w0 & 0x00FFFFFFu; g_cc1 = w1; }  // G_SETCOMBINE
+        else if (op == 0xEFu) g_otherL = w1;                      // G_RDPSETOTHERMODE
+        else if (op == 0xFDu) { g_timgSiz = (w0>>19)&3u; g_timgWidth = (w0&0xFFFu)+1u; g_timgAddr = resolveAddr(w1); }  // G_SETTIMG
+        else if (op == 0xF5u) setTile(w0, w1);                    // G_SETTILE
+        else if (op == 0xF2u) setTileSize(w0, w1);                // G_SETTILESIZE
+        else if (op == 0xF3u) loadBlock(rdram, w0, w1);           // G_LOADBLOCK
+        else if (op == 0xF4u) loadTile(rdram, w0, w1);            // G_LOADTILE
+        else if (op == 0xF0u) loadTlut(rdram, w1);                // G_LOADTLUT
         else if (op == 0xF7u) { uint16_t c=(uint16_t)(w1&0xFFFFu); g_fillR=((c>>11)&0x1F)/31.f; g_fillG=((c>>6)&0x1F)/31.f; g_fillB=((c>>1)&0x1F)/31.f; }
         else if (op == 0xFFu) g_colorImg = resolveAddr(w1);  // G_SETCIMG
         else if (op == 0xFEu) g_depthImg = resolveAddr(w1);  // G_SETZIMG
@@ -234,48 +421,84 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             const GlVertex q00 = {nx0,ny0,0.f,1.f,g_fillR,g_fillG,g_fillB,1.f,0.f,0.f}, q10 = {nx1,ny0,0.f,1.f,g_fillR,g_fillG,g_fillB,1.f,0.f,0.f};
             const GlVertex q01 = {nx0,ny1,0.f,1.f,g_fillR,g_fillG,g_fillB,1.f,0.f,0.f}, q11 = {nx1,ny1,0.f,1.f,g_fillR,g_fillG,g_fillB,1.f,0.f,0.f};
             const GlVertex quad[6] = { q00, q10, q01, q10, q11, q01 };
-            appendVerts(frame, false, 0, quad, 6);  // sin profundidad ni culling
+            DrawState fill{}; fill.cc0 = CC_SHADE0; fill.cc1 = CC_SHADE1;
+            appendVerts(frame, fill, quad, 6);  // sin textura, profundidad ni culling
         }
     }
     if (!frame.verts.empty()) {
         size_t nTris = frame.verts.size() / 3, nBatches = frame.batches.size();
         {
             std::lock_guard<std::mutex> lk(g_triMutex);
-            g_submittedTris = std::move(frame.verts); g_submittedBatches = std::move(frame.batches); ++g_submitSeq;
+            g_submittedTris = std::move(frame.verts); g_submittedBatches = std::move(frame.batches); g_submittedGen = g_texGen; ++g_submitSeq;
         }
         uint32_t dc = ++g_drawCalls;
         static size_t s_maxTris = 0; bool newMax = nTris > s_maxTris; if (newMax) s_maxTris = nTris;
         if (!(dc > 5) || (dc % 120 == 0) || newMax)
-            RCP_LOGI("RCP Frame #%u (%s): dl=0x%08X tris=%zu batches=%zu vtx=%u lit=%u mtx=%u zbTris=%u cullTris=%u texTris=%u rects=%u zclr=%u%s",
+            RCP_LOGI("RCP Frame #%u (%s): dl=0x%08X tris=%zu batches=%zu vtx=%u lit=%u mtx=%u zbTris=%u cullTris=%u texTris=%u rects=%u zclr=%u textures=%zu%s",
                      dc, f2?"F3DEX2":"Fast3D", rawDl, nTris, nBatches, g_stats.vtx, g_stats.litVtx, g_stats.mtx,
-                     g_stats.zbTris, g_stats.cullTris, g_stats.texTris, g_stats.rects, g_stats.zClears, newMax ? " [max]" : "");
+                     g_stats.zbTris, g_stats.cullTris, g_stats.texTris, g_stats.rects, g_stats.zClears, g_texCache.size(), newMax ? " [max]" : "");
     }
 }
 
 extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static std::vector<DrawBatch> s_batches;  // copia propia del hilo GL
-    static uint32_t s_uploadedSeq = 0;
+    static std::vector<GLuint> s_glTex;       // textura GL por indice de g_textures
+    static uint32_t s_uploadedSeq = 0, s_texGen = 0;
     static GLsizeiptr s_vboCap = 0;
+    static GLuint s_whiteTex = 0;
+    static GLint uTex = -1, uCc = -1, uAc = -1, uPrim = -1, uEnv = -1, uAlphaTest = -1;
     if (g_rcpProg && !glIsProgram(g_rcpProg)) {  // contexto EGL recreado: los objetos anteriores ya no existen
-        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
+        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear(); s_glTex.clear(); s_whiteTex = 0;
     }
     GLint prevVao = 0; glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
     if (!g_rcpProg) {
-        const char* vs = "#version 300 es\nlayout(location=0)in vec4 aP;layout(location=1)in vec4 aC;layout(location=2)in vec2 aUV;out vec4 vC;out vec2 vUV;void main(){vC=aC;vUV=aUV;gl_Position=aP;}\n";
-        const char* fs = "#version 300 es\nprecision mediump float;in vec4 vC;in vec2 vUV;out vec4 fC;void main(){fC=vC;}\n";
-        auto c = [](GLenum t, const char* s) { GLuint sh = glCreateShader(t); glShaderSource(sh, 1, &s, nullptr); glCompileShader(sh); return sh; };
+        const char* vs = "#version 300 es\nlayout(location=0)in vec4 aP;layout(location=1)in vec4 aC;layout(location=2)in vec2 aUV;out vec4 vC;out highp vec2 vUV;void main(){vC=aC;vUV=aUV;gl_Position=aP;}\n";
+        // Combinador de color RDP en un ciclo: (A - B) * C + D
+        const char* fs = R"(#version 300 es
+precision mediump float;
+in vec4 vC; in highp vec2 vUV; out vec4 fC;
+uniform sampler2D uTex; uniform ivec4 uCc; uniform ivec4 uAc; uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest;
+vec4 t;
+vec3 src(int i){ if(i==1||i==2) return t.rgb; if(i==3) return uPrim.rgb; if(i==4) return vC.rgb; if(i==5) return uEnv.rgb; return vec3(0.0); }
+vec3 mulSrc(int i){ if(i<6) return src(i); if(i==8||i==9) return vec3(t.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); return vec3(0.0); }
+float asrc(int i){ if(i==1||i==2) return t.a; if(i==3) return uPrim.a; if(i==4) return vC.a; if(i==5) return uEnv.a; if(i==6) return 1.0; return 0.0; }
+void main(){
+  t = texture(uTex, vUV);
+  vec3 a = uCc.x==6 ? vec3(1.0) : (uCc.x<6 ? src(uCc.x) : vec3(0.0));
+  vec3 b = uCc.y<6 ? src(uCc.y) : vec3(0.0);
+  vec3 c = mulSrc(uCc.z);
+  vec3 d = uCc.w==6 ? vec3(1.0) : (uCc.w<6 ? src(uCc.w) : vec3(0.0));
+  float ac = (uAc.z==0||uAc.z==6) ? 0.0 : asrc(uAc.z);
+  vec4 col = clamp(vec4((a-b)*c+d, (asrc(uAc.x)-asrc(uAc.y))*ac+asrc(uAc.w)), 0.0, 1.0);
+  if(uAlphaTest==1 && col.a<0.5) discard;
+  fC = col;
+}
+)";
+        auto c = [](GLenum type, const char* src) {
+            GLuint sh = glCreateShader(type); glShaderSource(sh, 1, &src, nullptr); glCompileShader(sh);
+            GLint ok = 0; glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+            if (!ok) { char log[512] = {0}; glGetShaderInfoLog(sh, 511, nullptr, log); RCP_LOGI("RCP shader error: %s", log); }
+            return sh; };
         GLuint v = c(GL_VERTEX_SHADER, vs), f = c(GL_FRAGMENT_SHADER, fs);
         g_rcpProg = glCreateProgram(); glAttachShader(g_rcpProg, v); glAttachShader(g_rcpProg, f); glLinkProgram(g_rcpProg);
         glDeleteShader(v); glDeleteShader(f);
+        uTex = glGetUniformLocation(g_rcpProg, "uTex"); uCc = glGetUniformLocation(g_rcpProg, "uCc"); uAc = glGetUniformLocation(g_rcpProg, "uAc");
+        uPrim = glGetUniformLocation(g_rcpProg, "uPrim"); uEnv = glGetUniformLocation(g_rcpProg, "uEnv"); uAlphaTest = glGetUniformLocation(g_rcpProg, "uAlphaTest");
         glGenVertexArrays(1, &g_rcpVao); glGenBuffers(1, &g_rcpVbo);
         glBindVertexArray(g_rcpVao); glBindBuffer(GL_ARRAY_BUFFER, g_rcpVbo);
         glEnableVertexAttribArray(0); glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)0);
         glEnableVertexAttribArray(1); glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)(4 * sizeof(float)));
         glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)(8 * sizeof(float)));
+        const uint32_t white = 0xFFFFFFFFu;
+        glActiveTexture(GL_TEXTURE0);
+        glGenTextures(1, &s_whiteTex); glBindTexture(GL_TEXTURE_2D, s_whiteTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         GLint linked = 0, depthBits = 0; glGetProgramiv(g_rcpProg, GL_LINK_STATUS, &linked); glGetIntegerv(GL_DEPTH_BITS, &depthBits);
         RCP_LOGI("RCP GL init: link=%d depthBits=%d", linked, depthBits);
     }
     glBindVertexArray(g_rcpVao); glBindBuffer(GL_ARRAY_BUFFER, g_rcpVbo);
+    glActiveTexture(GL_TEXTURE0);
     {
         std::lock_guard<std::mutex> lk(g_triMutex);
         if (g_submitSeq != s_uploadedSeq) {
@@ -283,22 +506,53 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
             if (bytes > s_vboCap) { s_vboCap = bytes * 2; glBufferData(GL_ARRAY_BUFFER, s_vboCap, nullptr, GL_DYNAMIC_DRAW); }
             glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, g_submittedTris.data());
             s_batches = g_submittedBatches; s_uploadedSeq = g_submitSeq;
+            if (s_texGen != g_submittedGen) {  // la cache del parser se vacio
+                for (GLuint id : s_glTex) if (id) glDeleteTextures(1, &id);
+                s_glTex.clear(); s_texGen = g_submittedGen;
+            }
+            // Subir a GL las texturas nuevas que usa este cuadro
+            size_t uploaded = 0;
+            for (const DrawBatch& b : s_batches) {
+                int idx = b.st.tex - 1;
+                if (idx < 0 || s_texGen != g_texGen || !((size_t)idx < g_textures.size())) continue;
+                if (s_glTex.size() <= (size_t)idx) s_glTex.resize((size_t)idx + 1, 0);
+                if (s_glTex[idx]) continue;
+                const TexImage& im = g_textures[idx];
+                auto wrap = [](uint8_t w) { return w == 0 ? GL_REPEAT : (w == 1 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE); };
+                glGenTextures(1, &s_glTex[idx]); glBindTexture(GL_TEXTURE_2D, s_glTex[idx]);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, im.w, im.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, im.rgba.data());
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap(im.wrapS)); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap(im.wrapT));
+                uploaded++;
+            }
+            static uint32_t s_logged = 0;
+            if (uploaded && s_logged < 12) { ++s_logged; RCP_LOGI("RCP GL: %zu texturas subidas (indices %zu) glError=0x%X", uploaded, s_glTex.size(), glGetError()); }
         }
     }
     if (s_batches.empty()) { glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0); return; }
     float asp = (float)viewportW / (float)viewportH, tAsp = 4.f / 3.f;
     int vw = (asp > tAsp) ? (int)(viewportH * tAsp) : viewportW, vh = (asp > tAsp) ? viewportH : (int)(viewportW / tAsp);
     glViewport((viewportW - vw) / 2, (viewportH - vh) / 2, vw, vh);
-    glUseProgram(g_rcpProg);
+    glUseProgram(g_rcpProg); glUniform1i(uTex, 0);
     glDepthMask(GL_TRUE); glClearDepthf(1.f); glClear(GL_DEPTH_BUFFER_BIT);
-    glDepthFunc(GL_LEQUAL); glFrontFace(GL_CCW);
+    glFrontFace(GL_CCW); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    auto color = [](GLint loc, uint32_t c) { glUniform4f(loc, ((c>>24)&255u)/255.f, ((c>>16)&255u)/255.f, ((c>>8)&255u)/255.f, (c&255u)/255.f); };
     for (const DrawBatch& b : s_batches) {
-        if (b.depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-        if (b.cull) { glEnable(GL_CULL_FACE); glCullFace(b.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE);
+        const DrawState& s = b.st;
+        if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS); glDepthMask(s.depthWrite ? GL_TRUE : GL_FALSE);
+        if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE);
+        if (s.blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+        glUniform4i(uCc, (s.cc0>>20)&15, (s.cc1>>28)&15, (s.cc0>>15)&31, (s.cc1>>15)&7);
+        glUniform4i(uAc, (s.cc0>>12)&7, (s.cc1>>12)&7, (s.cc0>>9)&7, (s.cc1>>9)&7);
+        color(uPrim, s.prim); color(uEnv, s.env); glUniform1i(uAlphaTest, s.alphaTest);
+        const int idx = s.tex - 1;
+        glBindTexture(GL_TEXTURE_2D, (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex);
         glDrawArrays(GL_TRIANGLES, b.first, b.count);
     }
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
-    glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+    glBindTexture(GL_TEXTURE_2D, 0);
     glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0);
     glViewport(0, 0, viewportW, viewportH);
 }
