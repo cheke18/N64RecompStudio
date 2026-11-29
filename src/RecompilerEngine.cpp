@@ -273,7 +273,7 @@ namespace
             const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
                                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
             if ((insn >> 26) != 0x03) continue;
-            const uint32_t vram = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
+            const uint32_t vram = (target.vram & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
             // El destino de la propia seccion; si no, todos los candidatos de otras (con dos o mas N64Recomp
             // resuelve la llamada en ejecucion)
             std::vector<const TomlEntry*> callees;

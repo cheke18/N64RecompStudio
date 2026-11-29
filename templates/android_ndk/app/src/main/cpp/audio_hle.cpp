@@ -28,6 +28,7 @@ struct AudioState {
     uint32_t loop = 0;                                   // A_SETLOOP
     int16_t book[16 * 8 * 2] = {};                       // A_LOADADPCM
     uint16_t envValue[3] = {}, envStep[3] = {};          // NEAD: volumen izquierdo, derecho y de reverberacion
+    int32_t rampRate[2] = {};                            // n_audio: incremento de volumen cada 8 muestras (Q16.16)
 };
 AudioState g_au;
 uint8_t g_dmem[0x10000];  // memoria de trabajo, en orden big-endian
@@ -432,7 +433,117 @@ void ensureStreamLocked() {
     AUD_LOGI("AAudio: flujo abierto a %u Hz (pedido %u Hz), inicio=%s", g_deviceRate.load(), rate, AAudio_convertResultToText(started));
 }
 
-// n_audio (Rare y otros): comparte los codigos de la ABI1 pero lleva los parametros dentro de cada comando. En la
+// ---- n_audio (Rare y otros) ------------------------------------------------------------------
+// Comparte los codigos de la ABI1, pero cada comando lleva sus parametros, las direcciones son fisicas y los
+// buferes de la memoria de trabajo son fijos: 184 muestras por tarea
+constexpr uint32_t kNaCount = 0x170;  // bytes por canal
+constexpr uint32_t kNaMain = 0x4F0, kNaMain2 = 0x660, kNaDryLeft = 0x9D0, kNaDryRight = 0xB40, kNaWetLeft = 0xCB0,
+                   kNaWetRight = 0xE20;
+
+// Mezcla la voz en los canales seco y de reverberacion con una rampa lineal de volumen por muestra
+void envMixerLinear(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
+    int32_t value[2], step[2], target[2];
+    int32_t dry, wet;
+    if (flags & A_INIT) {
+        for (int c = 0; c < 2; ++c) { value[c] = g_au.volume[c] * 65536; step[c] = g_au.rampRate[c] / 8; target[c] = g_au.target[c] * 65536; }
+        dry = g_au.dry; wet = g_au.wet;
+    } else {
+        wet = ramRead16(r, stateAddr); dry = ramRead16(r, stateAddr + 2u);
+        for (int c = 0; c < 2; ++c) {
+            target[c] = ramRead16(r, stateAddr + 4u + c * 2u) * 65536;
+            step[c] = ramRead32(r, stateAddr + 8u + c * 4u);
+            value[c] = ramRead32(r, stateAddr + 16u + c * 4u);
+        }
+    }
+    const uint32_t buffers[4] = { kNaDryLeft, kNaDryRight, kNaWetLeft, kNaWetRight };
+    for (uint32_t i = 0; i < kNaCount / 2; ++i) {
+        int32_t volume[2];
+        for (int c = 0; c < 2; ++c) {
+            int64_t next = (int64_t)value[c] + step[c];
+            if (step[c] <= 0 ? next <= target[c] : next >= target[c]) { next = target[c]; step[c] = 0; }
+            value[c] = (int32_t)next;
+            volume[c] = value[c] >> 16;
+        }
+        const int32_t gains[4] = { clamp16(((int64_t)volume[0] * dry + 0x4000) >> 15), clamp16(((int64_t)volume[1] * dry + 0x4000) >> 15),
+                                   clamp16(((int64_t)volume[0] * wet + 0x4000) >> 15), clamp16(((int64_t)volume[1] * wet + 0x4000) >> 15) };
+        const int32_t sample = dmemRead(kNaMain + i * 2u);
+        for (int b = 0; b < 4; ++b) {
+            const uint32_t at = buffers[b] + i * 2u;
+            dmemWrite(at, clamp16(dmemRead(at) + (((int64_t)sample * gains[b]) >> 15)));
+        }
+    }
+    ramWrite16(r, stateAddr, (int16_t)wet); ramWrite16(r, stateAddr + 2u, (int16_t)dry);
+    for (int c = 0; c < 2; ++c) {
+        ramWrite16(r, stateAddr + 4u + c * 2u, (int16_t)(target[c] >> 16));
+        ramWrite32(r, stateAddr + 8u + c * 4u, step[c]);
+        ramWrite32(r, stateAddr + 16u + c * 4u, value[c]);
+    }
+}
+
+// Variante comun (Banjo-Kazooie, GoldenEye) y la de Donkey Kong 64 (0x07 / 0x08 tambien mezclan). La
+// decodificacion MP3 de algunos juegos posteriores no esta: esas voces quedan mudas
+void runNAudioCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
+    const uint32_t op = w0 >> 24, flags = (w0 >> 16) & 0xFFu;
+    switch (op) {
+        case 0x01:                                                                         // ADPCM
+            g_au.in = (uint16_t)(((w1 >> 12) & 0xFu) + kNaMain);
+            g_au.out = (uint16_t)((w1 & 0xFFFu) + kNaMain);
+            g_au.count = (uint16_t)((w1 >> 16) & 0xFFFu);
+            adpcm(r, w1 >> 28, w0 & kRdramMask);
+            break;
+        case 0x02: clearBuffer((w0 + kNaMain) & 0xFFFFu, w1 & 0xFFFu); break;             // CLEARBUFF
+        case 0x03: g_au.volume[1] = (int16_t)w0; envMixerLinear(r, flags, w1 & kRdramMask); break;  // ENVMIXER
+        case 0x04: case 0x06: {                                                            // LOADBUFF / SAVEBUFF
+            const uint32_t count = alignUp((w0 >> 12) & 0xFFFu, 8), dmem = ((w0 & 0xFFFu) + kNaMain) & ~3u;
+            const uint32_t address = w1 & kRdramMask & ~7u;
+            for (uint32_t i = 0; i < count; ++i) {
+                if (op == 0x04) g_dmem[(dmem + i) & kDmemMask] = ramRead8(r, address + i);
+                else ramWrite8(r, address + i, g_dmem[(dmem + i) & kDmemMask]);
+            }
+            break;
+        }
+        case 0x05:                                                                         // RESAMPLE
+            g_au.in = (uint16_t)(((w1 >> 2) & 0xFFFu) + kNaMain);
+            g_au.out = (uint16_t)((w1 & 3u) ? kNaMain2 : kNaMain);
+            g_au.count = kNaCount;
+            resample(r, w1 >> 30, (w1 >> 14) & 0xFFFFu, w0 & kRdramMask);
+            break;
+        case 0x09:                                                                         // SETVOL
+            if (flags & A_VOL) {
+                if (flags & A_LEFT) { g_au.volume[0] = (int16_t)w0; g_au.dry = (int16_t)(w1 >> 16); g_au.wet = (int16_t)w1; }
+                else { g_au.target[1] = (int16_t)w0; g_au.rampRate[1] = (int32_t)w1; }
+            } else { g_au.target[0] = (int16_t)w0; g_au.rampRate[0] = (int32_t)w1; }
+            break;
+        case 0x0A: dmemMove((w0 + kNaMain) & 0xFFFFu, ((w1 >> 16) + kNaMain) & 0xFFFFu, w1 & 0xFFFFu); break;  // DMEMMOVE
+        case 0x0B: {                                                                       // LOADADPCM
+            const uint32_t bytes = std::min<uint32_t>(w0 & 0xFFFFu, sizeof(g_au.book)), from = w1 & kRdramMask;
+            for (uint32_t i = 0; i < bytes / 2; ++i) g_au.book[i] = ramRead16(r, from + i * 2u);
+            break;
+        }
+        case 0x07: case 0x08:                                                              // MIXER (Donkey Kong 64)
+        case 0x0C: {                                                                       // MIXER
+            const uint32_t from = (w1 >> 16) + kNaMain, to = (w1 & 0xFFFFu) + kNaMain;
+            const int32_t gain = (int16_t)w0;
+            for (uint32_t i = 0; i < kNaCount; i += 2)
+                dmemWrite(to + i, clamp16(dmemRead(to + i) + ((dmemRead(from + i) * gain) >> 15)));
+            break;
+        }
+        case 0x0D:                                                                         // INTERLEAVE
+            g_au.out = kNaMain; g_au.count = kNaCount;
+            interleave(kNaDryLeft, kNaDryRight);
+            break;
+        case 0x0E:                                                                         // parte baja de la rampa derecha
+            g_au.rampRate[1] = (int32_t)(((uint32_t)g_au.rampRate[1] & 0xFFFF0000u) | (w1 & 0xFFFFu));
+            break;
+        case 0x0F: g_au.loop = w1 & kRdramMask; break;                                     // SETLOOP
+        case 0x00: break;
+        default:
+            if (g_unknown++ < 8) AUD_LOGI("Audio HLE: comando n_audio desconocido %08X %08X", w0, w1);
+            break;
+    }
+}
+
+// n_audio se reconoce porque comparte los codigos de la ABI1 pero lleva los parametros en el comando. En la
 // ABI1, cargar y guardar bufer (0x04 / 0x06) solo usan la direccion: su primera palabra es el codigo a secas
 bool isNAudioList(const uint8_t* r, uint32_t list, uint32_t size) {
     for (uint32_t off = 0; off + 8 <= size; off += 8) {
@@ -459,10 +570,14 @@ void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
         }
         return;
     }
-    // Interpretarla como ABI1 escribiria en cualquier parte de la memoria del juego: sin sonido
+    // Una vez reconocido, todas las listas del juego son n_audio (algunas no cargan ni guardan nada)
     static bool s_nAudio = false;
     if (s_nAudio || isNAudioList(rdram, list, dataSize)) {
-        if (!s_nAudio) { s_nAudio = true; AUD_LOGI("Audio HLE: microcodigo n_audio no soportado; el juego sigue sin sonido"); }
+        if (!s_nAudio) { s_nAudio = true; AUD_LOGI("Audio HLE: microcodigo n_audio"); }
+        for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {
+            ++g_commands;
+            runNAudioCommand(rdram, (uint32_t)ramRead32(rdram, list + off), (uint32_t)ramRead32(rdram, list + off + 4));
+        }
         return;
     }
     for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {

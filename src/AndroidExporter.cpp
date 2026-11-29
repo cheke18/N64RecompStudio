@@ -1137,7 +1137,7 @@ copiedCount++;
                 std::string hexPart = fn.substr(5, 8);
                 char* endp = nullptr;
                 uint32_t addr = static_cast<uint32_t>(std::strtoul(hexPart.c_str(), &endp, 16));
-                if (endp && *endp == '\0' && addr >= 0x80000000u)
+                if (endp && *endp == '\0' && addr >= 0x70000000u)
                 {
                     entries.emplace_back(addr, fn);
                 }
@@ -1216,6 +1216,9 @@ copiedCount++;
             tblOut << "        if (kFuncTable[mid].vram < target) lo = mid + 1;\n";
             tblOut << "        else hi = mid;\n";
             tblOut << "    }\n";
+            // Codigo que se ejecuta en 0x70000000 (GoldenEye, Perfect Dark): el arranque lo pide por su direccion KSEG0
+            if (!entries.empty() && entries.front().first < 0x80000000u)
+                tblOut << "    if (target >= 0x80000000u && target < 0x80100000u) return get_function((int32_t)(target - 0x10000000u));\n";
             tblOut << "    return " << notFound << ";\n";
             tblOut << "}\n";
             logs.push_back("Tabla de funciones VRAM generada: " + std::to_string(entries.size()) + " entradas.");
