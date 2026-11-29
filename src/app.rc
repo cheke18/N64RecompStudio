@@ -1,0 +1,6 @@
+// Icono y logo de N64RecompStudio.exe (rutas relativas a este archivo)
+#include <winres.h>
+#include "resource.h"
+
+IDI_APPICON ICON "app.ico"
+IDR_STUDIO_LOGO RCDATA "../assets/studio_logo.png"

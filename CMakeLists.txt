@@ -28,8 +28,14 @@ target_include_directories(studio_core PUBLIC
 
 add_executable(N64RecompStudio
     src/main.cpp
+    src/StudioLogo.cpp
+    src/app.rc
     ${IMGUI_SOURCES}
 )
+
+# El compilador de recursos no sigue estas dependencias por si solo
+set_source_files_properties(src/app.rc PROPERTIES OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/app.ico;${CMAKE_CURRENT_SOURCE_DIR}/assets/studio_logo.png")
 
 target_include_directories(N64RecompStudio PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -44,6 +50,8 @@ target_link_libraries(N64RecompStudio PRIVATE
     d3dcompiler
     comdlg32
     shell32
+    ole32
+    windowscodecs
 )
 
 target_link_libraries(N64RecompStudio PRIVATE

@@ -19,6 +19,8 @@
 #include "RomAnalyzer.h"
 #include "RecompilerEngine.h"
 #include "AndroidExporter.h"
+#include "StudioLogo.h"
+#include "resource.h"
 
 using StringList = std::vector<std::string>;
 
@@ -58,6 +60,7 @@ static char g_keyPassBuf[128] = "";
 
 static std::atomic<bool> g_isBusy { false };
 static HWND g_mainHwnd = nullptr;
+static StudioLogo g_logo;
 static std::mutex g_logsMutex;
 static std::vector<LogEntry> g_logs;
 static size_t g_lastSectionStart = 0;
@@ -297,6 +300,41 @@ switch (msg)
 return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
+// Icono incrustado, al tamano que Windows usa para la barra de titulo (pequeno) o la barra de tareas (grande)
+static HICON loadAppIcon(HINSTANCE instance, bool big)
+{
+    // La aplicacion no declara soporte DPI: Windows le da medidas a 96 ppp y ampliaria el icono ya reducido
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    int scale = 100;
+    const int logicalWidth = GetSystemMetrics(SM_CXSCREEN);
+    if (logicalWidth > 0 && EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode))
+        scale = std::max(100, MulDiv(static_cast<int>(mode.dmPelsWidth), 100, logicalWidth));
+    return static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+        MulDiv(GetSystemMetrics(big ? SM_CXICON : SM_CXSMICON), scale, 100),
+        MulDiv(GetSystemMetrics(big ? SM_CYICON : SM_CYSMICON), scale, 100), LR_DEFAULTCOLOR));
+}
+
+// Panel de inicio: el logo completo, centrado y ajustado al espacio disponible
+static void drawStartPanel()
+{
+    const char* hint = "Selecciona una ROM de Nintendo 64 para empezar";
+    const ImVec2 area = ImGui::GetContentRegionAvail();
+    const float lineHeight = ImGui::GetTextLineHeightWithSpacing();
+    float height = std::min(area.y - lineHeight - 4.0f, 560.0f);
+    height = std::min(height, area.x / g_logo.fullAspect);
+    if (g_logo.full && height > 40.0f)
+    {
+        const float width = height * g_logo.fullAspect;
+        const ImVec2 start = ImGui::GetCursorPos();
+        const float top = start.y + std::max(0.0f, (area.y - height - lineHeight) * 0.5f);
+        ImGui::SetCursorPos(ImVec2(start.x + std::max(0.0f, (area.x - width) * 0.5f), top));
+        ImGui::Image((ImTextureID)(intptr_t)g_logo.full, ImVec2(width, height));
+        ImGui::SetCursorPosX(start.x + std::max(0.0f, (area.x - ImGui::CalcTextSize(hint).x) * 0.5f));
+    }
+    ImGui::TextDisabled("%s", hint);
+}
+
 static void workerRecompile(std::string outDir)
 {
     StringList localLogs;
@@ -345,6 +383,8 @@ sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,
 hInstance, nullptr, nullptr, nullptr, nullptr,
 L"N64RecompStudioWnd", nullptr
 };
+wc.hIcon = loadAppIcon(hInstance, true);
+wc.hIconSm = loadAppIcon(hInstance, false);
 RegisterClassExW(&wc);
 HWND hwnd = CreateWindowW(
 wc.lpszClassName,
@@ -359,6 +399,8 @@ if (!CreateDeviceD3D(hwnd))
     return 1;
 }
 g_mainHwnd = hwnd;
+SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
+SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
 ShowWindow(hwnd, SW_SHOWDEFAULT);
 UpdateWindow(hwnd);
 IMGUI_CHECKVERSION();
@@ -374,6 +416,8 @@ style.WindowRounding = 4.0f;
 style.FrameRounding = 4.0f;
 ImGui_ImplWin32_Init(hwnd);
 ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+if (!loadStudioLogo(g_pd3dDevice, g_logo))
+    appendLog("Aviso: no se pudo cargar el logo incrustado.");
 bool done = false;
 while (!done)
 {
@@ -404,8 +448,18 @@ while (!done)
     ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
     ImGui::Begin("MainHost", nullptr, hostFlags);
+    float titleTop = ImGui::GetCursorPosY();
+    if (g_logo.emblem)
+    {
+        const float side = 36.0f;
+        titleTop += (side - ImGui::GetTextLineHeight()) * 0.5f;
+        ImGui::Image((ImTextureID)(intptr_t)g_logo.emblem, ImVec2(side, side));
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(titleTop);
+    }
     ImGui::TextColored(ImVec4(0.25f, 0.75f, 1.0f, 1.0f), "N64RecompStudio");
     ImGui::SameLine();
+    ImGui::SetCursorPosY(titleTop);
     ImGui::TextDisabled("| MIPS Static Recompiler & Port Builder");
     ImGui::Separator();
     static float leftWidth = 460.0f;
@@ -581,6 +635,10 @@ if (consoleHeight > availH - 140.0f) consoleHeight = std::max(120.0f, availH - 1
 float tableHeight = availH - consoleHeight - 8.0f;
     if (tableHeight < 150.0f) tableHeight = 150.0f;
     ImGui::BeginChild("FunctionsChild", ImVec2(0, tableHeight), true);
+    if (!g_romLoaded)
+        drawStartPanel();
+    else
+    {
     ImGui::TextColored(ImVec4(0.30f, 0.75f, 0.95f, 1.0f),
     "FUNCIONES MIPS DETECTADAS (%llu)",
     static_cast<unsigned long long>(g_analyzer.getTotalFunctions()));
@@ -610,6 +668,7 @@ float tableHeight = availH - consoleHeight - 8.0f;
             }
         }
         ImGui::EndTable();
+    }
     }
     ImGui::EndChild();
     ImGui::BeginChild("ConsoleChild", ImVec2(0, 0), true);
@@ -669,6 +728,7 @@ float tableHeight = availH - consoleHeight - 8.0f;
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     g_pSwapChain->Present(1, 0);
 }
+releaseStudioLogo(g_logo);
 ImGui_ImplDX11_Shutdown();
 ImGui_ImplWin32_Shutdown();
 ImGui::DestroyContext();
