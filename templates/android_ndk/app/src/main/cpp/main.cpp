@@ -508,7 +508,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         }
         uint32_t off = (rawEp2 >= 0x80000000u && rawEp2 < 0x80800000u) ? (rawEp2 - 0x80000000u) : 0x400u;
         size_t payload = std::min<size_t>((size_t)(size - 0x1000), (8 * 1024 * 1024) - off);
-        std::memcpy(g_rdram + off, buf + 0x1000, payload);
+        for (size_t i = 0; i < payload; ++i) g_rdram[(off + i) ^ 3u] = buf[0x1000 + i];
     }
     AAsset_close(asset);
     return true;
@@ -729,7 +729,7 @@ extern "C" void android_main(struct android_app* state) {
         if (f % 120 == 1) {
             LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u",
                  g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(),
-                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); { static bool s_d26 = false; if (!s_d26 && g_dmaCount.load() >= 26u) { s_d26 = true; uint32_t p68 = (uint32_t)n64_mem_read32(g_rdram, 0x8033B068u); uint32_t tdl = (p68 >= 0x80050000u && p68 < 0x80380000u) ? (uint32_t)n64_mem_read32(g_rdram, p68 + 0x30u) : 0u; LOGI("DMA26_PROBE: p68=0x%08X taskDl=0x%08X t5Fn=0x%08X", p68, tdl, g_lastThread5Fn.load()); } } LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load()); {
+                 g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load()); {
             uint32_t p68=(uint32_t)n64_mem_read32(g_rdram,0x8033B068u), p6c=(uint32_t)n64_mem_read32(g_rdram,0x8033B06Cu);
             uint32_t g0=(uint32_t)n64_mem_read32(g_rdram,0x80207D50u), g1=(uint32_t)n64_mem_read32(g_rdram,0x80207D54u);
             uint32_t e0=(p6c>=0x80207D70u && p6c<0x80250000u)?(uint32_t)n64_mem_read32(g_rdram,p6c-0x10u):0u;

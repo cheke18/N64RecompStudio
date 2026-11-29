@@ -11,6 +11,7 @@
   - `BOOTPROC` (`0x80246DF8`) inicia hilos `1`, `0`, `3`, `4` (audio) y `5` (`thread5_game_loop` en `0x80248AF0`).
   - `n64_os_pi_start_dma` entrega confirmacion inmediata a `ioMesg->hdr.retQueue` (`+0x04`).
   - `n64_os_recv_mesg` desbloquea colas criticas a 60 Hz (`spins == 16`): `0x8033B010` (`gSPTaskDoneQueue` -> `2u`), `0x8033B028` (`gGfxVblankQueue` -> `1u`), `0x8033AE08` (`gIntrMesgQueue` -> `0x66`/`0x68`), y `0x8033AF78` (`gDmaMesgQueue`).
+- **Carga del segmento main (28-nov-2026):** `loadRomFromAssets` debe copiar con `g_rdram[(off+i)^3u]` (antes `memcpy` crudo dejaba la `.data` con bytes invertidos: `gAudioHeapSize` leia `0x50110300` y `audio_init` borraba toda la RAM en carrera con el hilo 5). Con el fix: `sp/draws` suben sin parar (>3200, `dma=41`).
 - **Segmento `.engine` y `LevelCommandTable`:**
   - `func_80248824` (`load_engine_code_segment`) recompilado nativamente en `funcs_70.c`.
   - Tabla `.data` de `.engine` (`0x00108624`..`0x00108A08`, `0x3E4` bytes) restaurada en `0x8038B8A4` (corregido 28-nov-2026: antes `0x8038B800`, desplazada 0xA4). Verificado: `sStackTop` (`0x8038B8B0`) = `0x8038BDA0` y `LevelCommandTable[0]` (`0x8038B8B8`) = `0x8037E2C4` (load_and_execute); cmd 0x3C = `0x80380434`. Solo se restaura si `0x8038B8B8 != 0x8037E2C4`.
