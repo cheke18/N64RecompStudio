@@ -21,6 +21,17 @@ struct FunctionInfo {
     uint32_t size;
 };
 
+// Seccion de codigo sin comprimir deducida de la ROM (la primera es el segmento principal)
+struct CodeSection {
+    uint32_t rom = 0, vram = 0, size = 0, textEnd = 0;  // textEnd: fin del codigo (vram)
+    uint32_t votes = 0, secondVotes = 0;                // destinos JAL que apoyan la direccion elegida y la segunda
+    bool fromLoadReference = false;                     // limites tomados de una referencia de carga del juego
+    bool recompile = true;                              // false si se solapa en vram con otra seccion
+};
+
+// Bloque comprimido cuyo contenido parece codigo (solo informativo)
+struct CompressedCode { std::string format; uint32_t rom, size, returns, vram; };
+
 class RomAnalyzer {
 public:
     RomAnalyzer();
@@ -44,7 +55,7 @@ public:
     // Exporta los datos a un archivo .toml
     bool exportToml(const std::string& outputPath) const;
 
-    // Rangos de codigo real {vramInicio, vramFin} del juego, si se conocen (vacio = desconocidos).
+    // Rangos de codigo real {vramInicio, vramFin} detectados (vacio = desconocidos).
     // Fuera de ellos las entradas del .toml son datos o alias y no merece la pena recompilarlas.
     std::vector<std::pair<uint32_t, uint32_t>> codeRanges() const;
 
@@ -53,6 +64,9 @@ public:
     const std::vector<FunctionInfo>& getFunctions() const { return functions_; }
     uint64_t getTotalFunctions() const { return functions_.size(); }
     const std::string& getFilePath() const { return filePath_; }
+    const std::vector<CodeSection>& getSections() const { return sections_; }
+    const std::vector<CompressedCode>& getCompressedCode() const { return compressed_; }
+    const std::vector<std::string>& getDetectionLog() const { return detectionLog_; }
 
     // Establece los datos de la ROM cargada
     void setRomData(const std::vector<uint8_t>& romData) { romData_ = romData; }
@@ -66,6 +80,12 @@ public:
     const std::vector<std::string>& getLogs() const { return logs_; }
 
 private:
+    void detectSections(const uint8_t* data, size_t size);
+    uint32_t mainVram() const;
+
+    std::vector<CodeSection> sections_;
+    std::vector<CompressedCode> compressed_;
+    std::vector<std::string> detectionLog_;
     RomHeader header_;
     std::vector<FunctionInfo> functions_;
     std::vector<uint8_t> romData_; // Almacena los datos de la ROM cargada

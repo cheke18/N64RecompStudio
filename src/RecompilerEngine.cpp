@@ -340,6 +340,8 @@ bool RecompilerEngine::recompileRom(
         outFile.close();
     }
 
+    logs.insert(logs.end(), analyzer.getDetectionLog().begin(), analyzer.getDetectionLog().end());
+
     if (!analyzer.exportToml((absOutDir / "symbols.toml").string()))
     {
         logs.push_back("ERROR: No se pudo exportar symbols.toml");
