@@ -42,6 +42,7 @@ static uint32_t getN64TickCount() {
     return (uint32_t)(ns / 21ULL); // ~46.875 MHz (mitad de reloj CPU 93.75 MHz)
 }
 #include <thread>
+#include <cctype>
 #include <vector>
 #include <algorithm>
 #include <array>
@@ -347,15 +348,41 @@ static void formatControllerPak(std::vector<uint8_t>& pak) {
     }
 }
 
+// Carpeta de partidas propia de esta ROM: <datos>/saves/<ID>-<huella de todo su contenido>. Android ya separa los
+// datos por aplicacion, pero dos ROMs con el mismo identificador (un hack, una traduccion u otra revision) comparten
+// aplicacion: asi ninguna ve ni pisa las partidas de otra. Vacia si no se puede crear (entonces no se guarda)
+static std::string romSaveDir(const char* base) {
+    if (!base || g_romCopy.size() < 0x1000) return "";
+    uint64_t hash = 0xCBF29CE484222325ull;  // FNV-1a por palabras de 8 bytes
+    for (size_t at = 0; at < g_romCopy.size(); at += 8) {
+        uint64_t word = 0;
+        std::memcpy(&word, g_romCopy.data() + at, std::min<size_t>(8, g_romCopy.size() - at));
+        hash = (hash ^ word) * 0x100000001B3ull;
+        hash ^= hash >> 32;  // la multiplicacion solo arrastra hacia arriba: sin esto dos cambios podrian anularse
+    }
+    char id[5] = {};
+    for (int i = 0; i < 4; ++i) { const char c = (char)g_romCopy[0x3B + i]; id[i] = std::isalnum((unsigned char)c) ? c : '_'; }
+    char name[32] = {};
+    std::snprintf(name, sizeof(name), "%s-%016llx", id, (unsigned long long)hash);
+    const std::string root = std::string(base) + "/saves", dir = root + "/" + name;
+    mkdir(root.c_str(), 0700);
+    mkdir(dir.c_str(), 0700);
+    struct stat info{};
+    if (stat(dir.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) { LOGE("Guardado: no se pudo crear %s", dir.c_str()); return ""; }
+    return dir;
+}
+
 static void loadSaves(const char* dir) {
     std::lock_guard<std::mutex> lk(g_saveMutex);
     formatControllerPak(g_pak.data);  // lo sustituye el archivo guardado, si existe
-    g_saveDir = dir ? dir : "";
+    g_saveDir = romSaveDir(dir);
+    LOGI("Partidas de esta ROM en: %s", g_saveDir.empty() ? "(sin carpeta: no se guardara)" : g_saveDir.c_str());
     // Juegos conocidos con EEPROM de 16 Kbit; el resto se declara de 4 Kbit (se guardan 2 KB en ambos casos)
     static const char* const k16k[] = { "NB7", "NDO", "NFU", "NPD", "NMV", "NMX" };
     for (const char* id : k16k)
         if (g_romCopy.size() > 0x3E && std::memcmp(g_romCopy.data() + 0x3B, id, 3) == 0) g_eeprom16k = true;
     for (SaveStore* store : { &g_eeprom, &g_sram, &g_flash, &g_pak }) {
+        if (g_saveDir.empty()) break;
         const std::string path = g_saveDir + "/" + store->name;
         if (FILE* f = std::fopen(path.c_str(), "rb")) {
             const size_t read = std::fread(store->data.data(), 1, store->data.size(), f);
@@ -1823,6 +1850,7 @@ static StateOp g_stateOp;
 static void applyMenu(MenuAction action);
 
 static void startStateOp(bool loading) {
+    if (g_saveDir.empty()) { menu_set_status("No hay carpeta de partidas"); return; }
     const int slot = menu_settings().slot;
     struct stat info{};
     if (loading && stat(statePath(slot).c_str(), &info) != 0) { menu_set_status("Esa ranura está vacía"); return; }
