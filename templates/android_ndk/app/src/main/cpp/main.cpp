@@ -57,7 +57,9 @@ static std::atomic<uint32_t> g_mmioOps{ 0 };
 static std::atomic<uint32_t> g_lastMmioRead{ 0 };
 static std::atomic<uint32_t> g_lastMmioWrite{ 0 };
 extern "C" std::atomic<uint32_t> g_lastFuncCall{ 0 };
-extern "C" void n64_trace_func(uint32_t vram) { g_lastFuncCall = vram; if (tl_threadId == 5) g_lastThread5Fn = vram; }
+extern "C" void n64_trace_func(uint32_t vram) {  // se llama en cada funcion recompilada: sin barreras de memoria
+    g_lastFuncCall.store(vram, std::memory_order_relaxed); if (tl_threadId == 5) g_lastThread5Fn.store(vram, std::memory_order_relaxed);
+}
 
 struct PadState {
     std::atomic<uint16_t> buttons{ 0 };
@@ -131,9 +133,30 @@ static std::mutex g_mqMutex;
 static std::set<uint32_t> g_blockingQueues;   // solo para registrar cada cola una vez
 static std::multiset<uint32_t> g_waitingQueues; // colas con un hilo bloqueado ahora mismo
 
+// ---- Perfilado ligero: una linea PERF cada 5 s ----
+#include <map>
+#include <mutex>
+static uint64_t perfNowNs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct WaitPerf { uint32_t waits = 0, forced = 0, pending = 0; uint64_t ns = 0; };
+static std::map<uint64_t, WaitPerf> g_waitPerf;  // (hilo << 32) | cola; protegido por g_mqMutex
+struct RenderPerf { uint64_t blitNs = 0, rcpNs = 0, hudNs = 0, swapNs = 0, idleNs = 0; uint32_t frames = 0; };
+static RenderPerf g_renderPerf;  // solo el hilo de render
+
+// ---- VBlank a 60 Hz y entrega de eventos ----
+#include <condition_variable>
+static std::condition_variable g_mqCv;  // se avisa al encolar un mensaje y en cada VBlank
+static uint32_t g_vblankTick = 0;       // protegido por g_mqMutex
+// Una cola atendida por pulsos periodicos guarda, como en la consola, el evento que llego mientras nadie
+// esperaba: la siguiente espera lo recibe sin aguardar otro VBlank. Protegido por g_mqMutex.
+struct QueueHistory { uint32_t tick = 0; bool periodic = false, pulsed = false; };
+static std::map<uint32_t, QueueHistory> g_queueHistory;
+static std::atomic<bool> g_padDirty{ true };  // el mando cambio: redibujar sin esperar un cuadro del juego
+
 static std::vector<uint8_t> g_romCopy;
 extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx);
-static void pulseOsEventQueues(uint8_t* rdram);
+static void pulseOsEventQueues(uint8_t* rdram, bool vblank);
 static uint32_t g_loadedSpTaskAddr = 0;
 
 extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
@@ -177,7 +200,7 @@ extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
              t, taskVaddr, taskType, rcp_hle_get_draw_calls());
     }
     g_miIntr.fetch_or(0x21u); if (g_viEventQueue.load() == 0u) { g_viEventQueue.store(0x8033AE08u); g_viEventMsg.store(0x66u); }
-    pulseOsEventQueues(rdram);
+    pulseOsEventQueues(rdram, false);
 }
 
 // ---- Mando (HLE de libultra: osContInit / osContStartReadData / osContGetReadData) ----
@@ -279,8 +302,12 @@ extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
     uint32_t msg = (uint32_t)ctx->r5;
     if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
 
-    std::lock_guard<std::mutex> lk(g_mqMutex);
-    ctx->r2 = enqueueMesgLocked(rdram, mq, msg);
+    {
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        ctx->r2 = enqueueMesgLocked(rdram, mq, msg);
+        if (ctx->r2 == 0) g_queueHistory[mq].pulsed = false;
+    }
+    g_mqCv.notify_all();
 }
 
 extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
@@ -299,49 +326,86 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     }
     // Una cola puede vivir en la pila: solo es valido escribir en ella mientras su duenio espera
     struct WaitScope {
-        uint32_t q; bool on;
-        WaitScope(uint32_t queue, bool active) : q(queue), on(active) { if (on) { std::lock_guard<std::mutex> lk(g_mqMutex); g_waitingQueues.insert(q); } }
-        ~WaitScope() { if (on) { std::lock_guard<std::mutex> lk(g_mqMutex); auto it = g_waitingQueues.find(q); if (it != g_waitingQueues.end()) g_waitingQueues.erase(it); } }
+        uint32_t q; bool on; bool forced = false, pending = false; uint64_t t0 = 0;
+        WaitScope(uint32_t queue, bool active) : q(queue), on(active) { if (on) { t0 = perfNowNs(); std::lock_guard<std::mutex> lk(g_mqMutex); g_waitingQueues.insert(q); } }
+        ~WaitScope() {
+            if (!on) return;
+            std::lock_guard<std::mutex> lk(g_mqMutex);
+            auto it = g_waitingQueues.find(q); if (it != g_waitingQueues.end()) g_waitingQueues.erase(it);
+            WaitPerf& p = g_waitPerf[((uint64_t)tl_threadId << 32) | q]; ++p.waits; p.forced += forced; p.pending += pending; p.ns += perfNowNs() - t0;
+        }
     } waitScope(mq, flag == 1);
 
-    for (int spins = 0; spins < 5000; ++spins) {
-        {
-            std::lock_guard<std::mutex> lk(g_mqMutex);
-            int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
-            int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
-            int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
-            uint32_t msgArr    = (uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u));
-            if (msgCount <= 0) msgCount = 1;
+    const bool special = mq == 0x8033B010u || mq == 0x8033B028u || mq == 0x8033AE08u || mq == 0x8033B140u;
+    const uint64_t start = perfNowNs();
+    std::unique_lock<std::mutex> lk(g_mqMutex);  // se libera antes de que se destruya waitScope
+    for (;;) {
+        int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
+        int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
+        int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
+        uint32_t msgArr    = (uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u));
+        if (msgCount <= 0) msgCount = 1;
 
-            if (validCount > 0) {
-                uint32_t val = (msgArr >= 0x80000400u && msgArr < 0x80800000u)
-                    ? (uint32_t)n64_mem_read32(rdram, (uint64_t)(msgArr + (uint32_t)(first * 4)))
-                    : 0u;
-                if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) {
-                    n64_mem_write32(rdram, (uint64_t)msgOutPtr, val);
-                }
-                n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)((first + 1) % msgCount));
-                n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount - 1));
-                ctx->r2 = 0;
-                return;
+        if (validCount > 0) {
+            uint32_t val = (msgArr >= 0x80000400u && msgArr < 0x80800000u)
+                ? (uint32_t)n64_mem_read32(rdram, (uint64_t)(msgArr + (uint32_t)(first * 4)))
+                : 0u;
+            if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) {
+                n64_mem_write32(rdram, (uint64_t)msgOutPtr, val);
             }
-        }
-        if (flag != 1) { ctx->r2 = -1; return; }
-        if (spins == 16 && (mq == 0x8033B010u || mq == 0x8033B028u || mq == 0x8033AE08u || mq == 0x8033B140u)) {
-            uint32_t ev = (mq == 0x8033B140u) ? 0u : (mq == 0x8033B010u) ? 2u : ((mq == 0x8033B028u) ? 1u : 0x66u);  // solo vblank: 0x68 es MESG_NMI_REQUEST (boton reset)
-            if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, ev);
+            n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)((first + 1) % msgCount));
+            n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount - 1));
+            if (flag == 1) { QueueHistory& h = g_queueHistory[mq]; h.tick = g_vblankTick; h.periodic = h.pulsed; }
             ctx->r2 = 0;
             return;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (flag != 1) { ctx->r2 = -1; return; }
+        auto h = g_queueHistory.find(mq);
+        if (h != g_queueHistory.end() && h->second.periodic && g_vblankTick != h->second.tick && g_vblankTick - h->second.tick <= 8u) {
+            if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, 0u);
+            h->second.tick = g_vblankTick;
+            ctx->r2 = 0;
+            waitScope.pending = true;
+            return;
+        }
+        const uint64_t waited = perfNowNs() - start;
+        if (special && waited >= 18000000ull) {
+            uint32_t ev = (mq == 0x8033B140u) ? 0u : (mq == 0x8033B010u) ? 2u : ((mq == 0x8033B028u) ? 1u : 0x66u);  // solo vblank: 0x68 es MESG_NMI_REQUEST (boton reset)
+            if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, ev);
+            g_queueHistory[mq] = { g_vblankTick, true, true };
+            ctx->r2 = 0;
+            waitScope.forced = true;
+            return;
+        }
+        if (waited >= 5000000000ull) break;
+        g_mqCv.wait_for(lk, std::chrono::milliseconds(4));  // el plazo cubre escrituras que no pasan por send
     }
     ctx->r2 = -1;
 }
 
-static void pulseOsEventQueues(uint8_t* rdram) {
-    std::lock_guard<std::mutex> lk(g_mqMutex);
-    for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it))
-        enqueueMesgLocked(rdram, *it, 0);
+// Entrega un mensaje vacio a cada cola con un hilo bloqueado y sin mensajes. `vblank` avanza el contador.
+static void pulseOsEventQueues(uint8_t* rdram, bool vblank) {
+    {
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        if (vblank) ++g_vblankTick;
+        for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it))
+            if (n64_mem_read32(rdram, (uint64_t)(*it + 0x08u)) <= 0 && enqueueMesgLocked(rdram, *it, 0) == 0) g_queueHistory[*it].pulsed = true;
+    }
+    g_mqCv.notify_all();
+}
+
+// Reloj de VBlank independiente del dibujado: 60 Hz sobre un calendario fijo
+static void vblankThreadMain() {
+    const std::chrono::nanoseconds period(16666667);
+    auto next = std::chrono::steady_clock::now();
+    for (;;) {
+        next += period;
+        const auto now = std::chrono::steady_clock::now();
+        if (next + period * 4 < now) next = now;  // tras una pausa larga no soltar una rafaga
+        std::this_thread::sleep_until(next);
+        g_miIntr.fetch_or(0x08u);
+        pulseOsEventQueues(g_rdram, true);
+    }
 }
 extern "C" void n64_on_os_start_thread(uint8_t* rdram, uint32_t tAddr) {
     (void)rdram;
@@ -377,7 +441,8 @@ extern "C" void n64_log_jalr(uint32_t vram, int found) {
         }
     }
     // Llamada indirecta a una direccion sin funcion recompilada (get_function devuelve un no-op): registrar una vez
-    if (get_function((int32_t)vram) == get_function(0)) {
+    static recomp_func_t* const s_noop = get_function(0);
+    if (get_function((int32_t)vram) == s_noop) {
         static std::mutex s_mu; static std::set<uint32_t> s_missing; std::lock_guard<std::mutex> lk(s_mu);
         if (s_missing.size() < 64 && s_missing.insert(vram).second) LOGE("LOOKUP sin funcion: 0x%08X (tid=%u)", vram, tl_threadId);
     }
@@ -755,7 +820,9 @@ static bool loadControlsAtlas(struct android_app* app) {
 struct EglState {
     EGLDisplay display = EGL_NO_DISPLAY; EGLSurface surface = EGL_NO_SURFACE; EGLContext context = EGL_NO_CONTEXT;
     GLuint texProg = 0, uiProg = 0, tex = 0, vao = 0;
-    GLuint spriteProg = 0, atlasTex = 0;  // overlay del mando
+    GLuint spriteProg = 0, atlasTex = 0, hudVbo = 0;  // overlay del mando
+    std::vector<float> spriteVerts;                   // lote pendiente: x,y,u,v
+    float batchColor[4] = { 1, 1, 1, 1 }, batchAdd = 0.f;
     GLint uTint = -1, uAdd = -1;
     int width = 0, height = 0;
     std::vector<uint32_t> rgbaBuffer;
@@ -797,6 +864,7 @@ static bool initEgl(ANativeWindow* win, EglState& e) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         LOGI("Mando: textura del atlas lista (glError=0x%X)", glGetError());
     }
+    glGenBuffers(1, &e.hudVbo); e.spriteVerts.clear();
     glGenVertexArrays(1, &e.vao); glGenTextures(1, &e.tex); glBindTexture(GL_TEXTURE_2D, e.tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     e.rgbaBuffer.resize(320 * 240, 0xFF0E131Fu);
@@ -855,32 +923,42 @@ static uint16_t dpadBits(const DPadGeometry& d, float x, float y, bool& inside) 
 
 struct Tint { float r = 1.f, g = 1.f, b = 1.f; };
 
-// Dibuja un sprite centrado en (cx,cy) cuyo cuerpo mide `r` en pantalla. `region` (x0,y0,x1,y1 en unidades de r)
+// Dibuja de una vez los sprites acumulados (comparten tono)
+static void flushSprites(EglState& e) {
+    if (e.spriteVerts.empty()) return;
+    glUseProgram(e.spriteProg);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, e.atlasTex);
+    glUniform4fv(e.uTint, 1, e.batchColor); glUniform1f(e.uAdd, e.batchAdd);
+    glBindBuffer(GL_ARRAY_BUFFER, e.hudVbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(e.spriteVerts.size() * sizeof(float)), e.spriteVerts.data(), GL_STREAM_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(e.spriteVerts.size() / 4));
+    glDisableVertexAttribArray(1);
+    e.spriteVerts.clear();
+}
+
+// Anade un sprite centrado en (cx,cy) cuyo cuerpo mide `r` en pantalla. `region` (x0,y0,x1,y1 en unidades de r)
 // limita el dibujo a una parte, p. ej. un brazo de la cruceta. Pulsado = mas brillante y opaco.
 static void drawSprite(EglState& e, SpriteId id, float cx, float cy, float r, bool on, Tint tint = {}, const float* region = nullptr) {
     if (!e.atlasTex) return;
     const Sprite& s = kSprites[id];
     const float full[4] = { -s.pad, -s.pad, s.pad, s.pad };
     const float* q = region ? region : full;
-    auto vertex = [&](float ux, float uy, float* out) {
-        out[0] = ((cx + ux * r) / e.width) * 2.f - 1.f;
-        out[1] = 1.f - ((cy + uy * r) / e.height) * 2.f;
-        out[2] = (s.cx + ux * s.r) / kAtlasW;
-        out[3] = (s.cy + uy * s.r) / kAtlasH;
+    const float gain = on ? 1.40f : 1.0f, add = on ? 0.10f : 0.0f;
+    const float color[4] = { tint.r * gain, tint.g * gain, tint.b * gain, on ? 1.0f : 0.85f };
+    if (std::memcmp(color, e.batchColor, sizeof(color)) != 0 || add != e.batchAdd) {
+        flushSprites(e);
+        std::memcpy(e.batchColor, color, sizeof(color)); e.batchAdd = add;
+    }
+    auto vertex = [&](float ux, float uy) {
+        e.spriteVerts.push_back(((cx + ux * r) / e.width) * 2.f - 1.f);
+        e.spriteVerts.push_back(1.f - ((cy + uy * r) / e.height) * 2.f);
+        e.spriteVerts.push_back((s.cx + ux * s.r) / kAtlasW);
+        e.spriteVerts.push_back((s.cy + uy * s.r) / kAtlasH);
     };
-    float v[16];
-    vertex(q[0], q[1], v); vertex(q[2], q[1], v + 4); vertex(q[0], q[3], v + 8); vertex(q[2], q[3], v + 12);
-    glUseProgram(e.spriteProg);
-    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, e.atlasTex);
-    const float gain = on ? 1.40f : 1.0f;
-    glUniform4f(e.uTint, tint.r * gain, tint.g * gain, tint.b * gain, on ? 1.0f : 0.85f);
-    glUniform1f(e.uAdd, on ? 0.10f : 0.0f);
-    GLuint bId = 0; glGenBuffers(1, &bId); glBindBuffer(GL_ARRAY_BUFFER, bId);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STREAM_DRAW);
-    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void*)0);
-    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glDisableVertexAttribArray(1); glDeleteBuffers(1, &bId);
+    vertex(q[0], q[1]); vertex(q[2], q[1]); vertex(q[0], q[3]);
+    vertex(q[2], q[1]); vertex(q[2], q[3]); vertex(q[0], q[3]);
 }
 
 // Triangulo de "play" sobre el boton Start: cada segmento es un rectangulo estrecho
@@ -898,11 +976,12 @@ static void drawStartIcon(EglState& e, float cx, float cy, float r, float alpha)
         const float py[6] = { y0 - dy + dx, y0 - dy - dx, y1 + dy + dx, y0 - dy - dx, y1 + dy - dx, y1 + dy + dx };
         for (int k = 0; k < 6; ++k) { v.push_back((px[k] / e.width) * 2.f - 1.f); v.push_back(1.f - (py[k] / e.height) * 2.f); }
     }
+    flushSprites(e);  // el icono va encima de lo ya acumulado
     glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), 1.f, 1.f, 1.f, alpha);
-    GLuint bId = 0; glGenBuffers(1, &bId); glBindBuffer(GL_ARRAY_BUFFER, bId);
+    glBindBuffer(GL_ARRAY_BUFFER, e.hudVbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v.size() * sizeof(float)), v.data(), GL_STREAM_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(v.size() / 2)); glDeleteBuffers(1, &bId);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(v.size() / 2));
 }
 
 static void drawPad(EglState& e) {
@@ -933,11 +1012,12 @@ static void drawPad(EglState& e) {
         { 0x0200, { -0.97f, -0.36f, -0.36f, 0.36f } }, { 0x0100, { 0.36f, -0.36f, 0.97f, 0.36f } } };
     for (const auto& arm : kArms)
         if (pressed & arm.mask) drawSprite(e, SPR_DPAD, d.cx, d.cy, d.half, true, {}, arm.region);
+    flushSprites(e);
 }
 
 static void renderFrame(EglState& e, uint32_t frameIdx) {
-    g_miIntr.fetch_or(0x08u); pulseOsEventQueues(g_rdram);
     if (e.display == EGL_NO_DISPLAY || e.width <= 0 || e.height <= 0) return;
+    const uint64_t t0 = perfNowNs();
     const uint32_t fbW = 320, fbH = 240;
     uint32_t orig = g_viOrigin.load() & 0x007FFFFFu;
     bool hasPx = false;
@@ -967,10 +1047,37 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); glDeleteBuffers(1, &vbo);
 
+    const uint64_t t1 = perfNowNs();
     rcp_hle_render_gl(e.width, e.height);
+    const uint64_t t2 = perfNowNs();
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     drawPad(e);
-    glDisable(GL_BLEND); eglSwapBuffers(e.display, e.surface);
+    glDisable(GL_BLEND);
+    const uint64_t t3 = perfNowNs();
+    eglSwapBuffers(e.display, e.surface);
+    const uint64_t t4 = perfNowNs();
+    g_renderPerf.blitNs += t1 - t0; g_renderPerf.rcpNs += t2 - t1; g_renderPerf.hudNs += t3 - t2; g_renderPerf.swapNs += t4 - t3; ++g_renderPerf.frames;
+}
+
+static void logPerf() {
+    static uint64_t s_last = perfNowNs();
+    const uint64_t now = perfNowNs();
+    if (now - s_last < 5000000000ull) return;
+    const double secs = (now - s_last) / 1e9; s_last = now;
+    RcpPerf rcp{}; rcp_hle_take_perf(&rcp);
+    const RenderPerf r = g_renderPerf; g_renderPerf = {};
+    const double nr = std::max(1u, r.frames), nt = std::max(1u, rcp.tasks), ng = std::max(1u, rcp.renders);
+    LOGI("PERF juego=%.1f fps pantalla=%.1f fps | parser=%.2f ms/tarea | render(ms/cuadro): blit=%.2f rcp=%.2f (subida=%.2f) hud=%.2f swap=%.2f reposo=%.2f | glDraw=%.0f",
+         rcp.tasks / secs, r.frames / secs, rcp.submitNs / 1e6 / nt, r.blitNs / 1e6 / nr, r.rcpNs / 1e6 / nr, rcp.uploadNs / 1e6 / nr,
+         r.hudNs / 1e6 / nr, r.swapNs / 1e6 / nr, r.idleNs / 1e6 / nr, rcp.glDraws / ng);
+    std::vector<std::pair<uint64_t, WaitPerf>> waits;
+    { std::lock_guard<std::mutex> lk(g_mqMutex); waits.assign(g_waitPerf.begin(), g_waitPerf.end()); g_waitPerf.clear(); }
+    std::sort(waits.begin(), waits.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+    for (size_t i = 0; i < waits.size() && i < 8; ++i) {
+        const WaitPerf& w = waits[i].second;
+        LOGI("PERF espera hilo=%u cola=0x%08X: %u (forzadas %u, pendientes %u) media=%.2f ms, %.1f ms por cuadro de juego", (uint32_t)(waits[i].first >> 32),
+             (uint32_t)waits[i].first, w.waits, w.forced, w.pending, w.ns / 1e6 / std::max(1u, w.waits), w.ns / 1e6 / nt);
+    }
 }
 
 static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
@@ -1019,7 +1126,7 @@ static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
         s_stickPointer = -1;
     }
     g_pad1.latched.fetch_or((uint16_t)(buttons & ~g_pad1.buttons.load()));
-    g_pad1.buttons = buttons; g_pad1.normX = nx; g_pad1.normY = ny;
+    g_pad1.buttons = buttons; g_pad1.normX = nx; g_pad1.normY = ny; g_padDirty = true;
     g_pad1.stickX = (int8_t)std::lround(nx * 80.f); g_pad1.stickY = (int8_t)std::lround(ny * 80.f);
     return 1;
 }
@@ -1035,11 +1142,16 @@ extern "C" void android_main(struct android_app* state) {
     if (state && state->activity && state->activity->assetManager) loadControlsAtlas(state);
     rcp_hle_init();
     std::thread(cpuThreadMain).detach();
-    uint32_t f = 0;
+    static std::once_flag s_vblankOnce;
+    std::call_once(s_vblankOnce, [] { std::thread(vblankThreadMain).detach(); });
+    uint32_t f = 0, frameSeq = 0;
+    uint64_t lastDraw = 0;
     while (state && !state->destroyRequested) {
         int ev = 0; struct android_poll_source* src = nullptr;
         while (ALooper_pollOnce(0, nullptr, &ev, (void**)&src) >= 0) { if (src) src->process(state, src); if (state->destroyRequested) break; }
-        if (f % 120 == 1) {
+        static uint32_t s_statusFrame = 0;
+        if (f % 120 == 1 && s_statusFrame != f) {
+            s_statusFrame = f;
             LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u",
                  g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(),
                  g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); LOGI("MMIO_POLL: lastR=0x%08X lastW=0x%08X lastFn=0x%08X", g_lastMmioRead.load(), g_lastMmioWrite.load(), g_lastFuncCall.load()); {
@@ -1050,7 +1162,17 @@ extern "C" void android_main(struct android_app* state) {
             LOGI("GFX_PTRS: 68=0x%08X 6C=0x%08X | start=[%08X %08X] end=[%08X %08X]", p68, p6c, g0, g1, e0, e1);
         }
         }
-        renderFrame(g_egl, f++); std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        // Dibujar en cuanto el juego entrega un cuadro o cambia el mando; sin novedades, a 20 Hz.
+        // La espera corta mantiene atendida la entrada tactil.
+        const uint64_t idle0 = perfNowNs();
+        const uint32_t seq = rcp_hle_wait_frame(frameSeq, 4);
+        g_renderPerf.idleNs += perfNowNs() - idle0;
+        const bool padChanged = g_padDirty.exchange(false);
+        if (seq != frameSeq || padChanged || perfNowNs() - lastDraw >= 50000000ull) {
+            frameSeq = seq; lastDraw = perfNowNs();
+            renderFrame(g_egl, f++);
+        }
+        logPerf();
     }
     destroyEgl(g_egl);
 }

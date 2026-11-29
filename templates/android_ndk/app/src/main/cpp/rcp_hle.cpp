@@ -8,6 +8,8 @@
 #include <atomic>
 #include <algorithm>
 #include <unordered_map>
+#include <chrono>
+#include <condition_variable>
 
 #define RCP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 
@@ -65,11 +67,29 @@ static uint32_t g_colorImg = 0, g_depthImg = 0;
 static FrameStats g_stats{};
 static std::mutex g_parseMutex;  // el parser se invoca desde el hilo CPU y desde el bucle principal
 static std::mutex g_triMutex;
+static std::condition_variable g_frameCv;  // avisa de un cuadro nuevo (con g_triMutex)
 static std::vector<GlVertex> g_submittedTris;
 static std::vector<DrawBatch> g_submittedBatches;
 static uint32_t g_submitSeq = 0;
 static std::atomic<uint32_t> g_drawCalls{ 0 };
 static GLuint g_rcpProg = 0, g_rcpVao = 0, g_rcpVbo = 0;
+// Contadores de rendimiento; rcp_hle_take_perf los lee y los pone a cero
+static std::atomic<uint32_t> g_perfTasks{ 0 }, g_perfRenders{ 0 }, g_perfGlDraws{ 0 };
+static std::atomic<uint64_t> g_perfSubmitNs{ 0 }, g_perfRenderNs{ 0 }, g_perfUploadNs{ 0 };
+static uint64_t perfNowNs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// Suma a `total` el tiempo que vive el objeto
+struct PerfScope {
+    std::atomic<uint64_t>& total; uint64_t t0;
+    explicit PerfScope(std::atomic<uint64_t>& t) : total(t), t0(perfNowNs()) {}
+    ~PerfScope() { total += perfNowNs() - t0; }
+};
+
+extern "C" void rcp_hle_take_perf(RcpPerf* out) {
+    out->tasks = g_perfTasks.exchange(0); out->renders = g_perfRenders.exchange(0); out->glDraws = g_perfGlDraws.exchange(0);
+    out->submitNs = g_perfSubmitNs.exchange(0); out->renderNs = g_perfRenderNs.exchange(0); out->uploadNs = g_perfUploadNs.exchange(0);
+}
 
 static void setIdentity(float m[16]) {
     std::memset(m, 0, 64);
@@ -104,6 +124,12 @@ extern "C" uint32_t rcp_hle_read_dmem(uint32_t offset) {
 }
 
 extern "C" uint32_t rcp_hle_get_draw_calls(void) { return g_drawCalls.load(); }
+
+extern "C" uint32_t rcp_hle_wait_frame(uint32_t lastSeq, uint32_t timeoutMs) {
+    std::unique_lock<std::mutex> lk(g_triMutex);
+    g_frameCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [lastSeq] { return g_submitSeq != lastSeq; });
+    return g_submitSeq;
+}
 
 static uint32_t resolveAddr(uint32_t addr) {
     if (addr == 0) return 0;
@@ -309,6 +335,13 @@ static bool combinerUsesTexel(uint32_t c0, uint32_t c1) {
     return tx(a) || tx(b) || tx(d) || tx(c) || c == 8u || c == 9u || tx(aa) || tx(ab) || tx(ac) || tx(ad);
 }
 
+// El combinador lee la fuente `src` (la entrada C de color puede leer ademas su alfa, `mulAlpha`)
+static bool combinerUses(uint32_t c0, uint32_t c1, uint32_t src, uint32_t mulAlpha) {
+    const uint32_t a = (c0>>20)&15u, c = (c0>>15)&31u, b = (c1>>28)&15u, d = (c1>>15)&7u;
+    const uint32_t aa = (c0>>12)&7u, ac = (c0>>9)&7u, ab = (c1>>12)&7u, ad = (c1>>9)&7u;
+    return a == src || b == src || c == src || c == mulAlpha || d == src || aa == src || ab == src || ac == src || ad == src;
+}
+
 static void appendVerts(FrameBuild& f, const DrawState& st, const GlVertex* v, int n) {
     if (f.batches.empty() || !(f.batches.back().st == st))
         f.batches.push_back({ (GLint)f.verts.size(), 0, st });
@@ -330,6 +363,10 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     st.depthWrite = geoZ && (g_otherL & 0x20u);
     st.blend = (g_otherL & 0x4000u) != 0;                   // FORCE_BL (superficies translucidas)
     st.alphaTest = !st.blend && (g_otherL & 0x1000u) != 0;  // CVG_X_ALPHA (recortes)
+    // Normalizar lo que no influye en el dibujo para que los triangulos vecinos compartan lote
+    if (!st.depthTest) st.depthCmp = st.depthWrite = 0;
+    if (!combinerUses(g_cc0, g_cc1, 3u, 10u)) st.prim = 0;
+    if (!combinerUses(g_cc0, g_cc1, 5u, 12u)) st.env = 0;
     if (st.depthTest) g_stats.zbTris++;
     GlVertex v[3] = { g_vtxBuf[i0], g_vtxBuf[i1], g_vtxBuf[i2] };
     if (g_texOn && combinerUsesTexel(g_cc0, g_cc1)) {
@@ -351,6 +388,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     if (!rdram || !(rdramSize >= 0x00800000u) || rcp_hle_read_dmem(0xFC0u) != 1u) return;
     uint32_t rawDl = rcp_hle_read_dmem(0xFF0u), dlAddr = resolveAddr(rawDl);
     if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
+    PerfScope perfSubmit(g_perfSubmitNs); ++g_perfTasks;
     uint32_t uc = resolveAddr(rcp_hle_read_dmem(0xFD8u)); bool f2 = false;
     if (uc > 0 && !(uc + 64 >= 0x00800000u)) {
         char sig[65] = {0}; for (int i=0;!(i>=64);++i) { uint8_t c=rdByte(rdram,uc+i); sig[i]=(c>=32&&!(c>=127))?(char)c:' '; }
@@ -431,6 +469,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             std::lock_guard<std::mutex> lk(g_triMutex);
             g_submittedTris = std::move(frame.verts); g_submittedBatches = std::move(frame.batches); g_submittedGen = g_texGen; ++g_submitSeq;
         }
+        g_frameCv.notify_one();
         uint32_t dc = ++g_drawCalls;
         static size_t s_maxTris = 0; bool newMax = nTris > s_maxTris; if (newMax) s_maxTris = nTris;
         if (!(dc > 5) || (dc % 120 == 0) || newMax)
@@ -494,16 +533,20 @@ void main(){
         glGenTextures(1, &s_whiteTex); glBindTexture(GL_TEXTURE_2D, s_whiteTex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glUseProgram(g_rcpProg); glUniform1i(uTex, 0);
         GLint linked = 0, depthBits = 0; glGetProgramiv(g_rcpProg, GL_LINK_STATUS, &linked); glGetIntegerv(GL_DEPTH_BITS, &depthBits);
         RCP_LOGI("RCP GL init: link=%d depthBits=%d", linked, depthBits);
     }
     glBindVertexArray(g_rcpVao); glBindBuffer(GL_ARRAY_BUFFER, g_rcpVbo);
     glActiveTexture(GL_TEXTURE0);
+    PerfScope perfRender(g_perfRenderNs);
     {
         std::lock_guard<std::mutex> lk(g_triMutex);
         if (g_submitSeq != s_uploadedSeq) {
+            PerfScope perfUpload(g_perfUploadNs);
             GLsizeiptr bytes = (GLsizeiptr)(g_submittedTris.size() * sizeof(GlVertex));
-            if (bytes > s_vboCap) { s_vboCap = bytes * 2; glBufferData(GL_ARRAY_BUFFER, s_vboCap, nullptr, GL_DYNAMIC_DRAW); }
+            if (bytes > s_vboCap) s_vboCap = bytes * 2;
+            glBufferData(GL_ARRAY_BUFFER, s_vboCap, nullptr, GL_STREAM_DRAW);  // almacen nuevo: no esperar al cuadro anterior
             glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, g_submittedTris.data());
             s_batches = g_submittedBatches; s_uploadedSeq = g_submitSeq;
             if (s_texGen != g_submittedGen) {  // la cache del parser se vacio
@@ -533,23 +576,34 @@ void main(){
     float asp = (float)viewportW / (float)viewportH, tAsp = 4.f / 3.f;
     int vw = (asp > tAsp) ? (int)(viewportH * tAsp) : viewportW, vh = (asp > tAsp) ? viewportH : (int)(viewportW / tAsp);
     glViewport((viewportW - vw) / 2, (viewportH - vh) / 2, vw, vh);
-    glUseProgram(g_rcpProg); glUniform1i(uTex, 0);
+    glUseProgram(g_rcpProg);
     glDepthMask(GL_TRUE); glClearDepthf(1.f); glClear(GL_DEPTH_BUFFER_BIT);
     glFrontFace(GL_CCW); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     auto color = [](GLint loc, uint32_t c) { glUniform4f(loc, ((c>>24)&255u)/255.f, ((c>>16)&255u)/255.f, ((c>>8)&255u)/255.f, (c&255u)/255.f); };
+    // Solo se cambia en GL lo que difiere del lote anterior
+    const DrawState* prev = nullptr;
+    GLuint boundTex = ~0u;
     for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
-        if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-        glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS); glDepthMask(s.depthWrite ? GL_TRUE : GL_FALSE);
-        if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE);
-        if (s.blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-        glUniform4i(uCc, (s.cc0>>20)&15, (s.cc1>>28)&15, (s.cc0>>15)&31, (s.cc1>>15)&7);
-        glUniform4i(uAc, (s.cc0>>12)&7, (s.cc1>>12)&7, (s.cc0>>9)&7, (s.cc1>>9)&7);
-        color(uPrim, s.prim); color(uEnv, s.env); glUniform1i(uAlphaTest, s.alphaTest);
+        if (!prev || s.depthTest != prev->depthTest) { if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
+        if (!prev || s.depthCmp != prev->depthCmp) glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
+        if (!prev || s.depthWrite != prev->depthWrite) glDepthMask(s.depthWrite ? GL_TRUE : GL_FALSE);
+        if (!prev || s.cull != prev->cull) { if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE); }
+        if (!prev || s.blend != prev->blend) { if (s.blend) glEnable(GL_BLEND); else glDisable(GL_BLEND); }
+        if (!prev || s.cc0 != prev->cc0 || s.cc1 != prev->cc1) {
+            glUniform4i(uCc, (s.cc0>>20)&15, (s.cc1>>28)&15, (s.cc0>>15)&31, (s.cc1>>15)&7);
+            glUniform4i(uAc, (s.cc0>>12)&7, (s.cc1>>12)&7, (s.cc0>>9)&7, (s.cc1>>9)&7);
+        }
+        if (!prev || s.prim != prev->prim) color(uPrim, s.prim);
+        if (!prev || s.env != prev->env) color(uEnv, s.env);
+        if (!prev || s.alphaTest != prev->alphaTest) glUniform1i(uAlphaTest, s.alphaTest);
         const int idx = s.tex - 1;
-        glBindTexture(GL_TEXTURE_2D, (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex);
+        const GLuint tex = (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex;
+        if (tex != boundTex) { glBindTexture(GL_TEXTURE_2D, tex); boundTex = tex; }
         glDrawArrays(GL_TRIANGLES, b.first, b.count);
+        prev = &s;
     }
+    ++g_perfRenders; g_perfGlDraws += (uint32_t)s_batches.size();
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
     glBindTexture(GL_TEXTURE_2D, 0);

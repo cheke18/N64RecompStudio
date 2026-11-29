@@ -14,6 +14,12 @@ uint32_t rcp_hle_read_dmem(uint32_t offset);
 void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize);
 void rcp_hle_render_gl(int viewportW, int viewportH);
 uint32_t rcp_hle_get_draw_calls(void);
+// Espera hasta `timeoutMs` a un cuadro distinto de `lastSeq`; devuelve el numero del ultimo entregado
+uint32_t rcp_hle_wait_frame(uint32_t lastSeq, uint32_t timeoutMs);
+
+// Contadores desde la llamada anterior: tareas graficas interpretadas, cuadros dibujados por GL y sus tiempos
+typedef struct { uint32_t tasks, renders, glDraws; uint64_t submitNs, renderNs, uploadNs; } RcpPerf;
+void rcp_hle_take_perf(RcpPerf* out);
 
 #ifdef __cplusplus
 }
