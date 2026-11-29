@@ -19,7 +19,8 @@ namespace
 {
     static bool isExcludedDir(const std::string& name)
     {
-        return name == ".gradle" || name == "build" || name == ".cxx";
+        // game_logos: solo se usa el del juego exportado (ver addGameIcon), nunca la coleccion entera
+        return name == ".gradle" || name == "build" || name == ".cxx" || name == "game_logos";
     }
 
     bool copyDirectoryRecursive(const std::string& srcPath, const std::string& dstPath,
@@ -451,6 +452,98 @@ namespace
         }
 
         return true;
+    }
+
+    // assets/game_logos/<GameID>.png: junto a las plantillas o en cualquier carpeta superior (la del proyecto cuando
+    // la aplicacion se ejecuta desde build/Release); tambien vale una carpeta game_logos junto al ejecutable
+    std::filesystem::path findGameLogo(const std::string& templateDir, const std::string& gameId)
+    {
+        if (gameId.empty() || !std::all_of(gameId.begin(), gameId.end(), [](unsigned char c) { return std::isalnum(c) != 0; }))
+            return {};
+        std::error_code ec;
+        for (std::filesystem::path dir = std::filesystem::absolute(templateDir, ec); !dir.empty(); dir = dir.parent_path())
+        {
+            for (const std::filesystem::path& folder : { dir / "game_logos", dir / "assets" / "game_logos" })
+            {
+                const std::filesystem::path file = folder / (gameId + ".png");
+                if (std::filesystem::is_regular_file(file, ec)) return file;
+            }
+            if (dir == dir.root_path()) break;
+        }
+        return {};
+    }
+
+    // Icono adaptativo con el logo del juego. Sin logo (o si algo falla) el APK conserva el icono generico
+    void addGameIcon(const std::string& templateDir, const std::string& androidOutDir, const std::string& gameId,
+                     std::vector<std::string>& logs)
+    {
+        const std::filesystem::path logo = findGameLogo(templateDir, gameId);
+        if (logo.empty())
+        {
+            logs.push_back("Icono: no hay assets/game_logos/" + gameId + ".png; se usa el icono generico");
+            return;
+        }
+        unsigned char header[24] = {};
+        {
+            std::ifstream in(logo, std::ios::binary);
+            in.read(reinterpret_cast<char*>(header), sizeof(header));
+            static const unsigned char signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+            if (!in || std::memcmp(header, signature, sizeof(signature)) != 0)
+            {
+                logs.push_back("ADVERTENCIA: " + logo.string() + " no es un PNG; se usa el icono generico");
+                return;
+            }
+        }
+        if (std::memcmp(header + 16, header + 20, 4) != 0)
+            logs.push_back("ADVERTENCIA: el logo no es cuadrado y el icono se vera deformado: " + logo.string());
+
+        const std::filesystem::path main = std::filesystem::path(androidOutDir) / "app" / "src" / "main";
+        const std::filesystem::path res = main / "res";
+        std::error_code ec;
+        for (const char* folder : { "drawable-nodpi", "mipmap-anydpi-v26", "values" })
+            std::filesystem::create_directories(res / folder, ec);
+        std::filesystem::copy_file(logo, res / "drawable-nodpi" / "game_logo.png",
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec)
+        {
+            logs.push_back("ADVERTENCIA: no se pudo copiar el logo; se usa el icono generico");
+            return;
+        }
+        // Android muestra los 72 dp centrales de los 108: con un margen del 13 % la imagen cubre toda la zona visible
+        // y su circulo central del 90 % queda a la vista con cualquier forma de icono
+        std::ofstream(res / "mipmap-anydpi-v26" / "ic_launcher.xml", std::ios::trunc)
+            << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+               "<adaptive-icon xmlns:android=\"http://schemas.android.com/apk/res/android\">\n"
+               "    <background android:drawable=\"@color/ic_launcher_background\" />\n"
+               "    <foreground>\n"
+               "        <inset android:drawable=\"@drawable/game_logo\" android:inset=\"13%\" />\n"
+               "    </foreground>\n"
+               "</adaptive-icon>\n";
+        std::ofstream(res / "values" / "ic_launcher_background.xml", std::ios::trunc)
+            << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+               "<resources>\n"
+               "    <color name=\"ic_launcher_background\">#2B2D31</color>\n"
+               "</resources>\n";
+
+        const std::filesystem::path manifestPath = main / "AndroidManifest.xml";
+        std::string manifest;
+        {
+            std::ifstream in(manifestPath, std::ios::binary);
+            manifest.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        const size_t application = manifest.find("<application");
+        if (application == std::string::npos)
+        {
+            logs.push_back("ADVERTENCIA: AndroidManifest.xml sin <application>; se usa el icono generico");
+            return;
+        }
+        if (manifest.find("android:icon=") == std::string::npos)
+        {
+            manifest.insert(application + 12, "\n        android:icon=\"@mipmap/ic_launcher\""
+                                              "\n        android:roundIcon=\"@mipmap/ic_launcher\"");
+            std::ofstream(manifestPath, std::ios::binary | std::ios::trunc) << manifest;
+        }
+        logs.push_back("Icono del juego: " + logo.string());
     }
 
     bool updateManifestLabel(const std::string& androidOutDir, const std::string& title,
@@ -1164,6 +1257,7 @@ logs.push_back("Actualizando settings.gradle y app/build.gradle");
 if (!updateManifestLabel(androidOutDir, cleanTitle, logs))
 return false;
 logs.push_back("Actualizando AndroidManifest.xml");
+addGameIcon(templateDir, androidOutDir, header.gameId, logs);
 }
 logs.push_back("Proyecto Android generado exitosamente en: " + androidOutDir);
 return true;
