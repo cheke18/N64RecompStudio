@@ -630,9 +630,133 @@ static void cpuThreadMain() {
     g_cpuRunning = false;
 }
 
+// ---- Atlas de iconos del mando (assets/controls_atlas.png) -----------------------------------
+// Coordenadas de diseno del atlas (864 x 1152); las UV son relativas, asi que admite otra resolucion.
+static const float kAtlasW = 864.f, kAtlasH = 1152.f;
+enum SpriteId { SPR_L, SPR_R, SPR_Z, SPR_DPAD, SPR_STICK_BASE, SPR_C_UP, SPR_C_DOWN, SPR_C_LEFT, SPR_C_RIGHT, SPR_B, SPR_A, SPR_STICK_CAP };
+// Centro y radio del cuerpo (sin sombra) en el atlas; pad = margen extra que se dibuja para la sombra
+struct Sprite { float cx, cy, r, pad; };
+static const Sprite kSprites[] = {
+    { 170.0f, 169.0f, 84.5f, 1.12f }, { 431.5f, 169.0f, 84.5f, 1.12f }, { 693.0f, 169.0f, 84.5f, 1.12f },   // L R Z
+    { 238.5f, 481.5f, 157.0f, 1.05f }, { 623.0f, 481.5f, 154.5f, 1.06f },                                  // cruceta, base del stick
+    { 153.5f, 778.5f, 68.0f, 1.12f }, { 339.0f, 778.5f, 68.0f, 1.12f }, { 524.0f, 778.5f, 68.0f, 1.12f }, { 709.5f, 778.5f, 68.0f, 1.12f },  // C
+    { 310.5f, 994.5f, 75.0f, 1.12f }, { 552.5f, 994.5f, 75.0f, 1.12f },                                    // B A
+    { 110.0f, 998.0f, 79.5f, 1.02f },  // capuchon del stick: copiado a un hueco libre al cargar
+};
+struct AtlasImage { int w = 0, h = 0; std::vector<uint8_t> rgba; };
+static AtlasImage g_atlas;
+
+// ARGB (Bitmap) -> RGBA con el fondo negro transparente; separa el capuchon del stick de su base
+static void buildAtlas(const std::vector<jint>& argb, int w, int h) {
+    const int kClear = 6, kSolid = 56;  // brillo <= kClear: transparente; el fondo es lo conectado al borde con brillo < kSolid
+    auto brightness = [&](int i) {
+        const uint32_t p = (uint32_t)argb[i];
+        return (int)std::max({ (p >> 16) & 255u, (p >> 8) & 255u, p & 255u });
+    };
+    // Solo es fondo lo casi negro conectado con el borde: las sombras interiores de los botones se conservan
+    std::vector<uint8_t> background((size_t)w * h, 0);
+    std::vector<int> stack;
+    auto visit = [&](int i) { if (!background[i] && brightness(i) < kSolid) { background[i] = 1; stack.push_back(i); } };
+    for (int x = 0; x < w; ++x) { visit(x); visit((h - 1) * w + x); }
+    for (int y = 0; y < h; ++y) { visit(y * w); visit(y * w + w - 1); }
+    while (!stack.empty()) {
+        const int i = stack.back(); stack.pop_back();
+        const int x = i % w, y = i / w;
+        if (x > 0) visit(i - 1);
+        if (x < w - 1) visit(i + 1);
+        if (y > 0) visit(i - w);
+        if (y < h - 1) visit(i + w);
+    }
+    g_atlas.w = w; g_atlas.h = h; g_atlas.rgba.assign((size_t)w * h * 4, 0);
+    for (int i = 0; i < w * h; ++i) {
+        const uint32_t p = (uint32_t)argb[i];
+        uint8_t* out = &g_atlas.rgba[(size_t)i * 4];
+        out[0] = (p >> 16) & 255u; out[1] = (p >> 8) & 255u; out[2] = p & 255u;
+        out[3] = 255;
+        if (background[i]) {
+            // El resplandor alrededor del boton es luz sobre negro: alfa = su brillo y el color se reescala,
+            // asi no se ve como un halo oscuro cuando cae sobre la imagen del juego
+            const int alpha = std::max(0, std::min(255, (brightness(i) - kClear) * 255 / (255 - kClear)));
+            for (int c = 0; c < 3; ++c) out[c] = alpha > 0 ? (uint8_t)std::min(255, out[c] * 255 / alpha) : 0;
+            out[3] = (uint8_t)alpha;
+        }
+    }
+    // El atlas trae el capuchon dibujado sobre la base: copiarlo (recorte circular) y rellenar su hueco
+    const float sx = w / kAtlasW, sy = h / kAtlasH;
+    const float capX = 623.5f * sx, capY = 482.0f * sy, capR = kSprites[SPR_STICK_CAP].r * sx, hole = 87.0f * sx;
+    const int dx = (int)std::lround(kSprites[SPR_STICK_CAP].cx * sx - capX), dy = (int)std::lround(kSprites[SPR_STICK_CAP].cy * sy - capY);
+    auto texel = [&](int x, int y) { return &g_atlas.rgba[((size_t)y * w + x) * 4]; };
+    const int reach = (int)hole + 2;
+    for (int y = (int)capY - reach; y <= (int)capY + reach; ++y)
+        for (int x = (int)capX - reach; x <= (int)capX + reach; ++x) {
+            const int tx = x + dx, ty = y + dy;
+            if (x < 0 || y < 0 || x >= w || y >= h || tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
+            const float cover = std::max(0.f, std::min(1.f, capR + 0.5f - std::hypot(x - capX, y - capY)));
+            std::memcpy(texel(tx, ty), texel(x, y), 3);
+            texel(tx, ty)[3] = (uint8_t)(cover * 255.f);
+        }
+    const int top = (int)(capY - hole) - 1, bottom = (int)(capY + hole) + 1;
+    if (top < 0 || bottom >= h) return;
+    uint8_t upper[3], lower[3];
+    std::memcpy(upper, texel((int)capX, top), 3); std::memcpy(lower, texel((int)capX, bottom), 3);
+    for (int y = top; y <= bottom; ++y)
+        for (int x = (int)(capX - hole) - 1; x <= (int)(capX + hole) + 1; ++x) {
+            const float blend = std::max(0.f, std::min(1.f, (hole - std::hypot(x - capX, y - capY)) / (3.f * sx)));
+            const float t = (float)(y - top) / (float)(bottom - top);
+            uint8_t* q = texel(x, y);
+            for (int c = 0; c < 3; ++c) q[c] = (uint8_t)(q[c] + (upper[c] + (lower[c] - upper[c]) * t - q[c]) * blend);
+        }
+}
+
+// Decodifica assets/controls_atlas.png con android.graphics.BitmapFactory (JNI), sin librerias extra
+static bool loadControlsAtlas(struct android_app* app) {
+    AAsset* asset = AAssetManager_open(app->activity->assetManager, "controls_atlas.png", AASSET_MODE_BUFFER);
+    if (!asset) { LOGE("Mando: falta assets/controls_atlas.png"); return false; }
+    const void* data = AAsset_getBuffer(asset);
+    const jsize size = (jsize)AAsset_getLength(asset);
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    bool ok = false;
+    if (data && size > 0 && vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+        if (env->PushLocalFrame(16) == 0) {
+            jbyteArray bytes = env->NewByteArray(size);
+            jclass streamClass = env->FindClass("java/io/ByteArrayInputStream");
+            jclass factory = env->FindClass("android/graphics/BitmapFactory");
+            if (bytes && streamClass && factory) {
+                env->SetByteArrayRegion(bytes, 0, size, static_cast<const jbyte*>(data));
+                jobject stream = env->NewObject(streamClass, env->GetMethodID(streamClass, "<init>", "([B)V"), bytes);
+                jmethodID decode = env->GetStaticMethodID(factory, "decodeStream", "(Ljava/io/InputStream;)Landroid/graphics/Bitmap;");
+                jobject bitmap = env->CallStaticObjectMethod(factory, decode, stream);
+                if (bitmap && !env->ExceptionCheck()) {
+                    jclass bitmapClass = env->GetObjectClass(bitmap);
+                    const jint w = env->CallIntMethod(bitmap, env->GetMethodID(bitmapClass, "getWidth", "()I"));
+                    const jint h = env->CallIntMethod(bitmap, env->GetMethodID(bitmapClass, "getHeight", "()I"));
+                    jintArray pixels = (w > 0 && h > 0) ? env->NewIntArray(w * h) : nullptr;
+                    if (pixels) {
+                        env->CallVoidMethod(bitmap, env->GetMethodID(bitmapClass, "getPixels", "([IIIIIII)V"), pixels, 0, w, 0, 0, w, h);
+                        std::vector<jint> argb((size_t)w * h);
+                        env->GetIntArrayRegion(pixels, 0, w * h, argb.data());
+                        if (!env->ExceptionCheck()) { buildAtlas(argb, w, h); ok = true; }
+                    }
+                    env->CallVoidMethod(bitmap, env->GetMethodID(bitmapClass, "recycle", "()V"));
+                }
+            }
+            if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+            env->PopLocalFrame(nullptr);
+        }
+        vm->DetachCurrentThread();
+    }
+    AAsset_close(asset);
+    if (ok) LOGI("Mando: atlas cargado %dx%d", g_atlas.w, g_atlas.h);
+    else LOGE("Mando: no se pudo decodificar controls_atlas.png");
+    return ok;
+}
+
 struct EglState {
     EGLDisplay display = EGL_NO_DISPLAY; EGLSurface surface = EGL_NO_SURFACE; EGLContext context = EGL_NO_CONTEXT;
     GLuint texProg = 0, uiProg = 0, tex = 0, vao = 0;
+    GLuint spriteProg = 0, atlasTex = 0;  // overlay del mando
+    GLint uTint = -1, uAdd = -1;
     int width = 0, height = 0;
     std::vector<uint32_t> rgbaBuffer;
 };
@@ -661,6 +785,18 @@ static bool initEgl(ANativeWindow* win, EglState& e) {
                          "#version 300 es\nprecision mediump float;in vec2 v;uniform sampler2D t;out vec4 c;void main(){c=texture(t,v);}");
     e.uiProg  = makeProg("#version 300 es\nlayout(location=0)in vec2 p;void main(){gl_Position=vec4(p,0,1);}",
                          "#version 300 es\nprecision mediump float;uniform vec4 uC;out vec4 c;void main(){c=uC;}");
+    e.spriteProg = makeProg("#version 300 es\nlayout(location=0)in vec2 p;layout(location=1)in vec2 u;out vec2 v;void main(){v=u;gl_Position=vec4(p,0,1);}",
+                            "#version 300 es\nprecision mediump float;in vec2 v;uniform sampler2D t;uniform vec4 uTint;uniform float uAdd;out vec4 c;"
+                            "void main(){vec4 s=texture(t,v);c=vec4(min(s.rgb*uTint.rgb+uAdd,1.0),s.a*uTint.a);}");
+    e.uTint = glGetUniformLocation(e.spriteProg, "uTint"); e.uAdd = glGetUniformLocation(e.spriteProg, "uAdd");
+    e.atlasTex = 0;
+    if (!g_atlas.rgba.empty()) {
+        glGenTextures(1, &e.atlasTex); glBindTexture(GL_TEXTURE_2D, e.atlasTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_atlas.w, g_atlas.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_atlas.rgba.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        LOGI("Mando: textura del atlas lista (glError=0x%X)", glGetError());
+    }
     glGenVertexArrays(1, &e.vao); glGenTextures(1, &e.tex); glBindTexture(GL_TEXTURE_2D, e.tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     e.rgbaBuffer.resize(320 * 240, 0xFF0E131Fu);
@@ -676,79 +812,27 @@ static void destroyEgl(EglState& e) {
     }
     e.display = EGL_NO_DISPLAY;
 }
-static void drawCircle(EglState& e, float cx, float cy, float rPx, float r, float g, float b, float a) {
-    std::vector<float> v(76, 0.0f);
-    v.at(0) = (cx / e.width) * 2.f - 1.f;
-    v.at(1) = 1.f - (cy / e.height) * 2.f;
-    for (int i = 0; i <= 36; ++i) {
-        float ang = i * 6.2831853f / 36.f;
-        v.at((i + 1) * 2) = ((cx + std::cos(ang) * rPx) / e.width) * 2.f - 1.f;
-        v.at((i + 1) * 2 + 1) = 1.f - ((cy + std::sin(ang) * rPx) / e.height) * 2.f;
-    }
-    glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), r, g, b, a);
-    GLuint bId = 0; glGenBuffers(1, &bId); glBindBuffer(GL_ARRAY_BUFFER, bId);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v.size() * sizeof(float)), v.data(), GL_STREAM_DRAW);
-    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-    glDrawArrays(GL_TRIANGLE_FAN, 0, 38); glDeleteBuffers(1, &bId);
-}
-
 // ---- Overlay del mando N64 -------------------------------------------------------------------
-// Un solo layout (en pixeles) para dibujar y para detectar toques. `strokes`: segmentos {x0,y0,x1,y1} en [-1,1].
-struct TouchButton { uint16_t mask; float cx, cy, r; float cr, cg, cb; const float* strokes; int nStrokes; };
+// Un solo layout (en pixeles) para dibujar (sprites del atlas) y para detectar toques.
+struct TouchButton { uint16_t mask; float cx, cy, r; SpriteId sprite; };
 
-static const float kGlyphA[] = { -.55f,.7f,0,-.7f,  0,-.7f,.55f,.7f,  -.32f,.22f,.32f,.22f };
-static const float kGlyphB[] = { -.45f,-.7f,-.45f,.7f,  -.45f,-.7f,.25f,-.7f,  .25f,-.7f,.45f,-.35f,  .45f,-.35f,.22f,0,  -.45f,0,.22f,0,
-                                 .22f,0,.5f,.35f,  .5f,.35f,.25f,.7f,  .25f,.7f,-.45f,.7f };
-static const float kGlyphZ[] = { -.5f,-.65f,.5f,-.65f,  .5f,-.65f,-.5f,.65f,  -.5f,.65f,.5f,.65f };
-static const float kGlyphL[] = { -.35f,-.7f,-.35f,.65f,  -.35f,.65f,.45f,.65f };
-static const float kGlyphR[] = { -.4f,.7f,-.4f,-.7f,  -.4f,-.7f,.28f,-.7f,  .28f,-.7f,.45f,-.35f,  .45f,-.35f,.28f,0,  .28f,0,-.4f,0,  -.05f,0,.5f,.7f };
-static const float kGlyphStart[] = { -.3f,-.5f,.5f,0,  .5f,0,-.3f,.5f,  -.3f,.5f,-.3f,-.5f };
-static const float kGlyphUp[] = { -.5f,.3f,0,-.35f,  0,-.35f,.5f,.3f };
-static const float kGlyphDown[] = { -.5f,-.3f,0,.35f,  0,.35f,.5f,-.3f };
-static const float kGlyphLeft[] = { .3f,-.5f,-.35f,0,  -.35f,0,.3f,.5f };
-static const float kGlyphRight[] = { -.3f,-.5f,.35f,0,  .35f,0,-.3f,.5f };
-
-#define GLYPH(g) g, (int)(sizeof(g) / (4 * sizeof(float)))
 static std::array<TouchButton, 10> padLayout(float w, float h) {
     const float u = std::min(w, h);
     const float cX = w - u * 0.22f, cY = h - u * 0.62f, cOff = u * 0.11f, cR = u * 0.055f;  // rombo de botones C
     return {{
-        { 0x8000, w - u * 0.16f, h - u * 0.20f, u * 0.085f, 0.20f, 0.55f, 1.00f, GLYPH(kGlyphA) },      // A
-        { 0x4000, w - u * 0.36f, h - u * 0.27f, u * 0.085f, 0.20f, 0.85f, 0.45f, GLYPH(kGlyphB) },      // B
-        { 0x2000, u * 0.18f,     h - u * 0.47f, u * 0.070f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphZ) },      // Z (bajo la cruceta)
-        { 0x1000, w * 0.50f,     h - u * 0.10f, u * 0.055f, 0.95f, 0.30f, 0.30f, GLYPH(kGlyphStart) },  // Start
-        { 0x0020, u * 0.18f,     u * 0.09f,     u * 0.070f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphL) },      // L (sobre la cruceta)
-        { 0x0010, w - u * 0.17f, u * 0.13f,     u * 0.075f, 0.75f, 0.75f, 0.80f, GLYPH(kGlyphR) },      // R
-        { 0x0008, cX,            cY - cOff,     cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphUp) },     // C-Up
-        { 0x0004, cX,            cY + cOff,     cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphDown) },   // C-Down
-        { 0x0002, cX - cOff,     cY,            cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphLeft) },   // C-Left
-        { 0x0001, cX + cOff,     cY,            cR,         1.00f, 0.82f, 0.10f, GLYPH(kGlyphRight) },  // C-Right
+        { 0x8000, w - u * 0.16f, h - u * 0.20f, u * 0.085f, SPR_A },
+        { 0x4000, w - u * 0.36f, h - u * 0.27f, u * 0.085f, SPR_B },
+        { 0x2000, u * 0.18f,     h - u * 0.47f, u * 0.070f, SPR_Z },          // bajo la cruceta
+        { 0x1000, w * 0.50f,     h - u * 0.10f, u * 0.055f, SPR_STICK_CAP },  // Start: no esta en el atlas (ver drawPad)
+        { 0x0020, u * 0.18f,     u * 0.09f,     u * 0.070f, SPR_L },          // sobre la cruceta
+        { 0x0010, w - u * 0.17f, u * 0.13f,     u * 0.075f, SPR_R },
+        { 0x0008, cX,            cY - cOff,     cR,         SPR_C_UP },
+        { 0x0004, cX,            cY + cOff,     cR,         SPR_C_DOWN },
+        { 0x0002, cX - cOff,     cY,            cR,         SPR_C_LEFT },
+        { 0x0001, cX + cOff,     cY,            cR,         SPR_C_RIGHT },
     }};
 }
-#undef GLYPH
 static void stickGeometry(float h, float u, float& cx, float& cy, float& r) { cx = u * 0.24f; cy = h - u * 0.24f; r = u * 0.14f; }
-
-// Glifo vectorial: cada segmento es un rectangulo estrecho
-static void drawStrokes(EglState& e, const TouchButton& btn, float alpha) {
-    std::vector<float> v;
-    const float scale = btn.r * 0.72f, half = btn.r * 0.075f;
-    for (int i = 0; i < btn.nStrokes; ++i) {
-        const float* q = btn.strokes + i * 4;
-        const float x0 = btn.cx + q[0] * scale, y0 = btn.cy + q[1] * scale, x1 = btn.cx + q[2] * scale, y1 = btn.cy + q[3] * scale;
-        float dx = x1 - x0, dy = y1 - y0;
-        const float len = std::sqrt(dx * dx + dy * dy);
-        if (!(len > 0.f)) continue;
-        dx *= half / len; dy *= half / len;
-        const float px[6] = { x0 - dx - dy, x0 - dx + dy, x1 + dx - dy, x0 - dx + dy, x1 + dx + dy, x1 + dx - dy };
-        const float py[6] = { y0 - dy + dx, y0 - dy - dx, y1 + dy + dx, y0 - dy - dx, y1 + dy - dx, y1 + dy + dx };
-        for (int k = 0; k < 6; ++k) { v.push_back((px[k] / e.width) * 2.f - 1.f); v.push_back(1.f - (py[k] / e.height) * 2.f); }
-    }
-    glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), 1.f, 1.f, 1.f, alpha);
-    GLuint bId = 0; glGenBuffers(1, &bId); glBindBuffer(GL_ARRAY_BUFFER, bId);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v.size() * sizeof(float)), v.data(), GL_STREAM_DRAW);
-    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(v.size() / 2)); glDeleteBuffers(1, &bId);
-}
 
 // Cruceta (D-Pad): `half` = media longitud de cada eje, `arm` = medio ancho del brazo. Cabe en el margen
 // izquierdo (0.38 u en pantallas 20:9) entre L y Z sin tapar la imagen 4:3 ni el stick.
@@ -769,31 +853,86 @@ static uint16_t dpadBits(const DPadGeometry& d, float x, float y, bool& inside) 
     return bits;
 }
 
-static void drawRect(EglState& e, float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
-    const float l = (x0 / e.width) * 2.f - 1.f, rt = (x1 / e.width) * 2.f - 1.f;
-    const float t = 1.f - (y0 / e.height) * 2.f, bt = 1.f - (y1 / e.height) * 2.f;
-    const float v[] = { l, t, rt, t, l, bt,  rt, t, rt, bt, l, bt };
-    glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), r, g, b, a);
+struct Tint { float r = 1.f, g = 1.f, b = 1.f; };
+
+// Dibuja un sprite centrado en (cx,cy) cuyo cuerpo mide `r` en pantalla. `region` (x0,y0,x1,y1 en unidades de r)
+// limita el dibujo a una parte, p. ej. un brazo de la cruceta. Pulsado = mas brillante y opaco.
+static void drawSprite(EglState& e, SpriteId id, float cx, float cy, float r, bool on, Tint tint = {}, const float* region = nullptr) {
+    if (!e.atlasTex) return;
+    const Sprite& s = kSprites[id];
+    const float full[4] = { -s.pad, -s.pad, s.pad, s.pad };
+    const float* q = region ? region : full;
+    auto vertex = [&](float ux, float uy, float* out) {
+        out[0] = ((cx + ux * r) / e.width) * 2.f - 1.f;
+        out[1] = 1.f - ((cy + uy * r) / e.height) * 2.f;
+        out[2] = (s.cx + ux * s.r) / kAtlasW;
+        out[3] = (s.cy + uy * s.r) / kAtlasH;
+    };
+    float v[16];
+    vertex(q[0], q[1], v); vertex(q[2], q[1], v + 4); vertex(q[0], q[3], v + 8); vertex(q[2], q[3], v + 12);
+    glUseProgram(e.spriteProg);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, e.atlasTex);
+    const float gain = on ? 1.40f : 1.0f;
+    glUniform4f(e.uTint, tint.r * gain, tint.g * gain, tint.b * gain, on ? 1.0f : 0.85f);
+    glUniform1f(e.uAdd, on ? 0.10f : 0.0f);
     GLuint bId = 0; glGenBuffers(1, &bId); glBindBuffer(GL_ARRAY_BUFFER, bId);
     glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STREAM_DRAW);
-    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-    glDrawArrays(GL_TRIANGLES, 0, 6); glDeleteBuffers(1, &bId);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(1); glDeleteBuffers(1, &bId);
 }
 
-static void drawDPad(EglState& e, const DPadGeometry& d, uint16_t pressed) {
-    struct Arm { uint16_t mask; float dx, dy; const float* strokes; };
-    const Arm arms[4] = { { 0x0800, 0.f, -1.f, kGlyphUp }, { 0x0400, 0.f, 1.f, kGlyphDown },
-                          { 0x0200, -1.f, 0.f, kGlyphLeft }, { 0x0100, 1.f, 0.f, kGlyphRight } };
-    drawRect(e, d.cx - d.arm, d.cy - d.arm, d.cx + d.arm, d.cy + d.arm, 0.75f, 0.75f, 0.80f, 0.35f);  // centro
-    for (const Arm& a : arms) {
-        const bool on = (pressed & a.mask) != 0;
-        // brazo desde el borde del cuadro central hasta la punta (sin solapes: la transparencia queda uniforme)
-        const float ax = d.cx + a.dx * (d.half + d.arm) * 0.5f, ay = d.cy + a.dy * (d.half + d.arm) * 0.5f;
-        const float hw = a.dx != 0.f ? (d.half - d.arm) * 0.5f : d.arm, hh = a.dy != 0.f ? (d.half - d.arm) * 0.5f : d.arm;
-        drawRect(e, ax - hw, ay - hh, ax + hw, ay + hh, 0.75f, 0.75f, 0.80f, on ? 0.85f : 0.35f);
-        const TouchButton glyph{ a.mask, ax, ay, d.arm * 0.85f, 0.f, 0.f, 0.f, a.strokes, 2 };
-        drawStrokes(e, glyph, on ? 1.0f : 0.65f);
+// Triangulo de "play" sobre el boton Start: cada segmento es un rectangulo estrecho
+static void drawStartIcon(EglState& e, float cx, float cy, float r, float alpha) {
+    static const float kPlay[] = { -.30f,-.50f,.50f,0,  .50f,0,-.30f,.50f,  -.30f,.50f,-.30f,-.50f };
+    std::vector<float> v;
+    const float scale = r * 0.62f, half = r * 0.07f;
+    for (int i = 0; i < 3; ++i) {
+        const float* q = kPlay + i * 4;
+        const float x0 = cx + q[0] * scale, y0 = cy + q[1] * scale, x1 = cx + q[2] * scale, y1 = cy + q[3] * scale;
+        float dx = x1 - x0, dy = y1 - y0;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        dx *= half / len; dy *= half / len;
+        const float px[6] = { x0 - dx - dy, x0 - dx + dy, x1 + dx - dy, x0 - dx + dy, x1 + dx + dy, x1 + dx - dy };
+        const float py[6] = { y0 - dy + dx, y0 - dy - dx, y1 + dy + dx, y0 - dy - dx, y1 + dy - dx, y1 + dy + dx };
+        for (int k = 0; k < 6; ++k) { v.push_back((px[k] / e.width) * 2.f - 1.f); v.push_back(1.f - (py[k] / e.height) * 2.f); }
     }
+    glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), 1.f, 1.f, 1.f, alpha);
+    GLuint bId = 0; glGenBuffers(1, &bId); glBindBuffer(GL_ARRAY_BUFFER, bId);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v.size() * sizeof(float)), v.data(), GL_STREAM_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(v.size() / 2)); glDeleteBuffers(1, &bId);
+}
+
+static void drawPad(EglState& e) {
+    const float u = std::min((float)e.width, (float)e.height);
+    const uint16_t pressed = g_pad1.buttons.load();
+
+    float sx, sy, sr;
+    stickGeometry((float)e.height, u, sx, sy, sr);
+    const float nx = g_pad1.normX.load(), ny = g_pad1.normY.load();
+    const float capR = sr * kSprites[SPR_STICK_CAP].r / kSprites[SPR_STICK_BASE].r;
+    drawSprite(e, SPR_STICK_BASE, sx, sy, sr, false);
+    drawSprite(e, SPR_STICK_CAP, sx + nx * sr * 0.40f, sy - ny * sr * 0.40f, capR, nx != 0.f || ny != 0.f);  // no se sale de la base
+
+    for (const TouchButton& btn : padLayout((float)e.width, (float)e.height)) {
+        const bool on = (pressed & btn.mask) != 0;
+        if (btn.mask == 0x1000) {  // Start: capuchon tenido de rojo con un icono de play
+            drawSprite(e, btn.sprite, btn.cx, btn.cy, btn.r, on, Tint{ 1.05f, 0.30f, 0.30f });
+            drawStartIcon(e, btn.cx, btn.cy, btn.r, on ? 1.0f : 0.85f);
+        } else {
+            drawSprite(e, btn.sprite, btn.cx, btn.cy, btn.r, on);
+        }
+    }
+
+    const DPadGeometry d = dpadGeometry(u);
+    drawSprite(e, SPR_DPAD, d.cx, d.cy, d.half, false);
+    static const struct { uint16_t mask; float region[4]; } kArms[4] = {
+        { 0x0800, { -0.36f, -0.97f, 0.36f, -0.36f } }, { 0x0400, { -0.36f, 0.36f, 0.36f, 0.97f } },
+        { 0x0200, { -0.97f, -0.36f, -0.36f, 0.36f } }, { 0x0100, { 0.36f, -0.36f, 0.97f, 0.36f } } };
+    for (const auto& arm : kArms)
+        if (pressed & arm.mask) drawSprite(e, SPR_DPAD, d.cx, d.cy, d.half, true, {}, arm.region);
 }
 
 static void renderFrame(EglState& e, uint32_t frameIdx) {
@@ -830,17 +969,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
 
     rcp_hle_render_gl(e.width, e.height);
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    float bx, by, r;
-    stickGeometry((float)e.height, std::min((float)e.width, (float)e.height), bx, by, r);
-    drawCircle(e, bx, by, r, 1, 1, 1, 0.18f);
-    drawCircle(e, bx + g_pad1.normX.load() * r * 0.65f, by - g_pad1.normY.load() * r * 0.65f, r * 0.45f, 1, 1, 1, 0.48f);
-    const uint16_t pressed = g_pad1.buttons.load();
-    for (const TouchButton& btn : padLayout((float)e.width, (float)e.height)) {
-        const bool on = (pressed & btn.mask) != 0;
-        drawCircle(e, btn.cx, btn.cy, btn.r, btn.cr, btn.cg, btn.cb, on ? 0.85f : 0.35f);
-        drawStrokes(e, btn, on ? 1.0f : 0.65f);
-    }
-    drawDPad(e, dpadGeometry(std::min((float)e.width, (float)e.height)), pressed);
+    drawPad(e);
     glDisable(GL_BLEND); eglSwapBuffers(e.display, e.surface);
 }
 
@@ -903,6 +1032,7 @@ static void handleCmd(struct android_app* app, int32_t cmd) {
 extern "C" void android_main(struct android_app* state) {
     state->onAppCmd = handleCmd; state->onInputEvent = handleInput;
     if (state && state->activity && state->activity->assetManager) loadRomFromAssets(state->activity->assetManager);
+    if (state && state->activity && state->activity->assetManager) loadControlsAtlas(state);
     rcp_hle_init();
     std::thread(cpuThreadMain).detach();
     uint32_t f = 0;
