@@ -141,7 +141,8 @@ void waitSlice(std::unique_lock<std::mutex>& lk, Wait kind, uint32_t queue) {
     if (g_running == self) { g_running = nullptr; self->order = ++g_order; }
     schedule();
     if (g_running != self) {
-        self->cv.wait_for(lk, std::chrono::milliseconds(4));
+        // Con el turno ocupado quien lo entregue avisa: sondear cada 4 ms gastaba mas CPU que el propio juego
+        self->cv.wait_for(lk, std::chrono::milliseconds(g_running ? 50 : 4));
         schedule();
     }
 }
