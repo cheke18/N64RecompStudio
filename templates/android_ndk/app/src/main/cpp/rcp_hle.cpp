@@ -151,6 +151,8 @@ extern "C" uint32_t rcp_hle_read_dmem(uint32_t offset) {
 }
 
 extern "C" uint32_t rcp_hle_get_draw_calls(void) { return g_drawCalls.load(); }
+static std::atomic<bool> g_stretch{ false };
+extern "C" void rcp_hle_set_stretch(int stretch) { g_stretch.store(stretch != 0); }
 
 extern "C" uint32_t rcp_hle_wait_frame(uint32_t lastSeq, uint32_t timeoutMs) {
     std::unique_lock<std::mutex> lk(g_triMutex);
@@ -832,6 +834,7 @@ void main(){
     if (s_batches.empty()) { glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0); return; }
     float asp = (float)viewportW / (float)viewportH, tAsp = 4.f / 3.f;
     int vw = (asp > tAsp) ? (int)(viewportH * tAsp) : viewportW, vh = (asp > tAsp) ? viewportH : (int)(viewportW / tAsp);
+    if (g_stretch.load()) { vw = viewportW; vh = viewportH; }  // pantalla completa: la imagen 4:3 estirada
     const int vx = (viewportW - vw) / 2, vy = (viewportH - vh) / 2;
     glViewport(vx, vy, vw, vh);
     glUseProgram(g_rcpProg);

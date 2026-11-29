@@ -1,6 +1,10 @@
 #include "rcp_hle.h"
 #include "audio_hle.h"
 #include "n64_boot.h"
+#include "menu_overlay.h"
+#include "savestate.h"
+#include <sys/stat.h>
+#include <ctime>
 #include <cstdio>
 #include <string>
 #include <unistd.h>
@@ -72,7 +76,16 @@ struct PadState {
     std::atomic<float> normY{ 0.0f };
     std::atomic<uint16_t> latched{ 0 };  // pulsaciones aun no leidas por el juego (toques mas cortos que un cuadro)
 };
-static PadState g_pad1;
+static PadState g_pad1;     // controles tactiles
+static PadState g_gamepad;  // mando fisico (Bluetooth / USB)
+
+// Lo que lee el juego en el puerto 1: botones de ambos mandos y el stick que este mas inclinado
+static void readController(uint16_t& buttons, int8_t& x, int8_t& y) {
+    buttons = (uint16_t)(g_pad1.buttons.load() | g_pad1.latched.exchange(0) | g_gamepad.buttons.load() | g_gamepad.latched.exchange(0));
+    x = g_pad1.stickX.load(); y = g_pad1.stickY.load();
+    const int gx = g_gamepad.stickX.load(), gy = g_gamepad.stickY.load();
+    if (gx * gx + gy * gy > x * x + y * y) { x = (int8_t)gx; y = (int8_t)gy; }
+}
 
 static thread_local sigjmp_buf t_jmpBuf;
 static thread_local volatile sig_atomic_t t_inCpu = 0;
@@ -88,7 +101,7 @@ struct OsThreadInfo { uint32_t id; uint32_t entry; uint32_t arg; uint32_t sp; bo
 static std::mutex g_osThreadMutex;
 static std::map<uint32_t, OsThreadInfo> g_osThreads;
 
-static void runOsThreadEntry(uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
+static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
     struct sigaction sa{};
     sa.sa_handler = cpuFaultHandler;
     sigemptyset(&sa.sa_mask);
@@ -104,6 +117,7 @@ static void runOsThreadEntry(uint32_t id, uint32_t entry, uint32_t arg, uint32_t
     tctx.f_odd = &tctx.f0.u32h;  // FR=0: $f(n) impar = mitad alta de $f(n-1)
 
     tl_threadId = id; LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); for(int i=0;i<5;++i){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK #%d: t5Fn=0x%08X lastFn=0x%08X dma=%u sp=%u draws=%u", i+1, g_lastThread5Fn.load(), g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); } }).detach(); }
+    savestate::threadBegin(key, &tctx);
     if (sigsetjmp(t_jmpBuf, 1) == 0) {
         t_inCpu = 1;
         fn(g_rdram, &tctx);
@@ -112,6 +126,7 @@ static void runOsThreadEntry(uint32_t id, uint32_t entry, uint32_t arg, uint32_t
         t_inCpu = 0;
         LOGE("OSThread id=%u detenido por senal en lastFn=0x%08X", id, g_lastFuncCall.load());
     }
+    savestate::threadEnd();
     LOGI("OSThread id=%u finalizo", id);
 }
 
@@ -125,9 +140,10 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
         slot = { id, entry, arg, sp, true };
     }
     LOGI("osCreateThread -> LANZANDO id=%u entry=0x%08X sp=0x%08X", id, entry, sp);
-    std::thread([id, entry, arg, sp]() {
+    const uint32_t key = tAddr & 0x007FFFFFu;
+    std::thread([key, id, entry, arg, sp]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        runOsThreadEntry(id, entry, arg, sp);
+        runOsThreadEntry(key, id, entry, arg, sp);
     }).detach();
 }
 
@@ -156,6 +172,14 @@ static uint32_t g_vblankTick = 0;       // protegido por g_mqMutex
 struct QueueHistory { uint32_t tick = 0; bool periodic = false, pulsed = false; uint64_t sentNs = 0; };  // sentNs: ultimo mensaje real
 static std::map<uint32_t, QueueHistory> g_queueHistory;
 static std::atomic<bool> g_padDirty{ true };  // el mando cambio: redibujar sin esperar un cuadro del juego
+// Pausa (menu abierto): no hay VBlank ni eventos y los hilos del juego quedan esperando mensajes
+static std::atomic<bool> g_emuPaused{ false };
+static std::atomic<int> g_stepVblanks{ 0 };   // VBlanks a entregar en pausa (para alcanzar un punto guardable)
+// Tras una pausa los temporizadores no deben creer que las colas llevan mucho sin recibir. Requiere g_mqMutex
+static void refreshQueueClockLocked() {
+    const uint64_t now = perfNowNs();
+    for (auto& entry : g_queueHistory) if (entry.second.sentNs) entry.second.sentNs = now;
+}
 
 static std::vector<uint8_t> g_romCopy;
 
@@ -240,8 +264,8 @@ extern "C" void n64_os_cont_start_read_data(uint8_t* rdram, recomp_context* ctx)
 extern "C" void n64_os_cont_get_read_data(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t pads = (uint32_t)ctx->r4;
     if (!isRdramRange(pads, 24)) return;
-    const uint16_t buttons = (uint16_t)(g_pad1.buttons.load() | g_pad1.latched.exchange(0));
-    const int8_t sx = g_pad1.stickX.load(), sy = g_pad1.stickY.load();
+    uint16_t buttons; int8_t sx, sy;
+    readController(buttons, sx, sy);
     for (uint32_t port = 0; port < 4; ++port) {  // OSContPad { u16 button; s8 stick_x, stick_y; u8 errno; } (6 bytes)
         const uint32_t pad = pads + port * 6u;
         n64_mem_write16(rdram, pad, port == 0 ? buttons : 0u);
@@ -321,8 +345,9 @@ static bool joybusCommand(int channel, const uint8_t* cmd, int tx, uint8_t* res,
     if (channel == 0) {  // mando en el puerto 1
         if (cmd[0] == 0x00 || cmd[0] == 0xFF) { if (rx >= 3) { res[0] = 0x05; res[1] = 0x00; res[2] = 0x02; } return true; }
         if (cmd[0] == 0x01 && rx >= 4) {
-            const uint16_t buttons = (uint16_t)(g_pad1.buttons.load() | g_pad1.latched.exchange(0));
-            res[0] = (uint8_t)(buttons >> 8); res[1] = (uint8_t)buttons; res[2] = (uint8_t)g_pad1.stickX.load(); res[3] = (uint8_t)g_pad1.stickY.load();
+            uint16_t buttons; int8_t x, y;
+            readController(buttons, x, y);
+            res[0] = (uint8_t)(buttons >> 8); res[1] = (uint8_t)buttons; res[2] = (uint8_t)x; res[3] = (uint8_t)y;
             return true;
         }
         return false;
@@ -491,8 +516,9 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         }
     } waitScope(mq, flag == 1);
 
-    const uint64_t start = perfNowNs();
+    uint64_t start = perfNowNs();
     std::unique_lock<std::mutex> lk(g_mqMutex);  // se libera antes de que se destruya waitScope
+    struct WaitMark { bool on = false; ~WaitMark() { if (on) savestate::waitLeave(); } } waitMark;  // con el mutex aun tomado
     for (;;) {
         int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
         int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
@@ -522,8 +548,11 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             waitScope.pending = true;
             return;
         }
+        const bool paused = g_emuPaused.load();
+        if (paused) start = perfNowNs();  // la pausa no cuenta para el plazo
         const uint64_t waited = perfNowNs() - start;
         if (waited >= 5000000000ull) break;
+        savestate::waitEnter(mq, msgOutPtr, paused); waitMark.on = true;
         g_mqCv.wait_for(lk, std::chrono::milliseconds(4));  // el plazo cubre escrituras que no pasan por send
     }
     ctx->r2 = -1;
@@ -555,13 +584,22 @@ static void vblankThreadMain() {
         const auto now = std::chrono::steady_clock::now();
         if (next + period * 4 < now) next = now;  // tras una pausa larga no soltar una rafaga
         std::this_thread::sleep_until(next);
-        g_miIntr.fetch_or(0x08u);
-        static uint32_t s_retrace = 0;
-        {
+        bool tick = !g_emuPaused.load();
+        if (!tick && g_stepVblanks.load() > 0) {
             std::lock_guard<std::mutex> lk(g_mqMutex);
-            if (++s_retrace >= g_viRetrace) { s_retrace = 0; postEventLocked(g_rdram, g_viEvent); }
+            refreshQueueClockLocked();
+            tick = true;
         }
-        pulseOsEventQueues(g_rdram, true);  // avisa tambien a quien espera (colas sin remitente, p. ej. temporizadores)
+        if (tick) {
+            g_miIntr.fetch_or(0x08u);
+            static uint32_t s_retrace = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_mqMutex);
+                if (++s_retrace >= g_viRetrace) { s_retrace = 0; postEventLocked(g_rdram, g_viEvent); }
+            }
+            pulseOsEventQueues(g_rdram, true);  // avisa tambien a quien espera (colas sin remitente, p. ej. temporizadores)
+            if (g_stepVblanks.load() > 0) --g_stepVblanks;
+        }
         static uint32_t s_flush = 0;
         if (++s_flush >= 30) { s_flush = 0; flushSaves(); }
     }
@@ -580,7 +618,7 @@ extern "C" void n64_on_os_start_thread(uint8_t* rdram, uint32_t tAddr) {
         }
     }
     if (shouldLaunch) {
-        std::thread(runOsThreadEntry, info.id, info.entry, info.arg, info.sp).detach();
+        std::thread(runOsThreadEntry, tAddr & 0x007FFFFFu, info.id, info.entry, info.arg, info.sp).detach();
     }
 }
 
@@ -862,6 +900,7 @@ static void cpuThreadMain() {
 
     recomp_func_t* entryFn = get_function((int32_t)g_entryPoint);
     g_cpuRunning = true;
+    savestate::threadBegin(0, &ctx);
     if (sigsetjmp(t_jmpBuf, 1) == 0) {
         t_inCpu = 1;
         if (entryFn) {
@@ -900,6 +939,7 @@ static void cpuThreadMain() {
         t_inCpu = 0;
     }
     else { t_inCpu = 0; g_cpuFaulted = true; }
+    savestate::threadEnd();
     g_cpuRunning = false;
 }
 
@@ -1130,6 +1170,7 @@ static uint16_t dpadBits(const DPadGeometry& d, float x, float y, bool& inside) 
 }
 
 struct Tint { float r = 1.f, g = 1.f, b = 1.f; };
+static float g_padAlpha = 1.f;  // opacidad elegida en el menu para los controles tactiles
 
 // Dibuja de una vez los sprites acumulados (comparten tono)
 static void flushSprites(EglState& e) {
@@ -1154,7 +1195,7 @@ static void drawSprite(EglState& e, SpriteId id, float cx, float cy, float r, bo
     const float full[4] = { -s.pad, -s.pad, s.pad, s.pad };
     const float* q = region ? region : full;
     const float gain = on ? 1.40f : 1.0f, add = on ? 0.10f : 0.0f;
-    const float color[4] = { tint.r * gain, tint.g * gain, tint.b * gain, on ? 1.0f : 0.85f };
+    const float color[4] = { tint.r * gain, tint.g * gain, tint.b * gain, (on ? 1.0f : 0.85f) * g_padAlpha };
     if (std::memcmp(color, e.batchColor, sizeof(color)) != 0 || add != e.batchAdd) {
         flushSprites(e);
         std::memcpy(e.batchColor, color, sizeof(color)); e.batchAdd = add;
@@ -1185,7 +1226,7 @@ static void drawStartIcon(EglState& e, float cx, float cy, float r, float alpha)
         for (int k = 0; k < 6; ++k) { v.push_back((px[k] / e.width) * 2.f - 1.f); v.push_back(1.f - (py[k] / e.height) * 2.f); }
     }
     flushSprites(e);  // el icono va encima de lo ya acumulado
-    glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), 1.f, 1.f, 1.f, alpha);
+    glUseProgram(e.uiProg); glUniform4f(glGetUniformLocation(e.uiProg, "uC"), 1.f, 1.f, 1.f, alpha * g_padAlpha);
     glBindBuffer(GL_ARRAY_BUFFER, e.hudVbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v.size() * sizeof(float)), v.data(), GL_STREAM_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
@@ -1238,7 +1279,10 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     static uint64_t s_rcpSeenNs = 0;
     const uint32_t rcpFrames = rcp_hle_get_draw_calls();
     if (rcpFrames != s_rcpFrames) { s_rcpFrames = rcpFrames; s_rcpSeenNs = t0; }
+    static bool s_wasActive = false;
+    if (g_emuPaused.load() && s_wasActive) s_rcpSeenNs = t0;  // en pausa se conserva el ultimo cuadro
     const bool rcpActive = s_rcpSeenNs != 0 && t0 - s_rcpSeenNs < 1000000000ull;
+    s_wasActive = rcpActive;
     bool hasPx = false;
     if (!rcpActive && orig + fbW * fbH * 2 <= 8 * 1024 * 1024) {
         const uint8_t* s = g_rdram + orig;
@@ -1256,9 +1300,10 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
                     ? ((x - 40 < fill) ? (g_cpuFaulted.load() ? 0xFF4040E0u : 0xFF38D470u) : 0xFF283246u) : 0xFF141923u;
     }
     glViewport(0, 0, e.width, e.height); glClearColor(0.04f, 0.05f, 0.08f, 1.f); glClear(GL_COLOR_BUFFER_BIT);
-    float asp = (float)e.width / e.height, tAsp = 4.f / 3.f;
+    const bool stretch = menu_settings().fullScreen;
+    float asp = (float)e.width / e.height, tAsp = stretch ? (float)e.width / e.height : 4.f / 3.f;
     float sx = (asp > tAsp) ? (tAsp / asp) : 1.f, sy = (asp > tAsp) ? 1.f : (asp / tAsp);
-    if (rcpActive) {  // fondo negro en la zona de juego (4:3, igual que el viewport del RCP)
+    if (rcpActive) {  // fondo negro en la zona de juego (igual que el viewport del RCP)
         const int gw = (asp > tAsp) ? (int)(e.height * tAsp) : e.width, gh = (asp > tAsp) ? e.height : (int)(e.width / tAsp);
         glEnable(GL_SCISSOR_TEST); glScissor((e.width - gw) / 2, (e.height - gh) / 2, gw, gh);
         glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT); glDisable(GL_SCISSOR_TEST);
@@ -1276,7 +1321,9 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     rcp_hle_render_gl(e.width, e.height);
     const uint64_t t2 = perfNowNs();
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    drawPad(e);
+    g_padAlpha = menu_settings().padOpacity / 100.f;
+    if (g_padAlpha > 0.f) drawPad(e);
+    menu_draw(e.width, e.height);
     glDisable(GL_BLEND);
     const uint64_t t3 = perfNowNs();
     eglSwapBuffers(e.display, e.surface);
@@ -1309,8 +1356,273 @@ static void logPerf() {
     }
 }
 
-static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
-    if (AInputEvent_getType(ev) != AINPUT_EVENT_TYPE_MOTION) return 0;
+// ---- Pausa, estados guardados y menu lateral -------------------------------------------------
+static bool g_appPaused = false;  // la app esta en segundo plano
+static struct android_app* g_androidApp = nullptr;
+static uint16_t g_keyBits = 0, g_axisBits = 0;  // mando fisico: botones por teclas y por ejes (hilo de render)
+
+static void releaseControllers() {
+    for (PadState* pad : { &g_pad1, &g_gamepad }) {
+        pad->buttons = 0; pad->latched = 0; pad->stickX = 0; pad->stickY = 0; pad->normX = 0.f; pad->normY = 0.f;
+    }
+    g_keyBits = g_axisBits = 0;
+    g_padDirty = true;
+}
+
+static void updateAudioPause() { audio_out_set_paused(g_appPaused || g_emuPaused.load()); }
+
+static void setEmulationPaused(bool paused) {
+    if (g_emuPaused.load() == paused) return;
+    {
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        if (!paused) refreshQueueClockLocked();
+        g_stepVblanks = 0;
+        g_emuPaused = paused;
+    }
+    g_mqCv.notify_all();
+    updateAudioPause();
+    if (paused) flushSaves();
+    LOGI("Emulacion %s", paused ? "en pausa" : "reanudada");
+}
+
+// Estado de la consola que no esta en la RDRAM
+struct HostState {
+    OsEvent events[OS_EVENT_COUNT], vi;
+    uint32_t viRetrace, nativeEvents, miIntr, miMask, viOrigin, viWidth, piDram, piCart, siDram, tlbUsed;
+    uint8_t pif[64];
+    uint32_t dmem[1024];
+};
+static HostState g_hostState;
+
+static void captureHostState() {
+    HostState& h = g_hostState;
+    std::memcpy(h.events, g_osEvents, sizeof(h.events)); h.vi = g_viEvent; h.viRetrace = g_viRetrace;
+    h.nativeEvents = g_nativeEvents.load(); h.miIntr = g_miIntr.load(); h.miMask = g_miMask.load();
+    h.viOrigin = g_viOrigin.load(); h.viWidth = g_viWidth.load();
+    h.piDram = g_piDramAddr; h.piCart = g_piCartAddr; h.siDram = g_siDramAddr; h.tlbUsed = g_n64TlbUsed;
+    std::memcpy(h.pif, g_pifRam, sizeof(h.pif));
+    for (uint32_t i = 0; i < 1024; ++i) h.dmem[i] = rcp_hle_read_dmem(i * 4u);
+}
+
+static void applyHostState() {
+    const HostState& h = g_hostState;
+    std::memcpy(g_osEvents, h.events, sizeof(h.events)); g_viEvent = h.vi; g_viRetrace = h.viRetrace;
+    g_nativeEvents = h.nativeEvents != 0; g_miIntr = h.miIntr; g_miMask = h.miMask;
+    g_viOrigin = h.viOrigin; g_viWidth = h.viWidth;
+    g_piDramAddr = h.piDram; g_piCartAddr = h.piCart; g_siDramAddr = h.siDram; g_n64TlbUsed = h.tlbUsed;
+    std::memcpy(g_pifRam, h.pif, sizeof(h.pif));
+    for (uint32_t i = 0; i < 1024; ++i) rcp_hle_write_dmem(i * 4u, h.dmem[i]);
+}
+
+static std::vector<savestate::Region> stateRegions() {
+    return { { "rdram", g_rdram, 0x00800000u }, { "host", &g_hostState, sizeof(g_hostState) }, { "tlb", g_n64TlbPages, sizeof(g_n64TlbPages) },
+             { "eeprom", g_eeprom.data.data(), g_eeprom.data.size() }, { "sram", g_sram.data.data(), g_sram.data.size() } };
+}
+
+static std::string statePath(int slot) { return g_saveDir + "/state_" + std::to_string(slot + 1) + ".bin"; }
+
+static void refreshSlotInfo() {
+    for (int slot = 0; slot < kMenuSlots; ++slot) {
+        struct stat info{};
+        char text[64] = "vacía";
+        if (stat(statePath(slot).c_str(), &info) == 0) {
+            const time_t when = info.st_mtime;
+            tm local{};
+            localtime_r(&when, &local);
+            std::strftime(text, sizeof(text), "guardada el %d/%m a las %H:%M", &local);
+        }
+        menu_set_slot_info(slot, text);
+    }
+}
+
+// Guardar y cargar se hacen en varios cuadros: hay que esperar a que todos los hilos del juego esten detenidos
+struct StateOp { bool active = false, loading = false; int slot = 0, steps = 0; uint64_t nextTry = 0; };
+static StateOp g_stateOp;
+static void applyMenu(MenuAction action);
+
+static void startStateOp(bool loading) {
+    const int slot = menu_settings().slot;
+    struct stat info{};
+    if (loading && stat(statePath(slot).c_str(), &info) != 0) { menu_set_status("Esa ranura está vacía"); return; }
+    g_stateOp = { true, loading, slot, 0, perfNowNs() + 60000000ull };
+    menu_set_status(loading ? "Cargando..." : "Guardando...");
+}
+
+static void stateTick() {
+    if (!g_stateOp.active) return;
+    if (perfNowNs() < g_stateOp.nextTry || g_stepVblanks.load() > 0) return;
+    const char* gameId = g_romCopy.size() > 0x3E ? reinterpret_cast<const char*>(g_romCopy.data() + 0x3B) : "????";
+    savestate::Result result = savestate::Result::Retry;
+    std::string error = "el juego está ocupado";
+    {
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        if (savestate::quiescent(g_rdram)) {
+            std::lock_guard<std::mutex> saves(g_saveMutex);
+            captureHostState();
+            if (g_stateOp.loading) {
+                result = savestate::load(statePath(g_stateOp.slot), gameId, stateRegions(), error);
+                if (result == savestate::Result::Ok) {
+                    applyHostState();
+                    g_eeprom.dirty = g_sram.dirty = true;  // la memoria de guardado vuelve al momento del estado
+                    refreshQueueClockLocked();
+                }
+            } else {
+                result = savestate::save(statePath(g_stateOp.slot), gameId, stateRegions(), error);
+            }
+        }
+    }
+    if (result == savestate::Result::Retry && g_stateOp.steps < 180) {  // avanzar un VBlank y volver a mirar
+        ++g_stateOp.steps; g_stepVblanks = 1; g_stateOp.nextTry = perfNowNs() + 25000000ull;
+        return;
+    }
+    const StateOp done = g_stateOp;
+    g_stateOp = {};
+    const std::string slotName = "ranura " + std::to_string(done.slot + 1);
+    LOGI("%s %s: %s tras %d VBlank%s%s", done.loading ? "Cargar" : "Guardar", slotName.c_str(),
+         result == savestate::Result::Ok ? "correcto" : "fallido", done.steps,
+         result == savestate::Result::Ok ? "" : " - ", result == savestate::Result::Ok ? "" : error.c_str());
+    if (result != savestate::Result::Ok) { menu_set_status((std::string(done.loading ? "No se pudo cargar: " : "No se pudo guardar: ") + error).c_str()); return; }
+    refreshSlotInfo();
+    if (done.loading) { menu_close(); applyMenu(MenuAction::Closed); }  // a jugar desde el punto cargado
+    else menu_set_status(("Estado guardado en la " + slotName).c_str());
+}
+
+static void applySettings() {
+    rcp_hle_set_stretch(menu_settings().fullScreen);
+    audio_out_set_volume(menu_settings().volume);
+    g_padDirty = true;
+}
+
+// Reiniciar: el codigo recompilado no puede deshacer sus hilos, asi que se relanza el proceso
+static void restartApp() {
+    flushSaves();
+    LOGI("Reinicio solicitado desde el menu");
+    JavaVM* vm = g_androidApp->activity->vm;
+    JNIEnv* env = nullptr;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+    jobject activity = g_androidApp->activity->clazz;
+    jclass activityClass = env->GetObjectClass(activity);
+    jobject manager = env->CallObjectMethod(activity, env->GetMethodID(activityClass, "getPackageManager", "()Landroid/content/pm/PackageManager;"));
+    jobject name = env->CallObjectMethod(activity, env->GetMethodID(activityClass, "getPackageName", "()Ljava/lang/String;"));
+    jclass managerClass = env->GetObjectClass(manager);
+    jobject launch = env->CallObjectMethod(manager, env->GetMethodID(managerClass, "getLaunchIntentForPackage", "(Ljava/lang/String;)Landroid/content/Intent;"), name);
+    jclass intentClass = env->FindClass("android/content/Intent");
+    if (launch && intentClass) {
+        jobject component = env->CallObjectMethod(launch, env->GetMethodID(intentClass, "getComponent", "()Landroid/content/ComponentName;"));
+        jobject restart = env->CallStaticObjectMethod(intentClass,
+            env->GetStaticMethodID(intentClass, "makeRestartActivityTask", "(Landroid/content/ComponentName;)Landroid/content/Intent;"), component);
+        env->CallVoidMethod(activity, env->GetMethodID(activityClass, "startActivity", "(Landroid/content/Intent;)V"), restart);
+        if (!env->ExceptionCheck()) _exit(0);
+    }
+    env->ExceptionDescribe(); env->ExceptionClear();
+    vm->DetachCurrentThread();
+    menu_set_status("No se pudo reiniciar");
+}
+
+static void applyMenu(MenuAction action) {
+    switch (action) {
+        case MenuAction::None: return;
+        case MenuAction::Opened: setEmulationPaused(true); releaseControllers(); refreshSlotInfo(); break;
+        case MenuAction::Closed: g_stateOp = {}; releaseControllers(); setEmulationPaused(false); break;
+        case MenuAction::SettingsChanged: applySettings(); break;
+        case MenuAction::SaveState: if (!g_stateOp.active) startStateOp(false); break;
+        case MenuAction::LoadState: if (!g_stateOp.active) startStateOp(true); break;
+        case MenuAction::Reset: restartApp(); break;
+    }
+    g_padDirty = true;
+}
+
+// ---- Mando fisico (Bluetooth / USB) ----------------------------------------------------------
+static uint16_t n64ButtonForKey(int32_t key) {
+    switch (key) {
+        case AKEYCODE_BUTTON_A: return 0x8000;                       // A
+        case AKEYCODE_BUTTON_B: case AKEYCODE_BUTTON_X: return 0x4000;  // B (X ocupa su sitio en un mando moderno)
+        case AKEYCODE_BUTTON_Y: return 0x0008;                       // C arriba
+        case AKEYCODE_BUTTON_L2: return 0x2000;                      // Z
+        case AKEYCODE_BUTTON_L1: return 0x0020;                      // L
+        case AKEYCODE_BUTTON_R1: case AKEYCODE_BUTTON_R2: return 0x0010;  // R
+        case AKEYCODE_BUTTON_START: return 0x1000;
+        case AKEYCODE_DPAD_UP: return 0x0800;
+        case AKEYCODE_DPAD_DOWN: return 0x0400;
+        case AKEYCODE_DPAD_LEFT: return 0x0200;
+        case AKEYCODE_DPAD_RIGHT: return 0x0100;
+        default: return 0;
+    }
+}
+
+static void publishGamepad() {
+    const uint16_t buttons = (uint16_t)(g_keyBits | g_axisBits);
+    g_gamepad.latched.fetch_or((uint16_t)(buttons & ~g_gamepad.buttons.load()));
+    g_gamepad.buttons = buttons;
+}
+
+static int32_t handleKey(const AInputEvent* ev) {
+    const int32_t key = AKeyEvent_getKeyCode(ev);
+    const bool down = AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN, first = down && AKeyEvent_getRepeatCount(ev) == 0;
+    // Atras (tambien el gesto desde el borde) y Select / Mode del mando abren y cierran el menu
+    if (key == AKEYCODE_BACK || key == AKEYCODE_BUTTON_SELECT || key == AKEYCODE_BUTTON_MODE) {
+        if (first) applyMenu(menu_toggle());
+        return 1;
+    }
+    const uint16_t bit = n64ButtonForKey(key);
+    const bool confirm = key == AKEYCODE_BUTTON_A || key == AKEYCODE_DPAD_CENTER || key == AKEYCODE_ENTER;
+    if (menu_is_open()) {
+        if (!bit && !confirm) return 0;
+        if (down) {
+            if (confirm) { if (first) applyMenu(menu_key(MenuKey::Select)); }
+            else if (key == AKEYCODE_DPAD_UP) applyMenu(menu_key(MenuKey::Up));
+            else if (key == AKEYCODE_DPAD_DOWN) applyMenu(menu_key(MenuKey::Down));
+            else if (key == AKEYCODE_DPAD_LEFT) applyMenu(menu_key(MenuKey::Left));
+            else if (key == AKEYCODE_DPAD_RIGHT) applyMenu(menu_key(MenuKey::Right));
+            else if (first && (key == AKEYCODE_BUTTON_B || key == AKEYCODE_BUTTON_START)) applyMenu(menu_key(MenuKey::Back));
+        }
+        return 1;
+    }
+    if (!bit) return 0;  // volumen y demas teclas las gestiona el sistema
+    if (down) g_keyBits |= bit; else g_keyBits &= (uint16_t)~bit;
+    publishGamepad();
+    return 1;
+}
+
+static int32_t handleJoystick(const AInputEvent* ev) {
+    auto axis = [ev](int32_t id) { return AMotionEvent_getAxisValue(ev, id, 0); };
+    float x = axis(AMOTION_EVENT_AXIS_X), y = -axis(AMOTION_EVENT_AXIS_Y);  // Android: hacia abajo es positivo
+    const float length = std::hypot(x, y), dead = 0.12f;
+    const float scale = length > dead ? std::min(1.f, (length - dead) / (0.95f - dead)) / length : 0.f;  // zona muerta circular
+    x *= scale; y *= scale;
+    const float hatX = axis(AMOTION_EVENT_AXIS_HAT_X), hatY = axis(AMOTION_EVENT_AXIS_HAT_Y);
+    if (menu_is_open()) {
+        // Un paso por cada inclinacion desde el centro (cruceta o stick)
+        static int s_direction = 0;
+        const float mx = hatX != 0.f ? hatX : x, my = hatY != 0.f ? hatY : -y;
+        const int direction = my < -0.5f ? 1 : my > 0.5f ? 2 : mx < -0.5f ? 3 : mx > 0.5f ? 4 : 0;
+        if (direction && direction != s_direction) {
+            static const MenuKey kKeys[] = { MenuKey::Up, MenuKey::Down, MenuKey::Left, MenuKey::Right };
+            applyMenu(menu_key(kKeys[direction - 1]));
+        }
+        s_direction = direction;
+        return 1;
+    }
+    uint16_t bits = 0;
+    const float rx = axis(AMOTION_EVENT_AXIS_Z), ry = axis(AMOTION_EVENT_AXIS_RZ);  // stick derecho: botones C
+    if (ry < -0.5f) bits |= 0x0008;
+    if (ry > 0.5f)  bits |= 0x0004;
+    if (rx < -0.5f) bits |= 0x0002;
+    if (rx > 0.5f)  bits |= 0x0001;
+    // Gatillos: segun el mando llegan como LTRIGGER / RTRIGGER o como BRAKE / GAS
+    if (std::max(axis(AMOTION_EVENT_AXIS_LTRIGGER), axis(AMOTION_EVENT_AXIS_BRAKE)) > 0.35f) bits |= 0x2000;  // Z
+    if (std::max(axis(AMOTION_EVENT_AXIS_RTRIGGER), axis(AMOTION_EVENT_AXIS_GAS)) > 0.35f) bits |= 0x0010;    // R
+    if (hatY < -0.5f) bits |= 0x0800;
+    if (hatY > 0.5f)  bits |= 0x0400;
+    if (hatX < -0.5f) bits |= 0x0200;
+    if (hatX > 0.5f)  bits |= 0x0100;
+    g_axisBits = bits;
+    g_gamepad.stickX = (int8_t)std::lround(x * 80.f); g_gamepad.stickY = (int8_t)std::lround(y * 80.f);
+    publishGamepad();
+    return 1;
+}
+
+static int32_t handleTouch(struct android_app* app, AInputEvent* ev) {
     const int32_t action = AMotionEvent_getAction(ev), act = action & AMOTION_EVENT_ACTION_MASK;
     const int32_t w = ANativeWindow_getWidth(app->window), h = ANativeWindow_getHeight(app->window);
     const size_t actionIndex = (size_t)((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
@@ -1318,9 +1630,31 @@ static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
     const bool allUp = act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_CANCEL;
     static int32_t s_stickPointer = -1;  // dedo que controla el stick: lo conserva aunque se salga de la zona
     if (act == AMOTION_EVENT_ACTION_DOWN) s_stickPointer = -1;
+    // El menu se queda con los dedos del borde izquierdo y, abierto, con todos
+    static std::set<int32_t> s_menuPointers;
+    if (act == AMOTION_EVENT_ACTION_DOWN) s_menuPointers.clear();
+    for (size_t p = 0; p < AMotionEvent_getPointerCount(ev); ++p) {
+        const int32_t id = AMotionEvent_getPointerId(ev, p);
+        const float x = AMotionEvent_getX(ev, p), y = AMotionEvent_getY(ev, p);
+        MenuAction action = MenuAction::None;
+        if (down) {
+            if (p == actionIndex && menu_pointer_down(id, x, y, w, h, action)) s_menuPointers.insert(id);
+        } else if (s_menuPointers.count(id)) {
+            if (act == AMOTION_EVENT_ACTION_MOVE) menu_pointer_move(id, x, y, w, h, action);
+            else if ((act == AMOTION_EVENT_ACTION_UP || act == AMOTION_EVENT_ACTION_POINTER_UP) && p == actionIndex) {
+                menu_pointer_up(id, x, y, w, h, action);
+                s_menuPointers.erase(id);
+            }
+        }
+        applyMenu(action);
+    }
+    if (act == AMOTION_EVENT_ACTION_CANCEL) { menu_pointer_cancel(); s_menuPointers.clear(); }
+    if (menu_is_open()) { s_stickPointer = -1; g_padDirty = true; return 1; }
+    const bool padEnabled = menu_settings().padOpacity > 0;  // oculto del todo: tampoco responde
+
     uint16_t buttons = 0;
     float nx = 0.f, ny = 0.f;
-    if (!allUp && w > 0 && h > 0) {
+    if (!allUp && padEnabled && w > 0 && h > 0) {
         float sx, sy, sr;
         stickGeometry((float)h, (float)std::min(w, h), sx, sy, sr);
         const auto layout = padLayout((float)w, (float)h);
@@ -1330,6 +1664,7 @@ static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
                 if (id == s_stickPointer) s_stickPointer = -1;
                 continue;
             }
+            if (s_menuPointers.count(id)) continue;
             const float x = AMotionEvent_getX(ev, p), y = AMotionEvent_getY(ev, p);
             if (id != s_stickPointer) {
                 bool onDpad = false;
@@ -1360,11 +1695,20 @@ static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
     return 1;
 }
 
+static int32_t handleInput(struct android_app* app, AInputEvent* ev) {
+    const int32_t type = AInputEvent_getType(ev), source = AInputEvent_getSource(ev);
+    if (type == AINPUT_EVENT_TYPE_KEY) return handleKey(ev);
+    if (type != AINPUT_EVENT_TYPE_MOTION) return 0;
+    if ((source & AINPUT_SOURCE_CLASS_JOYSTICK) != 0) return handleJoystick(ev);
+    return (source & AINPUT_SOURCE_CLASS_POINTER) != 0 ? handleTouch(app, ev) : 0;
+}
+
 static void handleCmd(struct android_app* app, int32_t cmd) {
     if (cmd == APP_CMD_INIT_WINDOW && app->window) initEgl(app->window, g_egl);
     else if (cmd == APP_CMD_TERM_WINDOW) destroyEgl(g_egl);
-    else if (cmd == APP_CMD_PAUSE) { flushSaves(); audio_out_set_paused(true); }
-    else if (cmd == APP_CMD_RESUME) audio_out_set_paused(false);
+    else if (cmd == APP_CMD_PAUSE) { flushSaves(); g_appPaused = true; updateAudioPause(); }
+    else if (cmd == APP_CMD_RESUME) { g_appPaused = false; updateAudioPause(); }
+    else if (cmd == APP_CMD_LOST_FOCUS) { releaseControllers(); menu_pointer_cancel(); }  // no dejar botones pulsados
 }
 
 extern "C" void android_main(struct android_app* state) {
@@ -1373,6 +1717,9 @@ extern "C" void android_main(struct android_app* state) {
     if (state && state->activity && state->activity->assetManager) loadControlsAtlas(state);
     rcp_hle_init();
     if (state && state->activity) loadSaves(state->activity->internalDataPath);
+    g_androidApp = state;
+    menu_init(state);
+    applySettings();
     std::thread(cpuThreadMain).detach();
     static std::once_flag s_vblankOnce;
     std::call_once(s_vblankOnce, [] { std::thread(vblankThreadMain).detach(); });
@@ -1400,7 +1747,8 @@ extern "C" void android_main(struct android_app* state) {
         const uint32_t seq = rcp_hle_wait_frame(frameSeq, 4);
         g_renderPerf.idleNs += perfNowNs() - idle0;
         const bool padChanged = g_padDirty.exchange(false);
-        if (seq != frameSeq || padChanged || perfNowNs() - lastDraw >= 50000000ull) {
+        stateTick();
+        if (seq != frameSeq || padChanged || menu_needs_redraw() || perfNowNs() - lastDraw >= 50000000ull) {
             frameSeq = seq; lastDraw = perfNowNs();
             renderFrame(g_egl, f++);
         }

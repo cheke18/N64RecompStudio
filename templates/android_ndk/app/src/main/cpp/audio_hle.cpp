@@ -222,6 +222,7 @@ std::atomic<uint32_t> g_head{ 0 }, g_tail{ 0 };
 std::atomic<uint32_t> g_rate{ 32000 }, g_deviceRate{ 0 }, g_peak{ 0 };
 std::atomic<uint64_t> g_framesIn{ 0 }, g_framesOut{ 0 }, g_silent{ 0 }, g_dropped{ 0 };
 std::atomic<bool> g_restart{ false }, g_paused{ false };
+std::atomic<int32_t> g_gain{ 256 };  // volumen en 1/256
 std::mutex g_streamMutex;
 AAudioStream* g_stream = nullptr;
 uint32_t g_streamRate = 0;
@@ -243,6 +244,11 @@ aaudio_data_callback_result_t dataCallback(AAudioStream*, void*, void* audio, in
         while (s_phase >= 1.0 && tail != head) { s_phase -= 1.0; ++tail; }
     }
     g_tail.store(tail, std::memory_order_release);
+    const int32_t gain = g_gain.load(std::memory_order_relaxed);
+    if (gain < 256) {
+        auto* pcm = reinterpret_cast<int16_t*>(out);
+        for (int32_t k = 0; k < i * 2; ++k) pcm[k] = (int16_t)((pcm[k] * gain) >> 8);
+    }
     g_framesOut.fetch_add((uint64_t)i, std::memory_order_relaxed);
     if (i < frames) {
         std::memset(out + i, 0, (size_t)(frames - i) * 4);
@@ -364,6 +370,12 @@ void audio_out_push(const uint8_t* rdram, uint32_t paddr, uint32_t bytes) {
 uint32_t audio_out_pending_bytes(void) {
     const uint32_t queued = g_head.load(std::memory_order_acquire) - g_tail.load(std::memory_order_acquire);
     return queued > kCushionFrames ? std::min<uint32_t>((queued - kCushionFrames) * 4u, 0x3FFF8u) : 0u;
+}
+
+void audio_out_set_volume(int percent) {
+    // Curva cuadratica: el oido percibe el volumen de forma logaritmica
+    const int p = std::max(0, std::min(100, percent));
+    g_gain.store((p * p * 256) / 10000);
 }
 
 void audio_out_set_paused(bool paused) {

@@ -14,6 +14,7 @@ void audio_out_set_rate(uint32_t hz);
 void audio_out_push(const uint8_t* rdram, uint32_t paddr, uint32_t bytes);
 uint32_t audio_out_pending_bytes(void);
 void audio_out_set_paused(bool paused);
+void audio_out_set_volume(int percent);  // 0..100
 
 // Contadores desde la llamada anterior
 struct AudioPerf {

@@ -1,0 +1,41 @@
+// Menu lateral deslizable (assets/menu_atlas.jpg): ajustes, estados guardados y reanudar / reiniciar.
+// Todas las funciones se llaman desde el hilo de render. El menu no toca la emulacion: devuelve acciones.
+#pragma once
+
+#include <android_native_app_glue.h>
+
+enum class MenuAction { None, Opened, Closed, SettingsChanged, SaveState, LoadState, Reset };
+enum class MenuKey { Up, Down, Left, Right, Select, Back };
+
+struct MenuSettings {
+    int padOpacity = 100;     // controles tactiles, 0..100 (0 = ocultos y sin responder)
+    int volume = 100;         // 0..100
+    bool fullScreen = false;  // false = 4:3
+    int slot = 0;             // ranura de estado elegida, 0..2
+};
+constexpr int kMenuSlots = 3;
+
+// Carga el atlas y los ajustes guardados en la carpeta de datos de la app
+void menu_init(struct android_app* app);
+const MenuSettings& menu_settings();
+bool menu_is_open();
+void menu_close();
+
+// Texto de la linea de estado y descripcion de cada ranura ("vacia", fecha...)
+void menu_set_status(const char* text);
+void menu_set_slot_info(int slot, const char* text);
+
+// Gesto del borde izquierdo y toques del panel. Devuelve true si el dedo `pointerId` es del menu.
+bool menu_pointer_down(int pointerId, float x, float y, int width, int height, MenuAction& action);
+bool menu_pointer_move(int pointerId, float x, float y, int width, int height, MenuAction& action);
+bool menu_pointer_up(int pointerId, float x, float y, int width, int height, MenuAction& action);
+void menu_pointer_cancel();
+
+// Abrir / cerrar (tecla Atras, Select del mando) y navegacion con mando
+MenuAction menu_toggle();
+MenuAction menu_key(MenuKey key);
+
+// true mientras haya algo nuevo que dibujar (animacion o cambios)
+bool menu_needs_redraw();
+// Dibuja el tirador o el panel sobre el cuadro actual
+void menu_draw(int width, int height);

@@ -1,0 +1,598 @@
+// El panel se compone con android.graphics.Canvas (JNI): piezas de menu_atlas.jpg y texto del sistema. Solo se
+// vuelve a componer cuando algo cambia; GL lo dibuja como una textura que se desliza desde la izquierda.
+#include "menu_overlay.h"
+
+#include <GLES3/gl3.h>
+#include <android/asset_manager.h>
+#include <android/log.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#define MENU_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
+
+namespace {
+
+// ---- Geometria (unidades de diseno: la pantalla mide 1080 de alto) --------------------------
+constexpr float kPanelW = 900.f, kRefH = 1080.f;
+constexpr float kEdgeZone = 42.f, kHandleHalf = 105.f, kHandleW = 40.f;
+constexpr float kSwipeToOpen = 90.f;
+constexpr int kVisibleOpacity = 20;  // por debajo no se recuerda como opacidad a restaurar
+
+enum Item { NONE = -1, CLOSE, OPACITY, TOGGLE_PAD, SLOT1, SLOT2, SLOT3, SAVE, LOAD, ASPECT, VOLUME, RESUME, RESET, ITEM_COUNT };
+struct Box { float x, y, w, h; };
+const Box kBoxes[ITEM_COUNT] = {
+    { 776, 30, 76, 76 },                                                // cerrar
+    { 48, 196, 492, 76 }, { 660, 196, 192, 76 },                        // opacidad, mostrar / ocultar
+    { 48, 356, 257, 76 }, { 321.5f, 356, 257, 76 }, { 595, 356, 257, 76 },  // ranuras
+    { 48, 448, 394, 76 }, { 458, 448, 394, 76 },                        // guardar, cargar
+    { 560, 662, 292, 76 },                                              // relacion de aspecto
+    { 116, 764, 604, 76 },                                              // volumen
+    { 48, 910, 394, 86 }, { 458, 910, 394, 86 },                        // reanudar, reiniciar
+};
+
+// ---- Piezas del atlas (rectangulo en menu_atlas.jpg, 864 x 1152) ---------------------------
+enum Piece { PANEL, BUTTON, BUTTON_ON, TRACK, TRACK_FILL, KNOB, I_PAUSE, I_PAD, I_STATE, I_EXIT, I_BACK, I_SPEAKER, I_SCREEN, PIECE_COUNT };
+struct PieceDef { int x, y, w, h; float radiusLeft, radiusRight; bool icon; };
+const PieceDef kPieces[PIECE_COUNT] = {
+    { 36, 74, 291, 502, 0, 16, false }, { 37, 666, 284, 63, 13, 13, false }, { 345, 666, 284, 63, 13, 13, false },
+    { 41, 835, 276, 12, 6, 6, false }, { 353, 836, 180, 10, 5, 5, false }, { 658, 819, 47, 47, 23.5f, 23.5f, false },
+    { 58, 963, 34, 44, 0, 0, true }, { 244, 963, 59, 40, 0, 0, true }, { 348, 959, 50, 48, 0, 0, true },
+    { 449, 959, 49, 48, 0, 0, true }, { 559, 964, 24, 39, 0, 0, true }, { 49, 1061, 51, 41, 0, 0, true }, { 148, 1058, 53, 47, 0, 0, true },
+};
+
+// ---- Estado ----------------------------------------------------------------------------------
+android_app* g_app = nullptr;
+MenuSettings g_set;
+int g_lastOpacity = 100;
+std::string g_status, g_slotInfo[kMenuSlots];
+bool g_open = false, g_dirty = true, g_settingsUnsaved = false, g_padFocus = false;
+float g_progress = 0.f;  // 0 cerrado, 1 abierto
+uint64_t g_lastDrawNs = 0, g_resetArmedUntil = 0;
+int g_focus = RESUME, g_pressed = NONE;
+int g_pointer = -1;      // dedo que maneja el panel abierto
+int g_edgePointer = -1;  // dedo que empezo en el borde con el menu cerrado
+float g_edgeX = 0.f, g_edgeY = 0.f;
+bool g_pressOutside = false;
+std::string g_cfgPath;
+
+uint64_t nowNs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void saveSettings() {
+    if (!g_settingsUnsaved || g_cfgPath.empty()) return;
+    if (FILE* f = std::fopen(g_cfgPath.c_str(), "w")) {
+        std::fprintf(f, "%d %d %d %d\n", g_set.padOpacity, g_set.volume, g_set.fullScreen ? 1 : 0, g_set.slot);
+        std::fclose(f);
+        g_settingsUnsaved = false;
+    }
+}
+
+void loadSettings() {
+    FILE* f = std::fopen(g_cfgPath.c_str(), "r");
+    if (!f) return;
+    int opacity = 100, volume = 100, full = 0, slot = 0;
+    if (std::fscanf(f, "%d %d %d %d", &opacity, &volume, &full, &slot) == 4) {
+        g_set.padOpacity = std::clamp(opacity, 0, 100); g_set.volume = std::clamp(volume, 0, 100);
+        g_set.fullScreen = full != 0; g_set.slot = std::clamp(slot, 0, kMenuSlots - 1);
+        if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
+    }
+    std::fclose(f);
+}
+
+// ---- JNI: Bitmap, Canvas y Paint ------------------------------------------------------------
+struct Java {
+    jclass bitmap = nullptr, canvas = nullptr, paint = nullptr, rect = nullptr, rectF = nullptr;
+    jobject argb8888 = nullptr, alignLeft = nullptr, alignCenter = nullptr, alignRight = nullptr, styleFill = nullptr, styleStroke = nullptr;
+    jmethodID createEmpty, createFrom, erase, copyPixels, canvasInit, drawBitmap, drawText, drawRoundRect, paintInit, setColor, setTextSize,
+        setTextAlign, setBold, setStyle, setStroke, setAlpha, rectInit, rectFInit;
+    jobject pieces[PIECE_COUNT] = {};
+    bool ready = false;
+} j;
+float atlasScale = 1.f;  // resolucion real del atlas respecto a la de diseno (864 x 1152)
+
+// Entorno JNI del hilo de render mientras vive el objeto
+struct Env {
+    JNIEnv* env = nullptr;
+    Env() { if (g_app && g_app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) env = nullptr; if (env) env->PushLocalFrame(64); }
+    ~Env() {
+        if (!env) return;
+        if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+        env->PopLocalFrame(nullptr);
+        g_app->activity->vm->DetachCurrentThread();
+    }
+};
+
+jobject enumValue(JNIEnv* env, const char* cls, const char* name) {
+    jclass c = env->FindClass(cls);
+    const std::string sig = std::string("L") + cls + ";";
+    return env->NewGlobalRef(env->GetStaticObjectField(c, env->GetStaticFieldID(c, name, sig.c_str())));
+}
+
+void initJava(JNIEnv* env) {
+    auto global = [env](const char* name) { return static_cast<jclass>(env->NewGlobalRef(env->FindClass(name))); };
+    j.bitmap = global("android/graphics/Bitmap"); j.canvas = global("android/graphics/Canvas"); j.paint = global("android/graphics/Paint");
+    j.rect = global("android/graphics/Rect"); j.rectF = global("android/graphics/RectF");
+    j.argb8888 = enumValue(env, "android/graphics/Bitmap$Config", "ARGB_8888");
+    j.alignLeft = enumValue(env, "android/graphics/Paint$Align", "LEFT");
+    j.alignCenter = enumValue(env, "android/graphics/Paint$Align", "CENTER");
+    j.alignRight = enumValue(env, "android/graphics/Paint$Align", "RIGHT");
+    j.styleFill = enumValue(env, "android/graphics/Paint$Style", "FILL");
+    j.styleStroke = enumValue(env, "android/graphics/Paint$Style", "STROKE");
+    j.createEmpty = env->GetStaticMethodID(j.bitmap, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;");
+    j.createFrom = env->GetStaticMethodID(j.bitmap, "createBitmap", "([IIILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;");
+    j.erase = env->GetMethodID(j.bitmap, "eraseColor", "(I)V");
+    j.copyPixels = env->GetMethodID(j.bitmap, "copyPixelsToBuffer", "(Ljava/nio/Buffer;)V");
+    j.canvasInit = env->GetMethodID(j.canvas, "<init>", "(Landroid/graphics/Bitmap;)V");
+    j.drawBitmap = env->GetMethodID(j.canvas, "drawBitmap", "(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/RectF;Landroid/graphics/Paint;)V");
+    j.drawText = env->GetMethodID(j.canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V");
+    j.drawRoundRect = env->GetMethodID(j.canvas, "drawRoundRect", "(Landroid/graphics/RectF;FFLandroid/graphics/Paint;)V");
+    j.paintInit = env->GetMethodID(j.paint, "<init>", "(I)V");
+    j.setColor = env->GetMethodID(j.paint, "setColor", "(I)V");
+    j.setTextSize = env->GetMethodID(j.paint, "setTextSize", "(F)V");
+    j.setTextAlign = env->GetMethodID(j.paint, "setTextAlign", "(Landroid/graphics/Paint$Align;)V");
+    j.setBold = env->GetMethodID(j.paint, "setFakeBoldText", "(Z)V");
+    j.setStyle = env->GetMethodID(j.paint, "setStyle", "(Landroid/graphics/Paint$Style;)V");
+    j.setStroke = env->GetMethodID(j.paint, "setStrokeWidth", "(F)V");
+    j.setAlpha = env->GetMethodID(j.paint, "setAlpha", "(I)V");
+    j.rectInit = env->GetMethodID(j.rect, "<init>", "(IIII)V");
+    j.rectFInit = env->GetMethodID(j.rectF, "<init>", "(FFFF)V");
+}
+
+// Recorta una pieza del atlas: las formas con una mascara de esquinas redondeadas (el fondo blanco queda fuera);
+// los iconos oscuros se convierten en claros usando su oscuridad como transparencia
+jobject makePiece(JNIEnv* env, const std::vector<jint>& atlas, int atlasW, int atlasH, const PieceDef& d) {
+    const float sx = atlasW / 864.f, sy = atlasH / 1152.f;
+    const int x0 = (int)std::lround(d.x * sx), y0 = (int)std::lround(d.y * sy);
+    const int w = (int)std::lround(d.w * sx), h = (int)std::lround(d.h * sy);
+    if (x0 < 0 || y0 < 0 || x0 + w > atlasW || y0 + h > atlasH || w < 1 || h < 1) return nullptr;
+    std::vector<jint> out((size_t)w * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const uint32_t p = (uint32_t)atlas[(size_t)(y0 + y) * atlasW + x0 + x];
+            uint32_t color = p & 0x00FFFFFFu;
+            float alpha;
+            if (d.icon) {
+                const float lum = (((p >> 16) & 255u) + ((p >> 8) & 255u) + (p & 255u)) / 3.f;
+                alpha = std::clamp((245.f - lum) / (245.f - 75.f), 0.f, 1.f);
+                color = 0x00E6E8ECu;
+            } else {
+                const float px = x + 0.5f, py = y + 0.5f;
+                const float r = (px < w * 0.5f ? d.radiusLeft : d.radiusRight) * sx;
+                const float dx = std::max({ r - px, px - (w - r), 0.f }), dy = std::max({ r - py, py - (h - r), 0.f });
+                alpha = std::clamp(r - std::hypot(dx, dy) + 0.5f, 0.f, 1.f);
+            }
+            out[(size_t)y * w + x] = (jint)(color | ((uint32_t)std::lround(alpha * 255.f) << 24));
+        }
+    jintArray pixels = env->NewIntArray(w * h);
+    env->SetIntArrayRegion(pixels, 0, w * h, out.data());
+    jobject bitmap = env->CallStaticObjectMethod(j.bitmap, j.createFrom, pixels, w, h, j.argb8888);
+    env->DeleteLocalRef(pixels);
+    return bitmap ? env->NewGlobalRef(bitmap) : nullptr;
+}
+
+bool loadAtlas(JNIEnv* env) {
+    AAsset* asset = AAssetManager_open(g_app->activity->assetManager, "menu_atlas.jpg", AASSET_MODE_BUFFER);
+    if (!asset) { MENU_LOGI("Menu: falta assets/menu_atlas.jpg"); return false; }
+    const void* data = AAsset_getBuffer(asset);
+    const jsize size = (jsize)AAsset_getLength(asset);
+    jbyteArray bytes = env->NewByteArray(size);
+    if (data && bytes) env->SetByteArrayRegion(bytes, 0, size, static_cast<const jbyte*>(data));
+    AAsset_close(asset);
+    jclass factory = env->FindClass("android/graphics/BitmapFactory");
+    jobject bitmap = env->CallStaticObjectMethod(factory,
+        env->GetStaticMethodID(factory, "decodeByteArray", "([BII)Landroid/graphics/Bitmap;"), bytes, 0, size);
+    if (!bitmap || env->ExceptionCheck()) { MENU_LOGI("Menu: no se pudo decodificar menu_atlas.jpg"); return false; }
+    const jint w = env->CallIntMethod(bitmap, env->GetMethodID(j.bitmap, "getWidth", "()I"));
+    const jint h = env->CallIntMethod(bitmap, env->GetMethodID(j.bitmap, "getHeight", "()I"));
+    jintArray pixels = env->NewIntArray(w * h);
+    env->CallVoidMethod(bitmap, env->GetMethodID(j.bitmap, "getPixels", "([IIIIIII)V"), pixels, 0, w, 0, 0, w, h);
+    std::vector<jint> argb((size_t)w * h);
+    env->GetIntArrayRegion(pixels, 0, w * h, argb.data());
+    if (env->ExceptionCheck()) return false;
+    atlasScale = w / 864.f;
+    for (int i = 0; i < PIECE_COUNT; ++i) if (!(j.pieces[i] = makePiece(env, argb, w, h, kPieces[i]))) return false;
+    MENU_LOGI("Menu: atlas cargado %dx%d", w, h);
+    return true;
+}
+
+// Lienzo sobre un Bitmap nuevo, en unidades de diseno
+struct Painter {
+    JNIEnv* env; float s; jobject bitmap, canvas, paint;
+    Painter(JNIEnv* e, float scale, int w, int h) : env(e), s(scale) {
+        bitmap = env->CallStaticObjectMethod(j.bitmap, j.createEmpty, w, h, j.argb8888);
+        canvas = env->NewObject(j.canvas, j.canvasInit, bitmap);
+        paint = env->NewObject(j.paint, j.paintInit, 1 | 2);  // antialias y filtrado
+    }
+    jobject rectF(float x, float y, float w, float h) { return env->NewObject(j.rectF, j.rectFInit, x * s, y * s, (x + w) * s, (y + h) * s); }
+    // Dibuja el recorte (en pixeles de la pieza ya cargada) en el rectangulo de destino
+    void image(Piece piece, int sx, int sy, int sw, int sh, float x, float y, float w, float h, int alpha) {
+        if (sw <= 0 || sh <= 0 || w <= 0.f || h <= 0.f) return;
+        env->CallVoidMethod(paint, j.setAlpha, alpha);
+        jobject src = env->NewObject(j.rect, j.rectInit, sx, sy, sx + sw, sy + sh), dst = rectF(x, y, w, h);
+        env->CallVoidMethod(canvas, j.drawBitmap, j.pieces[piece], src, dst, paint);
+        env->DeleteLocalRef(src); env->DeleteLocalRef(dst);
+    }
+    // Pieza estirada conservando sus esquinas: `border` en pixeles del atlas, `corner` su tamano en pantalla
+    void sliced(Piece piece, const Box& b, int border, float corner, int alpha = 255) {
+        const PieceDef& d = kPieces[piece];
+        corner = std::min({ corner, b.w * 0.5f, b.h * 0.5f });
+        auto px = [](int v) { return (int)std::lround(v * atlasScale); };
+        const int srcX[4] = { 0, px(border), px(d.w - border), px(d.w) }, srcY[4] = { 0, px(border), px(d.h - border), px(d.h) };
+        const float dstX[4] = { b.x, b.x + corner, b.x + b.w - corner, b.x + b.w }, dstY[4] = { b.y, b.y + corner, b.y + b.h - corner, b.y + b.h };
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                image(piece, srcX[col], srcY[row], srcX[col + 1] - srcX[col], srcY[row + 1] - srcY[row],
+                      dstX[col], dstY[row], dstX[col + 1] - dstX[col], dstY[row + 1] - dstY[row], alpha);
+    }
+    // Icono centrado cuyo lado mayor mide `size`
+    void icon(Piece piece, float cx, float cy, float size) {
+        const PieceDef& d = kPieces[piece];
+        const float k = size / std::max(d.w, d.h);
+        const int w = (int)std::lround(d.w * atlasScale), h = (int)std::lround(d.h * atlasScale);
+        image(piece, 0, 0, w, h, cx - d.w * k * 0.5f, cy - d.h * k * 0.5f, d.w * k, d.h * k, 255);
+    }
+    void text(const std::string& value, float x, float y, float size, uint32_t color, jobject align, bool bold = false) {
+        env->CallVoidMethod(paint, j.setStyle, j.styleFill);
+        env->CallVoidMethod(paint, j.setColor, (jint)color);
+        env->CallVoidMethod(paint, j.setTextSize, size * s);
+        env->CallVoidMethod(paint, j.setTextAlign, align);
+        env->CallVoidMethod(paint, j.setBold, (jboolean)bold);
+        jstring str = env->NewStringUTF(value.c_str());
+        env->CallVoidMethod(canvas, j.drawText, str, x * s, y * s, paint);
+        env->DeleteLocalRef(str);
+    }
+    void roundRect(const Box& b, float radius, uint32_t color, float stroke = 0.f) {
+        env->CallVoidMethod(paint, j.setStyle, stroke > 0.f ? j.styleStroke : j.styleFill);
+        env->CallVoidMethod(paint, j.setStroke, stroke * s);
+        env->CallVoidMethod(paint, j.setColor, (jint)color);
+        jobject r = rectF(b.x, b.y, b.w, b.h);
+        env->CallVoidMethod(canvas, j.drawRoundRect, r, radius * s, radius * s, paint);
+        env->DeleteLocalRef(r);
+        env->CallVoidMethod(paint, j.setStyle, j.styleFill);
+    }
+};
+
+constexpr uint32_t kWhite = 0xFFF2F3F5u, kGrey = 0xFFB4BAC4u, kDim = 0xFF8C929Cu;
+
+void button(Painter& p, int item, const std::string& label, bool selected = false, Piece icon = PIECE_COUNT, float textSize = 32.f) {
+    const Box& b = kBoxes[item];
+    p.sliced(selected || g_pressed == item ? BUTTON_ON : BUTTON, b, 16, 19.f);
+    float cx = b.x + b.w * 0.5f;
+    if (icon != PIECE_COUNT) { p.icon(icon, b.x + 52.f, b.y + b.h * 0.5f, 34.f); cx += 24.f; }
+    p.text(label, cx, b.y + b.h * 0.5f + textSize * 0.36f, textSize, kWhite, j.alignCenter, selected);
+}
+
+void slider(Painter& p, int item, int value) {
+    const Box& b = kBoxes[item];
+    const float cy = b.y + b.h * 0.5f, left = b.x + 26.f, width = b.w - 52.f, knob = left + width * value / 100.f;
+    p.sliced(TRACK, { left - 8.f, cy - 8.f, width + 16.f, 16.f }, 6, 8.f);
+    if (value > 0) p.sliced(TRACK_FILL, { left - 8.f, cy - 7.f, knob - left + 16.f, 14.f }, 5, 7.f);
+    p.icon(KNOB, knob, cy, 56.f);
+}
+
+void composePanel(Painter& p, float height) {
+    p.sliced(PANEL, { 0.f, 0.f, kPanelW, height }, 20, 34.f, 232);  // translucido: el juego se adivina detras
+
+    p.icon(I_PAUSE, 70.f, 68.f, 46.f);
+    p.text("Pausa", 116.f, 85.f, 50.f, kWhite, j.alignLeft, true);
+    button(p, CLOSE, "");
+    p.icon(I_BACK, kBoxes[CLOSE].x + 38.f, kBoxes[CLOSE].y + 38.f, 36.f);
+
+    p.icon(I_PAD, 72.f, 160.f, 44.f);
+    p.text("Controles táctiles", 112.f, 171.f, 32.f, kGrey, j.alignLeft, true);
+    slider(p, OPACITY, g_set.padOpacity);
+    p.text(std::to_string(g_set.padOpacity) + " %", 645.f, 245.f, 30.f, kWhite, j.alignRight);
+    button(p, TOGGLE_PAD, g_set.padOpacity > 0 ? "Ocultar" : "Mostrar", false, PIECE_COUNT, 30.f);
+
+    p.icon(I_STATE, 72.f, 318.f, 40.f);
+    p.text("Estados guardados", 112.f, 330.f, 32.f, kGrey, j.alignLeft, true);
+    for (int i = 0; i < kMenuSlots; ++i) button(p, SLOT1 + i, "Ranura " + std::to_string(i + 1), g_set.slot == i);
+    button(p, SAVE, "Guardar", false, I_STATE);
+    button(p, LOAD, "Cargar", false, I_EXIT);
+    p.text(g_status.empty() ? "Ranura " + std::to_string(g_set.slot + 1) + ": " + g_slotInfo[g_set.slot] : g_status,
+           450.f, 567.f, 28.f, g_status.empty() ? kDim : kWhite, j.alignCenter);
+
+    p.icon(I_SCREEN, 72.f, 622.f, 42.f);
+    p.text("Pantalla y audio", 112.f, 633.f, 32.f, kGrey, j.alignLeft, true);
+    p.text("Relación de aspecto", 48.f, 711.f, 32.f, kWhite, j.alignLeft);
+    button(p, ASPECT, g_set.fullScreen ? "Completa" : "4:3");
+    p.icon(I_SPEAKER, 76.f, 802.f, 46.f);
+    slider(p, VOLUME, g_set.volume);
+    p.text(std::to_string(g_set.volume) + " %", 852.f, 813.f, 30.f, kWhite, j.alignRight);
+
+    button(p, RESUME, "Reanudar", false, PIECE_COUNT, 36.f);
+    button(p, RESET, g_resetArmedUntil ? "¿Reiniciar? Toca otra vez" : "Reiniciar", g_resetArmedUntil != 0, PIECE_COUNT,
+           g_resetArmedUntil ? 28.f : 36.f);
+    p.text("Atrás o Select abren y cierran el menú", 450.f, 1048.f, 24.f, kDim, j.alignCenter);
+
+    if (g_padFocus) {
+        const Box& b = kBoxes[g_focus];
+        p.roundRect({ b.x - 6.f, b.y - 6.f, b.w + 12.f, b.h + 12.f }, 20.f, 0xFFFFD257u, 5.f);
+    }
+}
+
+// ---- GL --------------------------------------------------------------------------------------
+GLuint g_prog = 0, g_vao = 0, g_vbo = 0, g_panelTex = 0, g_handleTex = 0, g_whiteTex = 0;
+GLint g_uColor = -1;
+int g_texW = 0, g_texH = 0, g_handleW = 0, g_handleH = 0;
+std::vector<uint8_t> g_pixels;
+
+void uploadBitmap(JNIEnv* env, jobject bitmap, GLuint texture, int w, int h) {
+    g_pixels.resize((size_t)w * h * 4);
+    jobject buffer = env->NewDirectByteBuffer(g_pixels.data(), (jlong)g_pixels.size());
+    env->CallVoidMethod(bitmap, j.copyPixels, buffer);  // RGBA con alfa premultiplicado
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+    env->CallVoidMethod(bitmap, env->GetMethodID(j.bitmap, "recycle", "()V"));
+}
+
+GLuint makeTexture() {
+    GLuint id = 0;
+    glGenTextures(1, &id); glBindTexture(GL_TEXTURE_2D, id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return id;
+}
+
+void ensureGl() {
+    if (g_prog && glIsProgram(g_prog)) return;  // si no, el contexto EGL se ha recreado
+    auto compile = [](GLenum type, const char* src) { GLuint sh = glCreateShader(type); glShaderSource(sh, 1, &src, nullptr); glCompileShader(sh); return sh; };
+    GLuint vs = compile(GL_VERTEX_SHADER, "#version 300 es\nlayout(location=0)in vec2 p;layout(location=1)in vec2 u;out vec2 v;void main(){v=u;gl_Position=vec4(p,0,1);}");
+    GLuint fs = compile(GL_FRAGMENT_SHADER, "#version 300 es\nprecision mediump float;in vec2 v;uniform sampler2D t;uniform vec4 uColor;out vec4 c;void main(){c=texture(t,v)*uColor;}");
+    g_prog = glCreateProgram(); glAttachShader(g_prog, vs); glAttachShader(g_prog, fs); glLinkProgram(g_prog);
+    glDeleteShader(vs); glDeleteShader(fs);
+    g_uColor = glGetUniformLocation(g_prog, "uColor");
+    glGenVertexArrays(1, &g_vao); glGenBuffers(1, &g_vbo);
+    g_panelTex = makeTexture(); g_handleTex = makeTexture(); g_whiteTex = makeTexture();
+    const uint32_t white = 0xFFFFFFFFu;
+    glBindTexture(GL_TEXTURE_2D, g_whiteTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    g_texW = g_texH = g_handleW = g_handleH = 0; g_dirty = true;
+}
+
+void quad(GLuint texture, float x, float y, float w, float h, int screenW, int screenH, float r, float g, float b, float a) {
+    const float x0 = x / screenW * 2.f - 1.f, x1 = (x + w) / screenW * 2.f - 1.f;
+    const float y0 = 1.f - y / screenH * 2.f, y1 = 1.f - (y + h) / screenH * 2.f;
+    const float v[] = { x0, y0, 0, 0, x1, y0, 1, 0, x0, y1, 0, 1, x1, y1, 1, 1 };
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glUniform4f(g_uColor, r, g, b, a);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+// ---- Interaccion -----------------------------------------------------------------------------
+MenuAction open() {
+    if (g_open) return MenuAction::None;
+    g_open = true; g_dirty = true; g_pressed = NONE; g_pointer = -1; g_focus = RESUME; g_padFocus = false;
+    g_status.clear(); g_resetArmedUntil = 0; g_lastDrawNs = nowNs();
+    return MenuAction::Opened;
+}
+
+MenuAction close() {
+    if (!g_open) return MenuAction::None;
+    g_open = false; g_dirty = true; g_pressed = NONE; g_pointer = -1; g_resetArmedUntil = 0; g_lastDrawNs = nowNs();
+    saveSettings();
+    return MenuAction::Closed;
+}
+
+MenuAction changed() { g_settingsUnsaved = true; g_dirty = true; return MenuAction::SettingsChanged; }
+
+MenuAction setSlider(int item, int value) {
+    value = std::clamp(value, 0, 100);
+    int& target = item == OPACITY ? g_set.padOpacity : g_set.volume;
+    if (value == target) return MenuAction::None;
+    target = value;
+    return changed();
+}
+
+MenuAction activate(int item) {
+    g_dirty = true;
+    if (item != RESET) g_resetArmedUntil = 0;
+    switch (item) {
+        case CLOSE: case RESUME: return close();
+        case TOGGLE_PAD:
+            if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
+            g_set.padOpacity = g_set.padOpacity > 0 ? 0 : g_lastOpacity;
+            return changed();
+        case SLOT1: case SLOT2: case SLOT3: g_set.slot = item - SLOT1; g_status.clear(); return changed();
+        case SAVE: return MenuAction::SaveState;
+        case LOAD: return MenuAction::LoadState;
+        case ASPECT: g_set.fullScreen = !g_set.fullScreen; return changed();
+        case RESET:
+            if (g_resetArmedUntil && nowNs() < g_resetArmedUntil) { g_resetArmedUntil = 0; saveSettings(); return MenuAction::Reset; }
+            g_resetArmedUntil = nowNs() + 4000000000ull;
+            return MenuAction::None;
+        default: return MenuAction::None;
+    }
+}
+
+// Elemento bajo un punto (en unidades de diseno); la zona de toque excede un poco al dibujo
+int itemAt(float x, float y) {
+    for (int i = 0; i < ITEM_COUNT; ++i) {
+        const Box& b = kBoxes[i];
+        if (x >= b.x - 8.f && x <= b.x + b.w + 8.f && y >= b.y - 8.f && y <= b.y + b.h + 8.f) return i;
+    }
+    return NONE;
+}
+
+int sliderValue(int item, float x) {
+    const Box& b = kBoxes[item];
+    return (int)std::lround((x - b.x - 26.f) / (b.w - 52.f) * 100.f);
+}
+
+}  // namespace
+
+void menu_init(struct android_app* app) {
+    g_app = app;
+    for (auto& info : g_slotInfo) info = "vacía";
+    if (app->activity->internalDataPath) g_cfgPath = std::string(app->activity->internalDataPath) + "/menu.cfg";
+    loadSettings();
+    if (j.ready) return;
+    Env scope;
+    if (!scope.env) return;
+    initJava(scope.env);
+    j.ready = !scope.env->ExceptionCheck() && loadAtlas(scope.env);
+}
+
+const MenuSettings& menu_settings() { return g_set; }
+bool menu_is_open() { return g_open; }
+void menu_close() { close(); }
+void menu_set_status(const char* text) { g_status = text ? text : ""; g_dirty = true; }
+void menu_set_slot_info(int slot, const char* text) {
+    if (slot >= 0 && slot < kMenuSlots) { g_slotInfo[slot] = text ? text : ""; g_dirty = true; }
+}
+
+bool menu_pointer_down(int pointerId, float x, float y, int width, int height, MenuAction& action) {
+    action = MenuAction::None;
+    if (!j.ready || height <= 0) return false;
+    (void)width;
+    const float s = height / kRefH;
+    if (!g_open) {
+        if (x > kEdgeZone * s || g_edgePointer >= 0) return false;
+        g_edgePointer = pointerId; g_edgeX = x; g_edgeY = y;
+        return true;
+    }
+    if (g_pointer >= 0) return true;  // un solo dedo maneja el panel
+    g_pointer = pointerId; g_padFocus = false; g_dirty = true;
+    const float px = x / s, py = y / s;
+    g_pressOutside = px > kPanelW;
+    g_pressed = g_pressOutside ? NONE : itemAt(px, py);
+    if (g_pressed == OPACITY || g_pressed == VOLUME) { g_resetArmedUntil = 0; action = setSlider(g_pressed, sliderValue(g_pressed, px)); }
+    return true;
+}
+
+bool menu_pointer_move(int pointerId, float x, float y, int width, int height, MenuAction& action) {
+    action = MenuAction::None;
+    (void)width;
+    const float s = height / kRefH;
+    if (pointerId == g_edgePointer) {
+        if (!g_open && x - g_edgeX > kSwipeToOpen * s && std::fabs(y - g_edgeY) < x - g_edgeX) action = open();
+        return true;
+    }
+    if (!g_open) return false;
+    if (pointerId == g_pointer && (g_pressed == OPACITY || g_pressed == VOLUME)) action = setSlider(g_pressed, sliderValue(g_pressed, x / s));
+    return true;
+}
+
+bool menu_pointer_up(int pointerId, float x, float y, int width, int height, MenuAction& action) {
+    action = MenuAction::None;
+    (void)width;
+    const float s = height / kRefH;
+    if (pointerId == g_edgePointer) {  // toque sobre el tirador (sin arrastrar)
+        g_edgePointer = -1;
+        const bool onHandle = x <= kHandleW * s * 1.4f && std::fabs(y - height * 0.5f) <= kHandleHalf * s;
+        if (!g_open && onHandle && std::hypot(x - g_edgeX, y - g_edgeY) < 30.f * s) action = open();
+        return true;
+    }
+    if (!g_open) return false;
+    if (pointerId != g_pointer) return true;
+    g_pointer = -1;
+    const int pressed = g_pressed;
+    g_pressed = NONE; g_dirty = true;
+    const float px = x / s, py = y / s;
+    if (g_pressOutside) { if (px > kPanelW) action = close(); }
+    else if (pressed == OPACITY || pressed == VOLUME) {
+        if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
+        saveSettings();
+    }
+    else if (pressed != NONE && itemAt(px, py) == pressed) { action = activate(pressed); saveSettings(); }
+    return true;
+}
+
+void menu_pointer_cancel() { g_pointer = g_edgePointer = -1; g_pressed = NONE; g_dirty = true; }
+
+MenuAction menu_toggle() { return !j.ready ? MenuAction::None : g_open ? close() : open(); }
+
+MenuAction menu_key(MenuKey key) {
+    if (!g_open) return MenuAction::None;
+    if (key == MenuKey::Back) return close();
+    g_dirty = true;
+    if (!g_padFocus) { g_padFocus = true; if (key != MenuKey::Select) return MenuAction::None; }
+    // Filas del panel, de arriba abajo
+    static const int kRows[][3] = { { CLOSE }, { OPACITY, TOGGLE_PAD }, { SLOT1, SLOT2, SLOT3 }, { SAVE, LOAD }, { ASPECT }, { VOLUME }, { RESUME, RESET } };
+    static const int kRowSize[] = { 1, 2, 3, 2, 1, 1, 2 };
+    int row = 0, column = 0;
+    for (int r = 0; r < 7; ++r) for (int c = 0; c < kRowSize[r]; ++c) if (kRows[r][c] == g_focus) { row = r; column = c; }
+    MenuAction action = MenuAction::None;
+    if (key == MenuKey::Up || key == MenuKey::Down) {
+        row = (row + (key == MenuKey::Up ? 6 : 1)) % 7;
+        g_focus = kRows[row][std::min(column, kRowSize[row] - 1)];
+        g_resetArmedUntil = 0;
+    } else if (key == MenuKey::Left || key == MenuKey::Right) {
+        const int step = key == MenuKey::Left ? -1 : 1;
+        if (g_focus == OPACITY || g_focus == VOLUME) action = setSlider(g_focus, (g_focus == OPACITY ? g_set.padOpacity : g_set.volume) + step * 10);
+        else g_focus = kRows[row][std::clamp(column + step, 0, kRowSize[row] - 1)];
+    } else if (key == MenuKey::Select) {
+        action = activate(g_focus);
+    }
+    saveSettings();
+    return action;
+}
+
+bool menu_needs_redraw() {
+    if (g_resetArmedUntil && nowNs() >= g_resetArmedUntil) { g_resetArmedUntil = 0; g_dirty = true; }
+    return g_dirty || g_progress != (g_open ? 1.f : 0.f);
+}
+
+void menu_draw(int width, int height) {
+    if (!j.ready || width <= 0 || height <= 0) return;
+    const uint64_t now = nowNs();
+    const float step = std::min(0.05f, (now - g_lastDrawNs) / 1e9f) / 0.18f;  // 180 ms de recorrido
+    g_lastDrawNs = now;
+    g_progress = g_open ? std::min(1.f, g_progress + step) : std::max(0.f, g_progress - step);
+
+    GLint previousVao = 0;
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previousVao);
+    glActiveTexture(GL_TEXTURE0);
+    ensureGl();
+    const float s = height / kRefH;
+    const int panelW = std::min(width, (int)std::lround(kPanelW * s));
+    const int handleW = std::max(1, (int)std::lround(kHandleW * s)), handleH = std::max(1, (int)std::lround(kHandleHalf * 2.f * s));
+
+    if (g_handleW != handleW || g_handleH != handleH) {
+        Env scope;
+        if (scope.env) {
+            Painter p(scope.env, s, handleW, handleH);
+            p.roundRect({ -24.f, 0.f, kHandleW + 24.f, kHandleHalf * 2.f }, 22.f, 0xB0404248u);
+            // El atlas trae la flecha hacia la izquierda: se dibuja girada media vuelta
+            scope.env->CallVoidMethod(p.canvas, scope.env->GetMethodID(j.canvas, "rotate", "(FFF)V"), 180.f, kHandleW * 0.45f * s, kHandleHalf * s);
+            p.icon(I_BACK, kHandleW * 0.45f, kHandleHalf, 36.f);
+            uploadBitmap(scope.env, p.bitmap, g_handleTex, handleW, handleH);
+            g_handleW = handleW; g_handleH = handleH;
+        }
+    }
+    if (g_progress > 0.f && (g_dirty || g_texW != panelW || g_texH != height)) {
+        Env scope;
+        if (scope.env) {
+            Painter p(scope.env, s, panelW, height);
+            composePanel(p, kRefH);
+            uploadBitmap(scope.env, p.bitmap, g_panelTex, panelW, height);
+            g_texW = panelW; g_texH = height;
+        }
+    }
+    g_dirty = false;
+
+    glViewport(0, 0, width, height);
+    glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);  // texturas con alfa premultiplicado
+    glUseProgram(g_prog);
+    glBindVertexArray(g_vao); glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
+    if (g_progress > 0.f) {
+        const float eased = 1.f - (1.f - g_progress) * (1.f - g_progress);
+        quad(g_whiteTex, 0, 0, (float)width, (float)height, width, height, 0, 0, 0, 0.45f * eased);
+        quad(g_panelTex, -(float)panelW * (1.f - eased), 0, (float)panelW, (float)height, width, height, 1, 1, 1, 1);
+    } else {
+        quad(g_handleTex, 0, (height - handleH) * 0.5f, (float)handleW, (float)handleH, width, height, 1, 1, 1, 1);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray((GLuint)previousVao);
+}
