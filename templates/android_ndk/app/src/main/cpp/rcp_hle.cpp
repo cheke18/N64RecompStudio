@@ -169,6 +169,7 @@ extern "C" uint32_t rcp_hle_read_dmem(uint32_t offset) {
 }
 
 extern "C" uint32_t rcp_hle_get_draw_calls(void) { return g_drawCalls.load(); }
+extern "C" uint32_t rcp_hle_color_image(void) { return g_colorImg; }  // la llama el hilo que acaba de analizar la tarea
 static std::atomic<bool> g_stretch{ false };
 extern "C" void rcp_hle_set_stretch(int stretch) { g_stretch.store(stretch != 0); }
 extern "C" void rcp_hle_gl_lost(void) { g_glLost.store(true); }

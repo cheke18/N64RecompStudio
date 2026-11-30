@@ -38,6 +38,14 @@ android {
         }
     }
 
+    // Paginas de 16 KB (Android 15+): con la biblioteca comprimida en el APK no hace falta alinearla en el zip
+    // (este plugin de Gradle aun no lo hace); la alineacion del ELF la pide CMakeLists.txt
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path "src/main/cpp/CMakeLists.txt"

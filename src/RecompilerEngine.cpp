@@ -356,6 +356,55 @@ namespace
             if (rom[off] == 0x70 && rom[off + 1] < 0x80) rom[off] = 0x80;
     }
 
+    // Un `j` al epilogo mas alla del final deducido deja la funcion cortada ("Unhandled branch ... to 0x..."): se
+    // alarga hasta el primer `jr ra` que deja dentro todos sus saltos. false si el fallo es otro
+    bool extendToBranchTarget(TomlEntry& e, const std::string& log, const std::vector<uint8_t>& rom)
+    {
+        static const std::regex branch(R"(Unhandled branch in (\w+) at 0x[0-9A-Fa-f]+ to 0x([0-9A-Fa-f]+))");
+        static const std::regex romAt("rom = 0x([0-9a-fA-F]+)"), vramAt("vram = 0x([0-9a-fA-F]+)"), sizeAt("size = 0x[0-9a-fA-F]+");
+        std::smatch m, r, v;
+        if (!std::regex_search(log, m, branch) || m[1].str() != e.name) return false;
+        const uint32_t target = static_cast<uint32_t>(std::stoul(m[2].str(), nullptr, 16));
+        if (target < e.vram + e.size || target - e.vram > 0x8000u) return false;
+        if (!std::regex_search(e.sectionHeader, r, romAt) || !std::regex_search(e.sectionHeader, v, vramAt)) return false;
+        const uint64_t base = std::stoull(r[1].str(), nullptr, 16);
+        const uint32_t sectionVram = static_cast<uint32_t>(std::stoul(v[1].str(), nullptr, 16));
+        auto word = [&](uint32_t at, uint32_t& out) {
+            const uint64_t off = base + (at - sectionVram);
+            if (off + 4 > rom.size()) return false;
+            out = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
+                  (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
+            return true;
+        };
+        uint32_t end = e.vram + e.size, farthest = target, at = e.vram;
+        for (;;)
+        {
+            uint32_t insn = 0;
+            for (; at < end; at += 4)
+            {
+                if (!word(at, insn)) return false;
+                const uint32_t op = insn >> 26;
+                const bool isBranch = op == 1 || (op >= 4 && op <= 7) || (op >= 20 && op <= 23) || (op == 17 && ((insn >> 21) & 31u) == 8);
+                uint32_t to = 0;
+                if (isBranch) to = at + 4 + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(insn & 0xFFFFu)) * 4);
+                else if (op == 2) to = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
+                if (to > farthest && to - e.vram <= 0x8000u) farthest = to;
+            }
+            if (farthest < end) break;
+            for (end = farthest; ; end += 4)
+            {
+                if (!word(end, insn) || end - e.vram > 0x8000u) return false;
+                if (insn == 0x03E00008u) break;
+            }
+            end += 8;
+        }
+        e.size = end - e.vram;
+        char text[24];
+        std::snprintf(text, sizeof(text), "size = 0x%x", e.size);
+        e.line = std::regex_replace(e.line, sizeAt, text);
+        return true;
+    }
+
     // Genera funcs_large.c con las funciones que la pasada principal omitio por tamano
     void recoverOversizedFunctions(const RomAnalyzer& analyzer, const std::filesystem::path& outDir,
                                    const std::filesystem::path& appDir, std::vector<std::string>& logs)
@@ -430,9 +479,18 @@ namespace
                     writeSubset(target, aliasSymbols, aliasList, aliasRom, aliasFile, dir);
                 }
                 else writeSubset(e, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
-                runHidden(exe, dir / "config.toml", dir, 200000);
-                for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
-                    if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
+                TomlEntry longer = e;
+                for (int stretch = 0; stretch < 2 && body.empty(); ++stretch)
+                {
+                    runHidden(exe, dir / "config.toml", dir, 200000);
+                    for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
+                        if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
+                    if (!body.empty() || attempt) break;
+                    std::ifstream imageIn(recompRomPath(analyzer, outDir), std::ios::binary);  // binario: readFile quita los CR
+                    const std::vector<uint8_t> image((std::istreambuf_iterator<char>(imageIn)), std::istreambuf_iterator<char>());
+                    if (!extendToBranchTarget(longer, readFile(dir / "stdout.log"), image)) break;
+                    writeSubset(longer, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
+                }
             }
             if (body.empty()) { failed.push_back(e.name); continue; }
             resolveStaticCalls(body, referenced, e.name.size() > 13 ? e.name.substr(13) : std::string());

@@ -304,6 +304,27 @@ namespace
         return added;
     }
 
+    // Con FR=0 (el modo de los juegos de N64) $f(n) impar es la mitad alta de $f(n-1). N64Recomp lo respeta en
+    // lwc1 / swc1 / mtc1 / mfc1 (f_odd), pero en la aritmetica usa una casilla aparte: el codigo que mezcla ambas
+    // cosas calcula con basura (la animacion de personajes de Donkey Kong 64). Devuelve cuantos usos ha corregido
+    int fixOddFloatRegisters(std::string& code)
+    {
+        const std::string prefix = "ctx->f";
+        int fixed = 0;
+        for (size_t at = code.find(prefix); at != std::string::npos; at = code.find(prefix, at + prefix.size()))
+        {
+            size_t end = at + prefix.size();
+            int reg = 0, digits = 0;
+            for (; end < code.size() && code[end] >= '0' && code[end] <= '9' && digits < 3; ++end, ++digits) reg = reg * 10 + (code[end] - '0');
+            if (!digits || !(reg & 1) || reg > 31) continue;  // f_odd, o un registro par
+            const bool single = code.compare(end, 3, ".fl") == 0;
+            if (!single && code.compare(end, 5, ".u32l") != 0) continue;
+            code.replace(at, end + (single ? 3 : 5) - at, prefix + std::to_string(reg - 1) + (single ? ".fh" : ".u32h"));
+            ++fixed;
+        }
+        return fixed;
+    }
+
     // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
     const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom,
                                 const std::set<std::string>& libultra)
@@ -1055,6 +1076,11 @@ copiedCount++;
                         modifiedOs = true;
                     }
                     pos = bodyEnd + 3;
+                }
+                if (const int odd = fixOddFloatRegisters(fullC))
+                {
+                    modifiedOs = true;
+                    logs.push_back("Registros FPU impares corregidos en " + fname + ": " + std::to_string(odd));
                 }
                 if (const int spins = addSpinYields(fullC))
                 {

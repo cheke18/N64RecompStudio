@@ -242,6 +242,7 @@ static void postOsEvent(uint8_t* rdram, int event);
 extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx);
 static void pulseOsEventQueues(uint8_t* rdram, bool vblank);
 static uint32_t g_loadedSpTaskAddr = 0;
+static std::atomic<uint32_t> g_dpAtVblank{ 0 };  // avisos DP retenidos hasta el siguiente retrazo
 
 extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
     uint32_t taskVaddr = (uint32_t)ctx->r4;
@@ -264,7 +265,23 @@ static void runRspTask(uint8_t* rdram) {
     if (count <= 12 || count % 600 == 0) LOGI("Tarea RSP #%u: tipo=%u datos=0x%08X bytes=%u", count, type, rcp_hle_read_dmem(0xFF0u), rcp_hle_read_dmem(0xFF4u));
     g_miIntr.fetch_or(0x01u);
     postOsEvent(rdram, OS_EVENT_SP);
-    if (type == 1u) { g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP); }
+    if (type == 1u) {
+        // La consola muestra como mucho un framebuffer nuevo por retrazo. Aqui el dibujo acaba al instante y un juego
+        // que cuenta con que tarde (Donkey Kong 64) lanzaba hasta 200 cuadros por segundo: sus sonidos desbordaban la
+        // cola de eventos y el audio se quedaba en un bucle. El segundo cambio de framebuffer dentro del mismo
+        // retrazo termina en el siguiente; varias tareas sobre el mismo framebuffer no esperan
+        static uint32_t s_image = 0, s_frameTick = ~0u;
+        bool hold = false;
+        const uint32_t image = rcp_hle_color_image();
+        if (gsched::active() && g_nativeEvents.load() && image != s_image) {
+            std::lock_guard<std::mutex> lk(g_mqMutex);
+            hold = s_frameTick != ~0u && (int32_t)(s_frameTick - g_vblankTick) >= 0;
+            s_frameTick = hold ? g_vblankTick + 1u : g_vblankTick;
+        }
+        s_image = image;
+        if (hold) ++g_dpAtVblank;
+        else { g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP); }
+    }
 }
 
 extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
@@ -893,6 +910,9 @@ static void vblankThreadMain() {
             tick = true;
         }
         if (tick) {
+            for (uint32_t pending = g_dpAtVblank.exchange(0); pending > 0; --pending) {
+                g_miIntr.fetch_or(0x20u); postOsEvent(g_rdram, OS_EVENT_DP);
+            }
             g_miIntr.fetch_or(0x08u);
             static uint32_t s_retrace = 0;
             {

@@ -40,6 +40,9 @@ target_include_directories(n64recomp_port PRIVATE
     ${ANDROID_NDK}/sources/android/native_app_glue
 )
 
+# Segmentos alineados a 16 KB: Android 15+ con paginas de ese tamano avisa o no carga la biblioteca sin esto
+target_link_options(n64recomp_port PRIVATE "-Wl,-z,max-page-size=16384")
+
 target_link_libraries(n64recomp_port
     android
     log
