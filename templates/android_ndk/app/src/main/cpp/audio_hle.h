@@ -23,6 +23,7 @@ struct AudioPerf {
     uint32_t tasks, commands, unknownCommands;
     uint64_t framesIn, framesOut, silentFrames, droppedFrames;
     uint32_t peak, rate, deviceRate;  // pico de amplitud de lo recibido (0..32767)
+    uint64_t clipped;                 // muestras recibidas a fondo de escala (saturadas en la mezcla)
 };
 void audio_hle_take_perf(AudioPerf* out);
 

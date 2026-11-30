@@ -1,4 +1,5 @@
 #include "RomAnalyzer.h"
+#include "BootEmulator.h"
 #include "../templates/android_ndk/app/src/main/cpp/n64_boot.h"
 
 #include <mutex>
@@ -1240,6 +1241,98 @@ void RomAnalyzer::addPagedData(const uint8_t* data, size_t size)
     }
 }
 
+// Ultimo recurso para los juegos cuyo codigo no se encuentra en la ROM (compresion propia o cifrado): se ejecuta
+// su arranque y se recoge de la RDRAM el codigo que el propio juego deja alli. Cada tramo es una seccion mas, como
+// un bloque comprimido, y el runtime lo reconoce por sus instrucciones
+std::string RomAnalyzer::addBootSnapshotSections(const uint8_t* data, size_t size)
+{
+    size_t known = 0;
+    for (const CodeSection& s : sections_)
+        if (s.recompile && !s.overlay) known += s.textEnd - s.vram;
+    if (known >= 0x18000u || size < 0x2000) return {};
+    const BootSnapshot snap = runBootEmulation(data, size, header_.loadAddress, header_.cic);
+    if (snap.executed.empty()) return {};
+    const Bytes ram{ snap.ram.data(), snap.ram.size() };
+    const Bytes rom{ data, size };
+    const size_t boot = header_.loadAddress & 0x7FFFFFu;
+
+    std::vector<Cluster> changed, unchanged;
+    for (const Cluster& c : findCodeClusters(ram, 0x400, 2))
+    {
+        const auto first = std::lower_bound(snap.executed.begin(), snap.executed.end(), static_cast<uint32_t>(c.start));
+        const auto last = std::lower_bound(first, snap.executed.end(), static_cast<uint32_t>(c.textEnd));
+        const Vote v = voteBase(ram, c.start, c.textEnd);
+        const bool inPlace = confident(v) && v.base == 0x80000000u + static_cast<uint32_t>(c.start);
+        if (last - first < 8 && !inPlace) continue;  // datos con aspecto de codigo
+        const size_t at = 0x1000 + (c.start - boot), length = c.textEnd - c.start;
+        const bool fromRom = c.start >= boot && c.textEnd <= boot + 0x100000u && at + length <= rom.n &&
+                             std::memcmp(ram.d + c.start, rom.d + at, length) == 0;
+        (fromRom ? unchanged : changed).push_back(c);
+    }
+    if (changed.empty() && unchanged.empty()) return {};
+
+    // Sin segmento deducido se recompila la ROM entera como si se cargara de corrido: solo se sustituye si el
+    // arranque recupera al menos tantos retornos de funcion como los que se ven asi
+    if (sections_.empty())
+    {
+        auto returns = [](const Bytes& b, size_t from, size_t to) {
+            size_t n = 0;
+            for (size_t at = from; at + 4 <= to; at += 4) n += b.word(at) == 0x03E00008u;
+            return n;
+        };
+        size_t recovered = 0;
+        for (const std::vector<Cluster>* list : { &changed, &unchanged })
+            for (const Cluster& c : *list) recovered += returns(ram, c.start, c.textEnd);
+        if (recovered < returns(rom, 0x1000, (std::min)(rom.n, static_cast<size_t>(0x401000)))) return {};  // lo que recorre scanFunctions
+    }
+
+    if (sections_.empty())
+    {
+        CodeSection first;
+        first.rom = 0x1000;
+        first.vram = header_.loadAddress;
+        first.textEnd = first.vram + 0x100;
+        first.size = static_cast<uint32_t>(size - 0x1000) & ~3u;
+        sections_.push_back(first);
+    }
+    // El arranque que IPL3 copia tal cual puede llegar mas lejos de lo deducido en la ROM
+    for (const Cluster& c : unchanged)
+    {
+        CodeSection& primary = sections_.front();
+        const uint32_t vram = 0x80000000u + static_cast<uint32_t>(c.start), end = 0x80000000u + static_cast<uint32_t>(c.textEnd);
+        if (vram <= primary.textEnd + 0x8000u && end > primary.textEnd) primary.textEnd = end;
+    }
+
+    uint32_t block = 0;
+    for (const CodeSection& s : sections_) block = (std::max)(block, s.block);
+    size_t added = 0, bytes = 0;
+    for (size_t i = 0; i < changed.size() && added < 32;)
+    {
+        size_t j = i;
+        while (j + 1 < changed.size() && changed[j + 1].start <= changed[j].textEnd + 0x8000) ++j;
+        const size_t start = changed[i].start & ~static_cast<size_t>(15), end = (changed[j].textEnd + 15) & ~static_cast<size_t>(15);
+        i = j + 1;
+        // Detras del codigo van sus datos de solo lectura (tablas de saltos)
+        size_t tail = (std::min)(end + 0x40000, ram.n);
+        if (i < changed.size()) tail = (std::min)(tail, (std::max)(end, changed[i].start & ~static_cast<size_t>(15)));
+        if (end <= start || tail < end) continue;
+        if (recompRom_.empty()) recompRom_.assign(data, data + size);
+        recompRom_.resize((recompRom_.size() + 15u) & ~static_cast<size_t>(15), 0);
+        CodeSection s;
+        s.rom = static_cast<uint32_t>(recompRom_.size());
+        s.vram = 0x80000000u + static_cast<uint32_t>(start);
+        s.textEnd = 0x80000000u + static_cast<uint32_t>(end);
+        s.size = static_cast<uint32_t>(tail - start) & ~3u;
+        s.block = ++block;
+        recompRom_.insert(recompRom_.end(), ram.d + start, ram.d + start + s.size);
+        sections_.push_back(s);
+        ++added;
+        bytes += end - start;
+    }
+    return "Arranque emulado (" + std::to_string(snap.instructions / 1000000) + " millones de instrucciones): " +
+           std::to_string(added) + " secciones nuevas en RDRAM, " + std::to_string(bytes / 1024) + " KB de codigo";
+}
+
 void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
 {
     const Bytes rom{ data, size };
@@ -1280,6 +1373,7 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     }
 
     addPagedData(data, size);
+    const std::string emulated = addBootSnapshotSections(data, size);
 
     detectionLog_.clear();
     auto hex = [](uint32_t v) { std::ostringstream s; s << "0x" << std::hex << std::uppercase << v; return s.str(); };
@@ -1302,6 +1396,7 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
             (s.block ? " (comparte direccion: c" + std::to_string(s.block) + ")" : ""));
     }
     if (overlayCount) detectionLog_.push_back("Overlays reubicables: " + std::to_string(overlayCount));
+    if (!emulated.empty()) detectionLog_.push_back(emulated);
     detectionLog_.push_back("Bloques comprimidos: MIO0=" + std::to_string(counts[0]) + " Yay0=" + std::to_string(counts[1]) +
         " Yaz0=" + std::to_string(counts[2]) + " RZIP=" + std::to_string(counts[3]) + " GZIP=" + std::to_string(counts[4]) + " 1173=" + std::to_string(counts[5]) + " RNC=" + std::to_string(counts[6]) + "; parecen contener codigo: " + std::to_string(compressed_.size()) +
         "; se recompilan los que tienen direccion deducida");

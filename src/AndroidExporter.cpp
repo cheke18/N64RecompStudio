@@ -325,6 +325,22 @@ namespace
         return fixed;
     }
 
+    // N64Recomp puede dejar la variable de una tabla de saltos justo detras de una etiqueta, que en C no admite una
+    // declaracion: se antepone una sentencia vacia
+    int separateJumpTableDeclarations(std::string& code)
+    {
+        const std::string declaration = "gpr jr_addend_";
+        int fixed = 0;
+        for (size_t at = code.find(declaration); at != std::string::npos; at = code.find(declaration, at + declaration.size() + 2))
+        {
+            if (at >= 2 && code.compare(at - 2, 2, "; ") == 0) continue;
+            code.insert(at, "; ");
+            at += 2;
+            ++fixed;
+        }
+        return fixed;
+    }
+
     // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
     const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom,
                                 const std::set<std::string>& libultra)
@@ -1077,6 +1093,7 @@ copiedCount++;
                     }
                     pos = bodyEnd + 3;
                 }
+                if (separateJumpTableDeclarations(fullC)) modifiedOs = true;
                 if (const int odd = fixOddFloatRegisters(fullC))
                 {
                     modifiedOs = true;

@@ -242,7 +242,11 @@ static void postOsEvent(uint8_t* rdram, int event);
 extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx);
 static void pulseOsEventQueues(uint8_t* rdram, bool vblank);
 static uint32_t g_loadedSpTaskAddr = 0;
-static std::atomic<uint32_t> g_dpAtVblank{ 0 };  // avisos DP retenidos hasta el siguiente retrazo
+static std::atomic<uint32_t> g_dpPending{ 0 };    // avisos DP retenidos...
+static std::atomic<uint32_t> g_dpCountdown{ 0 };  // ...y retrazos que faltan para entregarlos
+// Retrazos que dura como minimo un cuadro. 1 salvo en los juegos cuyas escenas avanzan por cuadro dibujado y en la
+// consola van a 30 porque el dibujo no da para mas: a 60 correrian el doble (Donkey Kong 64)
+static std::atomic<uint32_t> g_frameRetraces{ 1 };
 
 extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
     uint32_t taskVaddr = (uint32_t)ctx->r4;
@@ -266,22 +270,24 @@ static void runRspTask(uint8_t* rdram) {
     g_miIntr.fetch_or(0x01u);
     postOsEvent(rdram, OS_EVENT_SP);
     if (type == 1u) {
-        // La consola muestra como mucho un framebuffer nuevo por retrazo. Aqui el dibujo acaba al instante y un juego
-        // que cuenta con que tarde (Donkey Kong 64) lanzaba hasta 200 cuadros por segundo: sus sonidos desbordaban la
-        // cola de eventos y el audio se quedaba en un bucle. El segundo cambio de framebuffer dentro del mismo
-        // retrazo termina en el siguiente; varias tareas sobre el mismo framebuffer no esperan
+        // La consola no muestra un framebuffer nuevo antes de que pasen los retrazos de su cuadro. Aqui el dibujo
+        // acaba al instante y un juego que cuenta con que tarde (Donkey Kong 64) lanzaba hasta 200 cuadros por
+        // segundo: sus sonidos desbordaban la cola de eventos y el audio se quedaba en un bucle. El aviso de dibujo
+        // terminado se retiene hasta cumplir el plazo; varias tareas sobre el mismo framebuffer no esperan
         static uint32_t s_image = 0, s_frameTick = ~0u;
-        bool hold = false;
+        uint32_t wait = 0;
         const uint32_t image = rcp_hle_color_image();
         if (gsched::active() && g_nativeEvents.load() && image != s_image) {
             std::lock_guard<std::mutex> lk(g_mqMutex);
-            hold = s_frameTick != ~0u && (int32_t)(s_frameTick - g_vblankTick) >= 0;
-            s_frameTick = hold ? g_vblankTick + 1u : g_vblankTick;
+            const int32_t early = s_frameTick == ~0u ? 0 : (int32_t)(s_frameTick + g_frameRetraces.load() - g_vblankTick);
+            wait = early > 0 ? (uint32_t)early : 0u;
+            s_frameTick = g_vblankTick + wait;
         }
         s_image = image;
-        if (hold) ++g_dpAtVblank;
+        if (wait) { ++g_dpPending; g_dpCountdown = wait; }
         else { g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP); }
     }
+
 }
 
 extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
@@ -910,9 +916,10 @@ static void vblankThreadMain() {
             tick = true;
         }
         if (tick) {
-            for (uint32_t pending = g_dpAtVblank.exchange(0); pending > 0; --pending) {
-                g_miIntr.fetch_or(0x20u); postOsEvent(g_rdram, OS_EVENT_DP);
-            }
+            if (g_dpCountdown.load() > 0 && --g_dpCountdown == 0)
+                for (uint32_t pending = g_dpPending.exchange(0); pending > 0; --pending) {
+                    g_miIntr.fetch_or(0x20u); postOsEvent(g_rdram, OS_EVENT_DP);
+                }
             g_miIntr.fetch_or(0x08u);
             static uint32_t s_retrace = 0;
             {
@@ -1205,6 +1212,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         const int cic = n64boot::detectCic(buf, (size_t)size);
         const uint32_t loadAddr = n64boot::loadAddress(headerEntry, cic);  // 6103 / 6106 cargan mas abajo
         g_isSm64 = std::memcmp(buf + 0x3B, "NSM", 3) == 0;
+        g_frameRetraces = std::memcmp(buf + 0x3B, "NDO", 3) == 0 ? 2u : 1u;
         LOGI("ROM %.4s: CIC %d, entrada de cabecera 0x%08X, carga en 0x%08X", (const char*)(buf + 0x3B), cic, headerEntry, loadAddr);
         n64_mmio_init(buf, (size_t)size, g_rdram);
         // entry.s (inicio del codigo cargado) acaba saltando a bootproc con `jr` o `jal`
@@ -1807,9 +1815,10 @@ static void logPerf() {
          rcp.tasks / secs, r.frames / secs, rcp.submitNs / 1e6 / nt, r.blitNs / 1e6 / nr, r.rcpNs / 1e6 / nr, rcp.uploadNs / 1e6 / nr,
          r.hudNs / 1e6 / nr, r.swapNs / 1e6 / nr, r.idleNs / 1e6 / nr, rcp.glDraws / ng);
     AudioPerf audio{}; audio_hle_take_perf(&audio);
-    LOGI("PERF audio: %.0f tareas/s %u comandos (desconocidos %u) | entrada %.0f muestras/s, salida %.0f/s, silencio %llu, descartadas %llu | pico %u | %u Hz -> %u Hz",
+    LOGI("PERF audio: %.0f tareas/s %u comandos (desconocidos %u) | entrada %.0f muestras/s, salida %.0f/s, silencio %llu, descartadas %llu | pico %u recortadas %llu | %u Hz -> %u Hz",
          audio.tasks / secs, audio.commands, audio.unknownCommands, audio.framesIn / secs, audio.framesOut / secs,
-         (unsigned long long)audio.silentFrames, (unsigned long long)audio.droppedFrames, audio.peak, audio.rate, audio.deviceRate);
+         (unsigned long long)audio.silentFrames, (unsigned long long)audio.droppedFrames, audio.peak, (unsigned long long)audio.clipped,
+         audio.rate, audio.deviceRate);
     std::vector<std::pair<uint64_t, WaitPerf>> waits;
     { std::lock_guard<std::mutex> lk(g_mqMutex); waits.assign(g_waitPerf.begin(), g_waitPerf.end()); g_waitPerf.clear(); }
     std::sort(waits.begin(), waits.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });

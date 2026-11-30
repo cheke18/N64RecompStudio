@@ -18,6 +18,7 @@ set(IMGUI_SOURCES
 
 add_library(studio_core STATIC
     src/RomAnalyzer.cpp
+    src/BootEmulator.cpp
     src/RecompilerEngine.cpp
     src/AndroidExporter.cpp
 )

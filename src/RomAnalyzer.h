@@ -103,6 +103,7 @@ public:
 private:
     void detectSections(const uint8_t* data, size_t size);
     void addCompressedSections(const uint8_t* data, size_t size, const std::vector<uint32_t>& skip);
+    std::string addBootSnapshotSections(const uint8_t* data, size_t size);  // devuelve la linea de registro
     uint32_t mainVram() const;
 
     std::vector<CodeSection> sections_;

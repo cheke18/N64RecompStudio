@@ -2,6 +2,7 @@
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstring>
 #include <ctime>
@@ -37,6 +38,18 @@ std::mutex g_taskMutex;
 std::atomic<uint32_t> g_tasks{ 0 }, g_commands{ 0 }, g_unknown{ 0 };
 
 inline int16_t clamp16(int64_t v) { return (int16_t)std::max<int64_t>(-32768, std::min<int64_t>(32767, v)); }
+
+// Margen de mezcla: las voces entran en los canales al 80 %. Algunas mezclas llegaban a fondo de escala al sumarse
+// y la saturacion de la RSP aplanaba las crestas; la salida recupera casi todo el volumen con un limitador suave
+inline int32_t voiceSample(int32_t sample) { return (sample * 205) >> 8; }
+
+// Limitador de salida: ganancia 1,1 y rodilla suave desde el 80 % del fondo de escala, que nunca llega a alcanzar
+inline int16_t softLimit(int32_t sample) {
+    constexpr float kKnee = 26214.f, kRoom = 32767.f - kKnee;
+    const float level = std::fabs((float)sample) * 1.1f;
+    const float out = level <= kKnee ? level : kKnee + kRoom * std::tanh((level - kKnee) / kRoom);
+    return (int16_t)(sample < 0 ? -out : out);
+}
 
 inline int16_t dmemRead(uint32_t at) { return (int16_t)((g_dmem[at & kDmemMask] << 8) | g_dmem[(at + 1) & kDmemMask]); }
 inline void dmemWrite(uint32_t at, int16_t v) { g_dmem[at & kDmemMask] = (uint8_t)((uint16_t)v >> 8); g_dmem[(at + 1) & kDmemMask] = (uint8_t)v; }
@@ -164,7 +177,7 @@ void envMixer(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
             step[c] = (int32_t)(((int64_t)next[c] - value[c]) / 8);
         }
         for (uint32_t i = base; i < base + 8; ++i) {
-            const int32_t sample = dmemRead(g_au.in + i * 2u);
+            const int32_t sample = voiceSample(dmemRead(g_au.in + i * 2u));
             const uint32_t dryOut[2] = { g_au.out, g_au.dryRight }, wetOut[2] = { g_au.wetLeft, g_au.wetRight };
             for (int c = 0; c < 2; ++c) {
                 value[c] += step[c];
@@ -237,7 +250,7 @@ void envMixerNead(uint32_t w0, uint32_t w1) {
     auto add = [](uint32_t at, int32_t v) { dmemWrite(at, clamp16(dmemRead(at) + v)); };
     for (uint32_t base = 0; base < count; base += 8) {
         for (uint32_t i = base; i < base + 8; ++i) {
-            const int32_t sample = dmemRead(in + i * 2u);
+            const int32_t sample = voiceSample(dmemRead(in + i * 2u));
             const int16_t left = (int16_t)((int16_t)(((int64_t)sample * g_au.envValue[0]) >> 16) ^ invert[0]);
             const int16_t right = (int16_t)((int16_t)(((int64_t)sample * g_au.envValue[1]) >> 16) ^ invert[1]);
             const int16_t left2 = (int16_t)((int16_t)(((int64_t)left * g_au.envValue[2]) >> 16) ^ invert[2]);
@@ -356,6 +369,7 @@ constexpr uint32_t kCushionFrames = 1024;      // colchon que no se le cuenta al
 uint32_t g_ring[kRingFrames];                  // trama = izquierdo (bajo) | derecho (alto)
 std::atomic<uint32_t> g_head{ 0 }, g_tail{ 0 };
 std::atomic<uint32_t> g_rate{ 32000 }, g_deviceRate{ 0 }, g_peak{ 0 };
+std::atomic<uint64_t> g_clipped{ 0 };
 std::atomic<uint64_t> g_framesIn{ 0 }, g_framesOut{ 0 }, g_silent{ 0 }, g_dropped{ 0 };
 std::atomic<bool> g_restart{ false }, g_paused{ false };
 std::atomic<bool> g_dropQueued{ false };  // al reanudar: el consumidor descarta lo acumulado
@@ -466,7 +480,7 @@ void envMixerLinear(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
         }
         const int32_t gains[4] = { clamp16(((int64_t)volume[0] * dry + 0x4000) >> 15), clamp16(((int64_t)volume[1] * dry + 0x4000) >> 15),
                                    clamp16(((int64_t)volume[0] * wet + 0x4000) >> 15), clamp16(((int64_t)volume[1] * wet + 0x4000) >> 15) };
-        const int32_t sample = dmemRead(kNaMain + i * 2u);
+        const int32_t sample = voiceSample(dmemRead(kNaMain + i * 2u));
         for (int b = 0; b < 4; ++b) {
             const uint32_t at = buffers[b] + i * 2u;
             dmemWrite(at, clamp16(dmemRead(at) + (((int64_t)sample * gains[b]) >> 15)));
@@ -633,16 +647,19 @@ void audio_out_push(const uint8_t* rdram, uint32_t paddr, uint32_t bytes) {
     uint32_t head = g_head.load(std::memory_order_relaxed);
     const uint32_t tail = g_tail.load(std::memory_order_acquire);
     uint32_t peak = g_peak.load(std::memory_order_relaxed);
+    uint64_t clipped = 0;
     const uint32_t frames = bytes / 4;
     uint32_t written = 0;
     for (; written < frames && head - tail < kRingFrames; ++written, ++head) {
         const int16_t l = ramRead16(rdram, start + written * 4u), rr = ramRead16(rdram, start + written * 4u + 2u);
-        g_ring[head & (kRingFrames - 1)] = (uint32_t)(uint16_t)l | ((uint32_t)(uint16_t)rr << 16);
+        g_ring[head & (kRingFrames - 1)] = (uint32_t)(uint16_t)softLimit(l) | ((uint32_t)(uint16_t)softLimit(rr) << 16);
         peak = std::max<uint32_t>(peak, (uint32_t)std::max(l < 0 ? -(int)l : (int)l, rr < 0 ? -(int)rr : (int)rr));
+        clipped += (l >= 32767 || l <= -32768) + (rr >= 32767 || rr <= -32768);
     }
     g_head.store(head, std::memory_order_release);
     g_peak.store(peak, std::memory_order_relaxed);
     g_framesIn += written;
+    g_clipped += clipped;
     g_dropped += frames - written;
 }
 
@@ -682,4 +699,5 @@ void audio_hle_take_perf(AudioPerf* out) {
     out->framesIn = g_framesIn.exchange(0); out->framesOut = g_framesOut.exchange(0);
     out->silentFrames = g_silent.exchange(0); out->droppedFrames = g_dropped.exchange(0);
     out->peak = g_peak.exchange(0); out->rate = g_rate.load(); out->deviceRate = g_deviceRate.load();
+    out->clipped = g_clipped.exchange(0);
 }
