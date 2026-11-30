@@ -747,6 +747,13 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 pushTri(frame, ((w0>>16)&0xFFu)/2, ((w0>>8)&0xFFu)/2, (w0&0xFFu)/2);
                 pushTri(frame, ((w1>>16)&0xFFu)/2, ((w1>>8)&0xFFu)/2, (w1&0xFFu)/2);
             }
+            else if (op == 0xB1u) {  // G_TRI4 (la variante de Fast3D de GoldenEye; Fast3D estandar no usa 0xB1)
+                // Cuatro triangulos con indices de 4 bits: x e y en w1, z en la mitad baja de w0. Los huecos van a cero
+                for (uint32_t k = 0; k < 4; ++k) {
+                    const uint32_t x = (w1 >> (8u * k)) & 0xFu, y = (w1 >> (8u * k + 4u)) & 0xFu, z = (w0 >> (4u * k)) & 0xFu;
+                    if (x != y || y != z) pushTri(frame, x, y, z);
+                }
+            }
             else if (op == 0xB2u && ex) modifyVertex((w0>>16)&0xFFu, (w0&0xFFFFu)/2u, w1);   // G_MODIFYVTX
             else if (op == 0xB4u && ex) g_rdpHalf1 = w1;
             else if (op == 0xB0u && ex) { const uint32_t t = resolveAddr(g_rdpHalf1); if (t > 0) pc = t; }  // G_BRANCH_Z

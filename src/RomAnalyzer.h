@@ -88,6 +88,10 @@ public:
     // Imagen para recompilar: la ROM y, a continuacion, los bloques de codigo descomprimidos
     const std::vector<uint8_t>& getRecompRom() const { return recompRom_.empty() ? romData_ : recompRom_; }
     bool hasCompressedSections() const { return !recompRom_.empty(); }
+    // Segmento de datos comprimido de los juegos con codigo paginado (0 / vacio si no hay): ahi estan sus tablas
+    // de saltos. Las funciones de 0x7F...... ya lo encuentran en la imagen de recompilacion
+    uint32_t getPagedDataVram() const { return pagedDataVram_; }
+    const std::vector<uint8_t>& getPagedData() const { return pagedData_; }
     
     // Agrega un mensaje al log (thread-safe)
     void addLog(const std::string& message) {
@@ -108,6 +112,9 @@ private:
     std::vector<FunctionInfo> functions_;
     std::vector<uint8_t> romData_; // Almacena los datos de la ROM cargada
     std::vector<uint8_t> recompRom_; // ROM + codigo descomprimido (vacio si no hay)
+    uint32_t pagedDataVram_ = 0;
+    std::vector<uint8_t> pagedData_;
+    void addPagedData(const uint8_t* data, size_t size);
     std::string filePath_; // Ruta del archivo cargado
     std::vector<std::string> logs_; // Mensajes de log
     std::mutex logMutex_; // Protege logs_ contra acceso concurrente de hilos

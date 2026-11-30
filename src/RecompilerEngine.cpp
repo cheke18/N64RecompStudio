@@ -324,6 +324,38 @@ namespace
         return outDir / (analyzer.hasCompressedSections() ? "recomp_rom.z64" : "normalized.z64");
     }
 
+    // Juegos con codigo en 0x70000000: sus tablas de saltos estan en el segmento de datos (KSEG0), a 256 MB de
+    // distancia, y el recompilador no puede alcanzarlas. Para recompilar una funcion suelta se presentan esas
+    // secciones en la direccion KSEG0 equivalente: los nombres, que son lo unico que pasa al codigo, no cambian
+    void aliasPagedCode(std::vector<TomlEntry>& symbols, SectionList& list, std::vector<uint8_t>& rom,
+                        uint32_t dataVram, const std::vector<uint8_t>& data)
+    {
+        auto shifted = [](const std::string& text) {
+            static const std::regex vram("vram = 0x(7[0-9a-fA-F]{7})");
+            std::smatch m;
+            if (!std::regex_search(text, m, vram)) return text;
+            char value[16];
+            std::snprintf(value, sizeof(value), "%x", static_cast<uint32_t>(std::stoul(m[1].str(), nullptr, 16)) + 0x10000000u);
+            return text.substr(0, m.position(1)) + value + text.substr(m.position(1) + m.length(1));
+        };
+        for (TomlEntry& e : symbols)
+        {
+            if (e.vram < 0x70000000u || e.vram >= 0x80000000u) { e.sectionHeader = shifted(e.sectionHeader); continue; }
+            e.vram += 0x10000000u;
+            e.line = shifted(e.line);
+            e.sectionHeader = shifted(e.sectionHeader);
+        }
+        for (std::string& header : list.headers) header = shifted(header);
+        // La seccion de arranque empieza en ROM 0x1000: los datos van a su distancia en memoria desde ahi, y sus
+        // punteros a codigo de arranque se trasladan igual
+        const size_t at = 0x1000u + static_cast<size_t>(dataVram - 0x80000400u);
+        if (dataVram < 0x80000400u || at + data.size() > 0x01000000u) return;
+        if (rom.size() < at + data.size()) rom.resize(at + data.size(), 0);
+        std::copy(data.begin(), data.end(), rom.begin() + at);
+        for (size_t off = at; off + 4 <= at + data.size(); off += 4)
+            if (rom[off] == 0x70 && rom[off + 1] < 0x80) rom[off] = 0x80;
+    }
+
     // Genera funcs_large.c con las funciones que la pasada principal omitio por tamano
     void recoverOversizedFunctions(const RomAnalyzer& analyzer, const std::filesystem::path& outDir,
                                    const std::filesystem::path& appDir, std::vector<std::string>& logs)
@@ -342,12 +374,14 @@ namespace
 
         const auto ranges = analyzer.codeRanges();
         std::vector<TomlEntry> pending;
+        const bool pagedData = !analyzer.getPagedData().empty();
         std::set<std::string> seen;
         const std::vector<TomlEntry> symbols = parseSymbols(outDir / "symbols.toml");
         const SectionList sectionList = parseSections(outDir / "symbols.toml");
         for (const TomlEntry& e : symbols)
         {
-            if (e.size / 4 <= kMainRecompMaxInstructions || defined.count(e.name) || !seen.insert(e.name).second) continue;
+            const bool aliased = pagedData && e.vram >= 0x70000000u && e.vram < 0x70800000u;
+            if ((e.size / 4 <= kMainRecompMaxInstructions && !aliased) || defined.count(e.name) || !seen.insert(e.name).second) continue;
             bool inCode = ranges.empty();
             for (const auto& r : ranges) inCode = inCode || (e.vram >= r.first && e.vram < r.second);
             if (inCode) pending.push_back(e);
@@ -366,22 +400,47 @@ namespace
         std::string bodies;
         std::set<std::string> referenced, recovered;
         std::vector<std::string> failed;
+        std::vector<TomlEntry> aliasSymbols;
+        SectionList aliasList;
+        std::vector<uint8_t> aliasRom;
+        const std::filesystem::path aliasFile = outDir / "recomp_rom_kseg0.z64";
+        if (pagedData)
+        {
+            aliasSymbols = symbols;
+            aliasList = sectionList;
+            aliasRom = analyzer.getRecompRom();
+            aliasPagedCode(aliasSymbols, aliasList, aliasRom, analyzer.getPagedDataVram(), analyzer.getPagedData());
+            std::ofstream(aliasFile, std::ios::binary | std::ios::trunc)
+                .write(reinterpret_cast<const char*>(aliasRom.data()), static_cast<std::streamsize>(aliasRom.size()));
+        }
+
         for (const TomlEntry& e : pending)
         {
-            const std::filesystem::path dir = workRoot / e.name;
-            std::filesystem::create_directories(dir / "c", ec);
-            writeSubset(e, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
-            runHidden(exe, dir / "config.toml", dir, 200000);
-
+            // Primero tal cual; si falla y es codigo en 0x70000000, otra vez en su direccion KSEG0 equivalente
+            const int attempts = pagedData && e.vram >= 0x70000000u && e.vram < 0x70800000u ? 2 : 1;
             std::string body;
-            for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
-                if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
+            for (int attempt = 0; attempt < attempts && body.empty(); ++attempt)
+            {
+                const std::filesystem::path dir = workRoot / (e.name + (attempt ? "_kseg0" : ""));
+                std::filesystem::create_directories(dir / "c", ec);
+                if (attempt)
+                {
+                    TomlEntry target;
+                    for (const TomlEntry& a : aliasSymbols) if (a.name == e.name) { target = a; break; }
+                    writeSubset(target, aliasSymbols, aliasList, aliasRom, aliasFile, dir);
+                }
+                else writeSubset(e, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
+                runHidden(exe, dir / "config.toml", dir, 200000);
+                for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
+                    if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
+            }
             if (body.empty()) { failed.push_back(e.name); continue; }
             resolveStaticCalls(body, referenced, e.name.size() > 13 ? e.name.substr(13) : std::string());
             bodies += body + "\n";
             recovered.insert(e.name);
         }
         std::filesystem::remove_all(workRoot, ec);
+        std::filesystem::remove(aliasFile, ec);
 
         if (!recovered.empty())
         {

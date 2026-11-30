@@ -152,9 +152,14 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
     LOGI("OSThread id=%u finalizo", id);
 }
 
+// Direcciones donde puede haber codigo: KSEG0 o las zonas que GoldenEye y Perfect Dark mapean con la TLB
+static bool isCodeAddress(uint32_t a) {
+    return (a >= 0x80000450u && a < 0x80800000u) || (a >= 0x70000450u && a < 0x70800000u) || (a >= 0x7F000000u && a < 0x7F800000u);
+}
+
 extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
     (void)rdram;
-    if (entry < 0x80000450u || entry >= 0x80800000u) return;
+    if (!isCodeAddress(entry)) return;
     {
         std::lock_guard<std::mutex> lk(g_osThreadMutex);
         auto& slot = g_osThreads[tAddr & 0x007FFFFFu];
@@ -949,6 +954,13 @@ extern "C" void n64_os_set_thread_pri(uint8_t* rdram, recomp_context* ctx) {  //
     if (gsched::isGuest()) gsched::checkpoint(lk);
 }
 
+// osGetThreadPri / osGetThreadId con NULL: "el hilo actual". Sin esto leian __osRunningThread, que aqui nadie
+// actualiza, y Donkey Kong 64 "restauraba" una prioridad basura que dejaba sin turno al audio
+extern "C" void n64_on_os_get_thread(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    if ((uint32_t)ctx->r4 == 0 && gsched::currentKey()) ctx->r4 = (int32_t)(0x80000000u | gsched::currentKey());
+}
+
 extern "C" void n64_os_yield_thread(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram; (void)ctx;
     std::unique_lock<std::mutex> lk(g_mqMutex);
@@ -1181,6 +1193,28 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             }
         }
 
+        // Un bootproc que programa la TLB no se puede recompilar (coprocesador 0). La zona que mapea (0x70000000 ->
+        // comienzo de la RAM) ya funciona sin TLB, asi que basta con seguir su salto final
+        for (int hop = 0; hop < 3 && g_entryPoint >= loadAddr && g_entryPoint - loadAddr < 0x100000u; ++hop) {
+            const size_t start = 0x1000 + (size_t)(g_entryPoint - loadAddr);
+            std::vector<uint32_t> hopRegs(32, 0);
+            bool usesTlb = false;
+            uint32_t target = 0;
+            for (size_t i = 0; i < 64 && start + i * 4 + 4 <= (size_t)size; ++i) {
+                const uint32_t insn = readBE32(buf + start + i * 4);
+                const uint32_t op = insn >> 26, rs = (insn >> 21) & 0x1Fu, rt = (insn >> 16) & 0x1Fu;
+                const uint16_t imm = (uint16_t)(insn & 0xFFFFu);
+                if (insn == 0x42000002u) usesTlb = true;  // tlbwi
+                else if (op == 0x0Fu && rt > 0) hopRegs.at(rt) = (uint32_t)imm << 16;
+                else if ((op == 0x08u || op == 0x09u) && rt > 0) hopRegs.at(rt) = hopRegs.at(rs) + (int32_t)(int16_t)imm;
+                else if (op == 0x0Du && rt > 0) hopRegs.at(rt) = hopRegs.at(rs) | (uint32_t)imm;
+                else if (op == 0u && (insn & 0x3Fu) == 0x08u) { target = hopRegs.at(rs); break; }
+            }
+            if (!usesTlb || !isCodeAddress(target)) break;
+            LOGI("Bootproc con TLB: sigue en 0x%08X", target);
+            g_entryPoint = target;
+        }
+
                 // Escanear el cuerpo de bootproc (g_entryPoint) para extraer sus JAL y entrypoints de osCreateThread ($a2 = r6)
         g_bootCalls.clear();
         g_threadEntries.clear();
@@ -1220,6 +1254,9 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         setWord(0x308u, 0xB0000000u);                          // osRomBase
         setWord(0x30Cu, 0u);                                   // osResetType: encendido en frio
         setWord(0x318u, 0x00800000u);                          // osMemSize: 8 MiB (con Expansion Pak)
+        // El IPL3 del CIC 6105 deja estas marcas. Donkey Kong 64 las comprueba: sin la primera se cuelga al arrancar
+        // y sin la segunda deja de liberar memoria y se queda en un bucle a los pocos segundos
+        if (cic == 6105) { setWord(0x2FE1C0u, 0xAD170014u); setWord(0x2E8u, 0xC86E2000u); }
         // entry.s (que no se ejecuta: se salta directo a bootproc) borra la BSS. Patron estandar de libultra:
         // lui t0,hi; lui t1,lenHi; addiu t0,t0,lo; ori t1,t1,lenLo
         const uint32_t e0 = readBE32(buf + 0x1000), e1 = readBE32(buf + 0x1004), e2 = readBE32(buf + 0x1008), e3 = readBE32(buf + 0x100C);

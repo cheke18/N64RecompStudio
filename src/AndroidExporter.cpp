@@ -291,6 +291,7 @@ namespace
 
         bool writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false, dacRate = false;
         uint32_t aiRegisters = 0;  // registros que contienen la base de la interfaz de audio (0xA4500000)
+        size_t farthest = start;   // salto condicional hacia delante mas lejano: un `jr ra` anterior no es el final
         for (size_t off = start; off + 4 <= rom.size() && off < start + 128 * 4; off += 4)
         {
             const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
@@ -309,7 +310,13 @@ namespace
             else if (op == 0x0F && (insn & 0xFFFFu) == 0xA450u) aiRegisters |= 1u << rt;   // lui reg, 0xA450
             else if (op == 0x2B && (aiRegisters & (1u << ((insn >> 21) & 0x1Fu))) && (insn & 0xFFFFu) == 0x10) dacRate = true;
             else if ((op == 0x05 || op == 0x15) && (insn & 0x8000u)) loops = true;     // bne / bnel hacia atras
-            if (insn == 0x03E00008u) break;
+            if (op == 0x01 || (op >= 0x04 && op <= 0x07) || (op >= 0x14 && op <= 0x17))
+            {
+                const int32_t distance = static_cast<int16_t>(insn & 0xFFFFu);
+                if (distance > 0) farthest = (std::max)(farthest, off + 4 + static_cast<size_t>(distance) * 4);
+            }
+            // osAiSetFrequency vuelve antes (frecuencia no valida) y escribe el registro despues
+            if (insn == 0x03E00008u && off >= farthest) break;
         }
         if (dacRate) return "n64_os_ai_set_frequency";
         if (probes) return "n64_os_probe_tlb";
@@ -997,6 +1004,18 @@ copiedCount++;
                             if (std::string(threadHook) == "n64_os_start_thread") hasThreadScheduler = true;
                             logs.push_back(std::string("Gancho de hilos: ") + threadHook);
                         }
+                        // osGetThreadPri / osGetThreadId: con NULL leen __osRunningThread, que nuestro planificador no
+                        // mantiene. El runtime rellena el hilo actual y la funcion original sigue
+                        if (lines <= 10 && has(R"(bne\s+\$a0, \$zero)") && has(R"(lui\s+\$a0, 0x8)") &&
+                            has(R"(lw\s+\$a0, -?0x[0-9A-F]+\(\$a0\))") && has(R"(lw\s+\$v0, 0x(4|14)\(\$a0\))") &&
+                            body.find("n64_on_os_get_thread") == std::string::npos)
+                        {
+                            const std::string hook = "\n    n64_on_os_get_thread(rdram, ctx);";
+                            fullC.insert(bodyStart + 1, hook);
+                            bodyEnd += hook.size();
+                            modifiedOs = true;
+                            logs.push_back("Gancho de hilos: n64_on_os_get_thread");
+                        }
                     }
                     // osSetEventMesg / osViSetEvent: el runtime necesita saber a que cola avisar en cada
                     // interrupcion. La funcion original sigue ejecutandose.
@@ -1218,7 +1237,7 @@ copiedCount++;
             tblOut << "    }\n";
             // Codigo que se ejecuta en 0x70000000 (GoldenEye, Perfect Dark): el arranque lo pide por su direccion KSEG0
             if (!entries.empty() && entries.front().first < 0x80000000u)
-                tblOut << "    if (target >= 0x80000000u && target < 0x80100000u) return get_function((int32_t)(target - 0x10000000u));\n";
+                tblOut << "    if (target >= 0x80000000u && target < 0x80800000u) return get_function((int32_t)(target - 0x10000000u));\n";
             tblOut << "    return " << notFound << ";\n";
             tblOut << "}\n";
             logs.push_back("Tabla de funciones VRAM generada: " + std::to_string(entries.size()) + " entradas.");

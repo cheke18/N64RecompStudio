@@ -183,7 +183,7 @@ namespace
     struct Vote { uint32_t base = 0, votes = 0, second = 0; };
 
     // Direccion virtual de `begin`: la que mas destinos JAL del bloque hace coincidir con comienzos de funcion
-    Vote voteBase(const Bytes& code, size_t begin, size_t end)
+    Vote voteBase(const Bytes& code, size_t begin, size_t end, uint32_t alignment = 16)
     {
         std::vector<uint32_t> starts;
         std::set<uint32_t> targets;
@@ -199,7 +199,7 @@ namespace
             {
                 const uint32_t base = t - p;
                 if (((base >= 0x80000000u && base < 0x80800000u) || (base >= 0x8EFF0000u && base < 0x8F800000u)) &&
-                    (base & 15u) == 0) ++votes[base];
+                    (base & (alignment - 1u)) == 0) ++votes[base];
             }
         Vote best;
         for (const auto& v : votes)
@@ -291,7 +291,43 @@ namespace
             else if (!(primary.votes && confident(v) && vramOfRom1000 == primary.vram)) break;
             mainEnd = c.textEnd;
         }
-        if (!primary.votes) return sections;
+        if (!primary.votes)
+        {
+            // Arranque minimo que carga el juego desde lejos (NFL Quarterback Club: el codigo esta al final del
+            // cartucho y su direccion solo es multiplo de 4 respecto a su posicion). Se juntan los grupos seguidos
+            // y se exige una votacion mucho mas clara; el principal queda en ese arranque, en su direccion de IPL3.
+            // Solo si en el MiB que copia IPL3 apenas hay codigo: si lo hubiera, ese seria el principal
+            size_t nearCode = 0;
+            for (const Cluster& c : clusters)
+                if (c.start < 0x101000) nearCode += c.textEnd - c.start;
+            for (size_t i = 0; i < clusters.size() && cic != 0 && nearCode < 0x8000;)
+            {
+                size_t last = i;
+                while (last + 1 < clusters.size() && clusters[last + 1].start <= clusters[last].textEnd + 0x8000) ++last;
+                const size_t start = clusters[i].start, end = clusters[last].textEnd;
+                i = last + 1;
+                if (start < 0x101000 || end - start < 0x10000 || end - start > 0x400000) continue;
+                const Vote v = voteBase(rom, start, end, 4);
+                if (v.votes < 200 || v.votes < 3 * v.second || v.base < 0x80000400u || v.base >= 0x80800000u) continue;
+                CodeSection s;
+                s.rom = static_cast<uint32_t>(start);
+                s.size = static_cast<uint32_t>(end - start) & ~3u;
+                s.vram = v.base;
+                s.textEnd = s.vram + s.size;
+                s.votes = v.votes; s.secondVotes = v.second;
+                sections.push_back(s);
+            }
+            if (sections.empty()) return sections;
+            size_t mainEnd2 = 0x1100;
+            for (size_t off = 0x1000; off + 8 <= rom.n && off < mainEnd2 + 0x800 && off < 0x11000; off += 4)
+                if (rom.word(off) == 0x03E00008u) mainEnd2 = off + 8;
+            primary.vram = loadAddress;
+            primary.votes = 1;
+            primary.textEnd = primary.vram + static_cast<uint32_t>(mainEnd2 - 0x1000);
+            primary.size = static_cast<uint32_t>(rom.n - 0x1000) & ~3u;
+            sections.insert(sections.begin(), primary);
+            return sections;
+        }
         primary.textEnd = primary.vram + static_cast<uint32_t>(mainEnd - 0x1000);
         primary.size = static_cast<uint32_t>(rom.n - 0x1000) & ~3u;
         // El principal puede estar partido por datos: todo grupo posterior con la misma base es parte de el
@@ -306,12 +342,24 @@ namespace
         }
         sections.push_back(primary);
 
+        // Con codigo paginado hay modulos pequenos que el arranque copia a otra zona y ejecuta alli (el
+        // descompresor de GoldenEye): reunen pocos votos, pero empiezan en una direccion redonda
+        bool paged = false;
+        for (size_t i = next; i < clusters.size() && !paged; ++i)
+        {
+            const Vote v = voteBase(rom, clusters[i].start, clusters[i].textEnd);
+            paged = confident(v) && v.votes >= 100 && v.base >= 0x7EFF0000u && v.base < kPagedEnd;
+        }
+
         uint32_t sharedCount = 0;  // secciones sin comprimir que comparten direccion con otra
         for (size_t i = next; i < clusters.size(); ++i)
         {
             const Cluster& c = clusters[i];
             const Vote v = voteBase(rom, c.start, c.textEnd);
-            if (isPrimary[i] || !confident(v)) continue;
+            const uint32_t moduleStart = v.base + static_cast<uint32_t>(c.firstPrologue - c.start);
+            const bool module = paged && v.votes >= 4 && v.votes >= 3 * v.second && (moduleStart & 0xFFFFu) == 0 &&
+                                moduleStart >= 0x80000000u && moduleStart < 0x80800000u;
+            if (isPrimary[i] || !(confident(v) || module)) continue;
 
             // Referencia de carga que envuelve el codigo: la que empieza mas tarde y acaba antes. Si ademas la
             // palabra anterior es la direccion deducida (comando de carga a direccion fija), tiene prioridad.
@@ -719,12 +767,33 @@ namespace
         return ok && rncCrc(out.data(), out.size()) == crcAt(12);
     }
 
+    bool isGzip(const Bytes& rom, size_t off);
+    bool decompressGzip(const Bytes& rom, size_t off, std::vector<uint8_t>& out, size_t* next = nullptr);
+
+    // Como en RZIP: el bloque gzip que sigue a uno de codigo y no es codigo son sus datos (tablas de saltos y de
+    // punteros), que quedan contiguos en memoria
+    void appendGzipData(const Bytes& rom, size_t off, std::vector<uint8_t>& code)
+    {
+        std::vector<uint8_t> first, data;
+        size_t end = 0;
+        if (!decompressGzip(rom, off, first, &end)) return;
+        for (size_t at = end; at < end + 24 && at + 18 <= rom.n; ++at)
+        {
+            if (!isGzip(rom, at) || !decompressGzip(rom, at, data)) continue;
+            size_t returns = 0;
+            for (size_t p = 0; p + 4 <= data.size(); p += 4)
+                returns += Bytes{ data.data(), data.size() }.word(p) == kJrRaWord;
+            if (returns * 400u < data.size() / 4 || returns < 2) code.insert(code.end(), data.begin(), data.end());
+            return;
+        }
+    }
+
     bool isGzip(const Bytes& rom, size_t off)
     {
         return off + 18 <= rom.n && rom.d[off] == 0x1F && rom.d[off + 1] == 0x8B && rom.d[off + 2] == 8 && !(rom.d[off + 3] & 0xE0u);
     }
 
-    bool decompressGzip(const Bytes& rom, size_t off, std::vector<uint8_t>& out)
+    bool decompressGzip(const Bytes& rom, size_t off, std::vector<uint8_t>& out, size_t* next)
     {
         const uint8_t flags = rom.d[off + 3];
         size_t at = off + 10;
@@ -738,7 +807,10 @@ namespace
         if (flags & 2u) at += 2;
         if (at >= rom.n) return false;
         out.clear();
-        return Inflater(rom.d + at, rom.n - at, out, 0x400000u, false).run() && out.size() >= 64;
+        Inflater inflater(rom.d + at, rom.n - at, out, 0x400000u, false);
+        if (!inflater.run() || out.size() < 64) return false;
+        if (next) *next = at + inflater.consumed() + 8;  // tras el flujo van el CRC y el tamano
+        return true;
     }
 
     // Perfect Dark: 0x1173, tamano en 3 bytes y DEFLATE. Su codigo paginado son bloques seguidos de 4 KiB (una
@@ -1106,9 +1178,10 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const 
             textEnd = k.textEnd;
         }
         if (!textEnd) continue;
-        if (c.format == "RZIP")
+        if (c.format == "RZIP" || c.format == "GZIP")
         {
-            appendRzipData(rom, c.rom, out);
+            if (c.format == "RZIP") appendRzipData(rom, c.rom, out);
+            else appendGzipData(rom, c.rom, out);
             out.resize((out.size() + 15u) & ~static_cast<size_t>(15), 0);
             if (!isCodeRange(c.vram, static_cast<uint64_t>(c.vram) + out.size())) continue;
         }
@@ -1131,6 +1204,42 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const 
     }
 }
 
+// Justo despues del codigo de arranque va, comprimido, el segmento de datos (0x1172 + DEFLATE o 0x1173 + tamano +
+// DEFLATE), que el juego descomprime donde lo habria dejado IPL3. El recompilador busca cada tabla de saltos a la
+// misma distancia de su funcion que en memoria, asi que se copia en esa posicion respecto a cada seccion paginada
+void RomAnalyzer::addPagedData(const uint8_t* data, size_t size)
+{
+    pagedDataVram_ = 0;
+    pagedData_.clear();
+    if (sections_.empty() || sections_.front().vram >= 0x80000000u) return;
+    const Bytes rom{ data, size };
+    const CodeSection primary = sections_.front();
+    const size_t codeEnd = (primary.rom + static_cast<size_t>(primary.textEnd - primary.vram)) & ~static_cast<size_t>(15);
+    for (size_t at = codeEnd; at < codeEnd + 0x100 && at + 8 <= rom.n && pagedData_.empty(); at += 2)
+    {
+        std::vector<uint8_t> out;
+        if (rom.d[at] == 0x11 && rom.d[at + 1] == 0x72)
+        {
+            if (!Inflater(rom.d + at + 2, rom.n - at - 2, out, 0x400000u, false).run()) continue;
+        }
+        else if (rom.d[at] != 0x11 || rom.d[at + 1] != 0x73 || !decompressPaged(rom, at, out)) continue;
+        if (out.size() < 0x1000) continue;
+        pagedData_ = std::move(out);
+        pagedDataVram_ = header_.loadAddress + static_cast<uint32_t>(at - 0x1000);
+    }
+    if (pagedData_.empty()) return;
+    for (size_t i = 0; i < sections_.size(); ++i)
+    {
+        const CodeSection s = sections_[i];
+        if (!isPaged(s.vram) || pagedDataVram_ < s.vram - 0x01100000u) continue;
+        const uint64_t at = static_cast<uint64_t>(s.rom) + static_cast<uint32_t>(pagedDataVram_ - s.vram);
+        if (recompRom_.empty()) recompRom_.assign(data, data + size);
+        if (at < recompRom_.size() || at + pagedData_.size() > 0x04000000ull) continue;
+        recompRom_.resize(static_cast<size_t>(at), 0);
+        recompRom_.insert(recompRom_.end(), pagedData_.begin(), pagedData_.end());
+    }
+}
+
 void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
 {
     const Bytes rom{ data, size };
@@ -1150,7 +1259,7 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
         }))
     {
         for (CodeSection& s : sections_)
-            if (s.vram >= 0x80000400u && s.vram < 0x80100000u) { s.vram -= 0x10000000u; s.textEnd -= 0x10000000u; }
+            if (s.vram >= 0x80000400u && s.vram < 0x80800000u) { s.vram -= 0x10000000u; s.textEnd -= 0x10000000u; }
     }
     else
     {
@@ -1169,6 +1278,8 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
         recompRom_.insert(recompRom_.end(), o.bytes.begin(), o.bytes.end());
         sections_.push_back(std::move(o.section));
     }
+
+    addPagedData(data, size);
 
     detectionLog_.clear();
     auto hex = [](uint32_t v) { std::ostringstream s; s << "0x" << std::hex << std::uppercase << v; return s.str(); };
@@ -1240,6 +1351,8 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
         else if (op == 0u && (insn & 0x3Fu) == 0x08u)
         {
             uint32_t tgt = regs.at(rs);
+            // Con el principal en 0x70000000, entry.s aun salta a la direccion KSEG0 equivalente
+            if (baseVram < 0x80000000u && tgt >= 0x80000000u) tgt -= 0x10000000u;
             if (tgt >= baseVram && tgt < maxVram) { entries.insert(tgt); break; }
         }
     }
@@ -1255,6 +1368,46 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
         {
             uint32_t target = (baseVram & 0xF0000000u) | ((instr & 0x03FFFFFFu) << 2);
             if (target >= baseVram && target < maxVram) entries.insert(target);
+        }
+    }
+
+    // Un bootproc que programa la TLB salta al arranque real (GoldenEye): esa funcion es segura aunque dentro haya
+    // direcciones que parezcan comienzos de otra
+    for (uint32_t at : std::vector<uint32_t>(entries.begin(), entries.end()))
+    {
+        // `entries` solo tiene, por ahora, el bootproc y lo hallado por prologos y llamadas: se mira el primero
+        if (at - baseVram >= 0x100u) break;
+        uint32_t values[32] = {};
+        bool usesTlb = false;
+        for (uint32_t k = 0; k < 64 && at + k * 4 + 4 <= maxVram; ++k)
+        {
+            const uint32_t insn = readInstr(0x1000 + static_cast<size_t>(at + k * 4 - baseVram));
+            const uint32_t op = insn >> 26, rs = (insn >> 21) & 0x1Fu, rt = (insn >> 16) & 0x1Fu;
+            const uint32_t imm = insn & 0xFFFFu;
+            if (insn == 0x42000002u) usesTlb = true;  // tlbwi
+            else if (op == 0x0Fu) values[rt] = imm << 16;
+            else if (op == 0x09u) values[rt] = values[rs] + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(imm)));
+            else if (op == 0x0Du) values[rt] = values[rs] | imm;
+            else if (op == 0u && (insn & 0x3Fu) == 0x08u)
+            {
+                const uint32_t target = (baseVram & 0xF0000000u) | (values[rs] & 0x0FFFFFFFu);
+                if (usesTlb && target > at && target < maxVram)
+                {
+                    // Hasta su retorno, sin dejar que un falso comienzo intermedio la parta
+                    uint32_t end = target, farthest = target;
+                    for (uint32_t cur = target; cur + 4 <= maxVram && cur < target + 0x2000u; cur += 4)
+                    {
+                        const uint32_t w = readInstr(0x1000 + static_cast<size_t>(cur - baseVram));
+                        const uint32_t o = w >> 26;
+                        if ((o >= 0x04 && o <= 0x07) || (o >= 0x14 && o <= 0x17) || o == 0x01)
+                            farthest = (std::max)(farthest, cur + 4 + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu)) * 4));
+                        if (w == 0x03E00008u && cur >= farthest) { end = cur + 8; break; }
+                    }
+                    entries.erase(entries.upper_bound(target), entries.lower_bound(end));
+                    entries.insert(target);
+                }
+                break;
+            }
         }
     }
 
@@ -1383,7 +1536,14 @@ namespace
                 const uint32_t insn = word(cur);
                 if (branchTarget(insn, cur, target)) farthest = (std::max)(farthest, target);
                 const bool jumpsBack = (insn >> 16) == 0x1000u && (insn & 0x8000u) != 0;  // b hacia atras
-                if ((insn == kJrRa || (insn >> 26) == 0x02 || jumpsBack) && cur >= farthest) return cur + 8;
+                bool tailJump = false;  // `lui r; addiu r; jr r`: salto de cola a una direccion fija
+                if ((insn >> 26) == 0 && (insn & 0x3Fu) == 0x08u && insn != kJrRa)
+                {
+                    const uint32_t reg = (insn >> 21) & 0x1Fu;
+                    for (uint32_t back = 4; back <= 12 && cur >= start + back; back += 4)
+                        tailJump = tailJump || (word(cur - back) >> 16) == (0x3C00u | reg);
+                }
+                if ((insn == kJrRa || (insn >> 26) == 0x02 || jumpsBack || tailJump) && cur >= farthest) return cur + 8;
             }
             return 0;
         };
@@ -1462,6 +1622,23 @@ namespace
             return false;
         };
 
+        // Excepcion: codigo del juego que solo consulta contadores o estado del RCP (el hilo planificador de Donkey
+        // Kong 64). Con marco de pila, sin cop0 / cache y sin escribir en ningun registro `lui 0xA4xx`
+        auto onlyReadsHardware = [&](uint32_t from, uint32_t to) {
+            uint32_t bases = 0;  // registros que apuntan al RCP
+            bool framed = false;
+            for (uint32_t a = from; a < to; a += 4)
+            {
+                const uint32_t insn = word(a), op = insn >> 26, rs = (insn >> 21) & 0x1Fu, rt = (insn >> 16) & 0x1Fu;
+                if (op == 0x10 || op == 0x2F) return false;
+                if (a < from + 64 && (insn >> 16) == 0x27BDu && (insn & 0x8000u) != 0) framed = true;
+                if (op == 0x0F) bases = (insn & 0xFF00u) == 0xA400u ? bases | (1u << rt) : bases & ~(1u << rt);
+                else if ((op == 0x09 || op == 0x0D) && (bases & (1u << rs))) bases |= 1u << rt;
+                else if (op >= 0x28 && op <= 0x2E && (bases & (1u << rs))) return false;
+            }
+            return framed;
+        };
+
         std::set<uint32_t> candidates(calls);
         candidates.insert(refs.begin(), refs.end());
         uint32_t lastEnd = lo;
@@ -1474,11 +1651,12 @@ namespace
             const uint32_t end = functionEnd(p);
             // Una de hardware llamada desde fuera de su seccion (o desde un bloque comprimido) debe figurar igualmente: sin su simbolo N64Recomp descarta
             // a quien la llama (la propia funcion tampoco se recompila y el exportador le pone su stub)
-            if (end == 0 || end > hi || (touchesHardware(p, end) && !crossCalls.count(p) && !(ownBytes && range.romStart >= refLimit && called))) continue;
+            if (end == 0 || end > hi || (touchesHardware(p, end) && !crossCalls.count(p) && !(ownBytes && range.romStart >= refLimit && called) &&
+                                         !(!called && onlyReadsHardware(p, end)))) continue;
 
             // Marco de pila al principio: IDO puede adelantar instrucciones (p. ej. `lui`) al `addiu sp, sp, -N`
             bool hasFrame = false;
-            for (uint32_t a = p, t = 0; a < end && a < p + 32 && !hasFrame; a += 4)
+            for (uint32_t a = p, t = 0; a < end && a < p + 64 && !hasFrame; a += 4)
             {
                 const uint32_t insn = word(a), op = insn >> 26;
                 if (branchTarget(insn, a, t) || op == 0x02 || op == 0x03 || (op == 0 && ((insn & 0x3Fu) == 0x08 || (insn & 0x3Fu) == 0x09))) break;
