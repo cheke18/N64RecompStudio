@@ -77,6 +77,12 @@ static void waitWhileBackground() {
     std::unique_lock<std::mutex> lk(g_backgroundMutex);
     g_backgroundCv.wait(lk, [] { return !g_background.load(); });
 }
+// Dentro de los bucles de espera sin llamadas (los anade el exportador): relevo como en n64_trace_func
+extern "C" void n64_spin_yield(void) {
+    if (__builtin_expect(g_background.load(std::memory_order_relaxed), 0)) waitWhileBackground();
+    if (__builtin_expect(gsched::g_preempt.load(std::memory_order_relaxed), 0)) gsched::preemptPoint();
+}
+
 extern "C" void n64_trace_func(uint32_t vram) {  // se llama en cada funcion recompilada: sin barreras de memoria
     // Detiene tambien a los hilos del juego que dan vueltas sin esperar ningun mensaje
     if (__builtin_expect(g_background.load(std::memory_order_relaxed), 0)) waitWhileBackground();
@@ -965,6 +971,15 @@ extern "C" void n64_os_yield_thread(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram; (void)ctx;
     std::unique_lock<std::mutex> lk(g_mqMutex);
     gsched::yield(lk);
+}
+
+// __f_to_ll de libultra (float -> entero de 64 bits en v0:v1): el recompilador no traduce trunc.l.s
+extern "C" void n64_f_to_ll(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    const float f = ctx->f12.fl;
+    const int64_t value = (f > -9.2e18f && f < 9.2e18f) ? (int64_t)f : 0;
+    ctx->r2 = (int32_t)(value >> 32);
+    ctx->r3 = (int32_t)value;
 }
 
 extern "C" void n64_os_get_count(uint8_t* rdram, recomp_context* ctx) {  // registro Count: 46,875 MHz

@@ -277,6 +277,33 @@ namespace
         return fname.rfind("func_", 0) == 0 && suffix != std::string::npos && !libultra.count(fname.substr(suffix));
     }
 
+    // Bucles de espera: vuelven atras releyendo memoria sin escribirla ni llamar a nadie (Donkey Kong 64 espera asi
+    // al retrazo). En la consola la interrupcion desaloja al hilo; aqui el relevo solo se da en una llamada, asi
+    // que se anade una. Devuelve cuantos bucles ha tocado
+    int addSpinYields(std::string& code)
+    {
+        static const std::regex store(R"(// 0x[0-9A-F]{8}: (sb|sh|sw|sd|swl|swr|sdl|sdr|swc1|sdc1|sc|scd) )");
+        static const std::regex load(R"(// 0x[0-9A-F]{8}: (lb|lbu|lh|lhu|lw|lwu|ld) )");
+        int added = 0;
+        for (size_t at = code.find("goto L_"); at != std::string::npos; at = code.find("goto L_", at + 7))
+        {
+            const size_t end = code.find(';', at);
+            if (end == std::string::npos) break;
+            const std::string label = "\n" + code.substr(at + 5, end - at - 5) + ":";
+            const size_t from = at > 4000 ? at - 4000 : 0;  // un bucle de espera es corto
+            const size_t found = code.substr(from, at - from).rfind(label);
+            if (found == std::string::npos) continue;  // salto hacia delante (o bucle largo)
+            const std::string body = code.substr(from + found, at - from - found);
+            if (body.find("RECOMP_FUNC") != std::string::npos || body.find("(rdram, ctx)") != std::string::npos ||
+                !std::regex_search(body, load) || std::regex_search(body, store)) continue;
+            const std::string call = "n64_spin_yield(); ";
+            code.insert(at, call);
+            at += call.size();
+            ++added;
+        }
+        return added;
+    }
+
     // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
     const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom,
                                 const std::set<std::string>& libultra)
@@ -298,6 +325,7 @@ namespace
                                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
             const uint32_t op = insn >> 26, rt = (insn >> 16) & 0x1Fu;
             if (off == start && insn == 0x40024800u) return "n64_os_get_count";           // mfc0 v0, Count
+            if (off == start && insn == 0x46006109u) return "n64_f_to_ll";                // trunc.l.s $f4, $f12 (libgcc)
             if (insn == 0x42000002u) writes = true;                                      // tlbwi
             else if (insn == 0x42000008u) probes = true;                                 // tlbp
             else if ((insn & 0xFFE007FFu) == 0x40800000u)                                // mtc0
@@ -1027,6 +1055,11 @@ copiedCount++;
                         modifiedOs = true;
                     }
                     pos = bodyEnd + 3;
+                }
+                if (const int spins = addSpinYields(fullC))
+                {
+                    modifiedOs = true;
+                    logs.push_back("Bucles de espera con relevo en " + fname + ": " + std::to_string(spins));
                 }
                 if (modifiedOs)
                 {
