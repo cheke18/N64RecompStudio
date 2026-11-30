@@ -1,0 +1,522 @@
+#include "mips_interp.h"
+
+#include <android/log.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <set>
+
+#include "n64_mmio.h"
+
+#define INTERP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
+#define INTERP_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "N64RecompPort", __VA_ARGS__)
+
+extern "C" {
+void n64_trace_func(uint32_t vram);
+void n64_spin_yield(void);
+void n64_os_get_count(uint8_t* rdram, recomp_context* ctx);
+void n64_log_jalr(uint32_t vram, int found);
+extern uint8_t* n64_rdram_base;
+// Lo define func_table.c: 0 si las instrucciones en RDRAM ya no son las de la funcion recompilada en `vram`
+int n64_function_matches(uint32_t vram) __attribute__((weak));
+}
+
+namespace {
+
+constexpr uint32_t kReturn = 0x0000DEA0u;      // direccion de retorno que marca la salida (no es codigo valido)
+constexpr uint32_t kVector = 0x80000180u;      // vector general de excepciones
+constexpr uint32_t kCauseSyscall = 8u << 2;
+constexpr int kMaxExceptionSteps = 96;         // un manejador que atiende `syscall` sale mucho antes
+constexpr size_t kMaxDepth = 48;
+
+// El juego carga codigo en ejecucion: las funciones recompiladas se comprueban contra la RDRAM antes de usarlas
+std::atomic<bool> g_dynamicCode{ false };
+std::atomic<uint64_t> g_executed{ 0 };
+
+struct Frame { uint32_t pc; uint32_t ra; };
+thread_local Frame t_frames[kMaxDepth];
+thread_local size_t t_depth = 0;
+thread_local uint32_t t_pendingTarget = 0;
+thread_local uint32_t t_fcr31 = 0;
+
+inline uint64_t sext32(uint32_t v) { return (uint64_t)(int64_t)(int32_t)v; }
+
+bool logOnce(uint32_t key) {
+    static std::mutex mutex;
+    static std::set<uint32_t> seen;
+    std::lock_guard<std::mutex> lk(mutex);
+    return seen.size() < 96 && seen.insert(key).second;
+}
+
+recomp_func_t* noopFunction() {
+    static recomp_func_t* const noop = get_function(0);
+    return noop;
+}
+
+// Funcion recompilada que corresponde a lo que hay ahora en `vram`, o nullptr
+recomp_func_t* nativeAt(uint32_t vram) {
+    recomp_func_t* fn = get_function((int32_t)vram);
+    if (!fn || fn == noopFunction()) return nullptr;
+    if (n64_function_matches && !n64_function_matches(vram)) return nullptr;
+    return fn;
+}
+
+inline bool fetch(const uint8_t* rdram, uint32_t pc, uint32_t& insn) {
+    // Por debajo de 0x80000000 solo hay codigo si la TLB lo mapea: un puntero sin reubicar no debe ejecutar nada
+    if ((pc & 3u) || (pc < 0x80000000u && n64_tlb_lookup(pc) == 0xFFFFFFFFu)) return false;
+    const uint32_t p = n64_vaddr_to_paddr(pc);
+    if (p >= 0x00800000u) return false;
+    std::memcpy(&insn, rdram + p, 4);
+    return true;
+}
+
+// true si en `vram` hay algo que puede ser el comienzo de una rutina
+bool looksLikeCode(const uint8_t* rdram, uint32_t vram) {
+    if (vram < 0x80000400u && !(vram >= 0x70000400u && vram < 0x7F800000u)) return false;
+    if (vram >= 0x80800000u) return false;
+    uint32_t insn = 0;
+    if (!fetch(rdram, vram, insn) || insn == 0u) return false;
+    const uint32_t op = insn >> 26;
+    return op != 18 && op != 19 && op != 28 && op != 29 && op != 30 && op != 31 && op != 50 && op != 54 && op != 58 && op != 62;
+}
+
+enum class Flow { Next, Jump, Call, Branch, Skip, Syscall, Eret, Bad };
+
+class Cpu {
+public:
+    Cpu(uint8_t* rdramIn, recomp_context* ctxIn) : rdram(rdramIn), ctx(ctxIn), r(&ctxIn->r0), f(&ctxIn->f0) {}
+
+    void run(uint32_t entry) {
+        const uint64_t savedRa = r[31];
+        r[31] = sext32(kReturn);
+        const size_t depth = t_depth;
+        if (depth < kMaxDepth) t_frames[depth] = { entry, (uint32_t)savedRa };
+        ++t_depth;
+
+        const uint32_t entrySp = (uint32_t)r[29];
+        uint32_t pc = entry;
+        uint64_t executed = 0;
+        uint32_t loops = 0;
+        while (pc != kReturn) {
+            uint32_t insn = 0;
+            if (!fetch(rdram, pc, insn)) { fail(pc, 0, "direccion sin codigo"); break; }
+            uint32_t target = 0, link = 0;
+            const Flow flow = step(insn, pc, target, link);
+            r[0] = 0;
+            ++executed;
+            if (flow == Flow::Next) { pc += 4; }
+            else if (flow == Flow::Skip) { pc += 8; }  // rama probable no tomada: se salta el hueco de retardo
+            else if (flow == Flow::Jump || flow == Flow::Call || flow == Flow::Branch) {
+                if (link) r[link] = sext32(pc + 8);
+                uint32_t slot = 0, unusedTarget = 0, unusedLink = 0;
+                if (!fetch(rdram, pc + 4, slot) || step(slot, pc + 4, unusedTarget, unusedLink) != Flow::Next) { fail(pc + 4, slot, "hueco de retardo"); break; }
+                r[0] = 0;
+                ++executed;
+                if (flow == Flow::Branch) {
+                    if (target <= pc && (++loops & 63u) == 0u) n64_spin_yield();
+                    pc = target;
+                    continue;
+                }
+                if (target == kReturn) break;
+                // Entrada a mitad de funcion (salto indirecto desde codigo recompilado): el `ra` que guardo su
+                // principio es el del host, no una direccion a la que seguir. Al deshacerse la pila, se retorna
+                const bool isReturn = flow == Flow::Jump && (insn >> 26) == 0 && ((insn >> 21) & 31u) == 31u;
+                if (isReturn && (uint32_t)r[29] >= entrySp) {
+                    uint32_t probe = 0;
+                    if (target == (uint32_t)savedRa || !fetch(rdram, target, probe)) break;
+                }
+                jumpedFrom = pc;
+                if (target < 0x80000000u && n64_tlb_lookup(target) == 0xFFFFFFFFu) { fail(pc, insn, "salto fuera de la memoria"); break; }
+                if (flow == Flow::Call) {
+                    if (recomp_func_t* fn = nativeAt(target)) {
+                        if (depth < kMaxDepth) t_frames[depth].pc = pc;
+                        fn(rdram, ctx);
+                        // La funcion vuelve a donde diga `ra`: puede haberlo cambiado (el cargador de overlays lo hace)
+                        pc = link == 31 ? (uint32_t)r[31] : pc + 8;
+                    } else {
+                        n64_trace_func(target);
+                        pc = target;
+                    }
+                } else {
+                    // `jr ra` es un retorno dentro del codigo invitado; los demas saltos pueden ir a una funcion nativa
+                    recomp_func_t* fn = isReturn ? nullptr : nativeAt(target);
+                    if (fn) {  // salto de cola: al volver se retorna a quien nos llamo
+                        if (depth < kMaxDepth) t_frames[depth].pc = pc;
+                        fn(rdram, ctx);
+                        pc = (uint32_t)r[31];
+                    } else {
+                        if (target <= pc && (++loops & 63u) == 0u) n64_spin_yield();
+                        pc = target;
+                    }
+                }
+            }
+            else if (flow == Flow::Syscall) {
+                if (!enterException(pc)) { fail(pc, insn, "syscall sin manejador"); break; }
+            }
+            else { fail(pc, insn, "instruccion no soportada"); break; }
+            if (executed >= 0x40000u) { g_executed.fetch_add(executed, std::memory_order_relaxed); executed = 0; n64_spin_yield(); }
+        }
+        g_executed.fetch_add(executed, std::memory_order_relaxed);
+        --t_depth;
+        r[31] = savedRa;
+    }
+
+private:
+    uint8_t* rdram;
+    recomp_context* ctx;
+    uint64_t* r;
+    fpr* f;
+    bool inException = false;
+    uint32_t epc = 0, exceptionStatus = 0;
+    uint32_t jumpedFrom = 0;  // ultimo salto, para el diagnostico
+
+    void fail(uint32_t pc, uint32_t insn, const char* what) {
+        if (logOnce(pc))
+            INTERP_LOGE("Interprete: %s en 0x%08X (0x%08X), salto desde 0x%08X, v0=0x%08X a0=0x%08X t0=0x%08X t3=0x%08X ra=0x%08X", what, pc, insn,
+                        jumpedFrom, (uint32_t)r[2], (uint32_t)r[4], (uint32_t)r[8], (uint32_t)r[11], (uint32_t)r[31]);
+        r[2] = 0;
+    }
+
+    // Ejecuta el vector de excepciones del juego con Cause = syscall y EPC = `pc`; al volver, `pc` es el destino
+    bool enterException(uint32_t& pc) {
+        if (inException) return false;
+        g_dynamicCode.store(true, std::memory_order_relaxed);
+        const uint32_t from = pc;
+        epc = pc;
+        exceptionStatus = ctx->status_reg | 2u;  // EXL
+        inException = true;
+        uint32_t at = kVector;
+        bool done = false;
+        for (int steps = 0; steps < kMaxExceptionSteps && !done; ++steps) {
+            uint32_t insn = 0, target = 0, link = 0;
+            if (!fetch(rdram, at, insn)) break;
+            const Flow flow = step(insn, at, target, link);
+            r[0] = 0;
+            if (flow == Flow::Next) at += 4;
+            else if (flow == Flow::Skip) at += 8;
+            else if (flow == Flow::Jump || flow == Flow::Branch) {
+                uint32_t slot = 0, t = 0, l = 0;
+                if (!fetch(rdram, at + 4, slot) || step(slot, at + 4, t, l) != Flow::Next) break;
+                r[0] = 0;
+                at = target;
+            }
+            else if (flow == Flow::Eret) done = true;
+            else break;
+        }
+        inException = false;
+        if (!done || epc == from) return false;
+        pc = epc;
+        if (logOnce(0x80000000u ^ epc)) INTERP_LOGI("Interprete: syscall en 0x%08X atendido por el juego en 0x%08X", from, epc);
+        return true;
+    }
+
+    uint32_t& single(unsigned i) { return (ctx->mips3_float_mode || !(i & 1u)) ? f[i].u32l : f[i - 1].u32h; }
+    uint64_t& wide(unsigned i) { return f[ctx->mips3_float_mode ? i : (i & ~1u)].u64; }
+    float readS(unsigned i) { float v; std::memcpy(&v, &single(i), 4); return v; }
+    double readD(unsigned i) { double v; std::memcpy(&v, &wide(i), 8); return v; }
+    void writeS(unsigned i, float v) { std::memcpy(&single(i), &v, 4); }
+    void writeD(unsigned i, double v) { std::memcpy(&wide(i), &v, 8); }
+
+    static double roundWith(double v, unsigned mode) {
+        switch (mode & 3u) {
+        case 1: return std::trunc(v);
+        case 2: return std::ceil(v);
+        case 3: return std::floor(v);
+        default: return std::nearbyint(v);
+        }
+    }
+    static uint32_t toWord(double v) { return (v >= -2147483648.0 && v <= 2147483647.0) ? (uint32_t)(int32_t)v : 0x7FFFFFFFu; }
+    static uint64_t toLong(double v) { return (v > -9.2e18 && v < 9.2e18) ? (uint64_t)(int64_t)v : 0x7FFFFFFFFFFFFFFFull; }
+
+    uint64_t load64(uint64_t a) {
+        const uint64_t hi = (uint32_t)n64_mem_read32(rdram, a), lo = (uint32_t)n64_mem_read32(rdram, a + 4);
+        return (hi << 32) | lo;
+    }
+    void store64(uint64_t a, uint64_t v) {
+        n64_mem_write32(rdram, a, (uint32_t)(v >> 32));
+        n64_mem_write32(rdram, a + 4, (uint32_t)v);
+    }
+    // Accesos sin alinear: `left` cubre desde la direccion hasta el final del dato; `right`, desde el principio
+    uint64_t loadPartial(uint64_t a, uint64_t old, unsigned size, bool left) {
+        const unsigned off = (unsigned)a & (size - 1u), n = left ? size - off : off + 1u;
+        uint64_t v = old;
+        for (unsigned i = 0; i < n; ++i) {
+            const unsigned shift = left ? (size - 1u - i) * 8u : i * 8u;
+            const uint64_t byte = (uint8_t)n64_mem_read8(rdram, left ? a + i : a - i);
+            v = (v & ~(0xFFull << shift)) | (byte << shift);
+        }
+        return v;
+    }
+    void storePartial(uint64_t a, uint64_t v, unsigned size, bool left) {
+        const unsigned off = (unsigned)a & (size - 1u), n = left ? size - off : off + 1u;
+        for (unsigned i = 0; i < n; ++i) {
+            const unsigned shift = left ? (size - 1u - i) * 8u : i * 8u;
+            n64_mem_write8(rdram, left ? a + i : a - i, (uint8_t)(v >> shift));
+        }
+    }
+
+    Flow branch(bool taken, bool likely, uint32_t pc, uint32_t insn, uint32_t& target) {
+        if (taken) { target = pc + 4 + ((uint32_t)(int32_t)(int16_t)insn << 2); return Flow::Branch; }
+        if (likely) return Flow::Skip;
+        target = pc + 8;
+        return Flow::Branch;
+    }
+
+    Flow step(uint32_t insn, uint32_t pc, uint32_t& target, uint32_t& link) {
+        const unsigned op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u;
+        const int64_t imm = (int16_t)insn;
+        const uint32_t uimm = insn & 0xFFFFu;
+        const uint64_t addr = r[rs] + (uint64_t)imm;
+        switch (op) {
+        case 0: return special(insn, pc, target, link);
+        case 1: {  // REGIMM
+            const bool negative = (int64_t)r[rs] < 0;
+            const bool taken = (rt & 1u) ? !negative : negative;
+            if (rt >= 0x10 && rt <= 0x13) {  // con enlace
+                r[31] = sext32(pc + 8);
+                const Flow flow = branch(taken, (rt & 2u) != 0, pc, insn, target);
+                return (flow == Flow::Branch && taken) ? Flow::Call : flow;
+            }
+            if (rt <= 3) return branch(taken, (rt & 2u) != 0, pc, insn, target);
+            return (rt >= 8 && rt <= 14) ? Flow::Next : Flow::Bad;  // trampas
+        }
+        case 2: target = ((pc + 4) & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2); return Flow::Jump;
+        case 3: target = ((pc + 4) & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2); link = 31; return Flow::Call;
+        case 4: case 20: return branch(r[rs] == r[rt], op == 20, pc, insn, target);
+        case 5: case 21: return branch(r[rs] != r[rt], op == 21, pc, insn, target);
+        case 6: case 22: return branch((int64_t)r[rs] <= 0, op == 22, pc, insn, target);
+        case 7: case 23: return branch((int64_t)r[rs] > 0, op == 23, pc, insn, target);
+        case 8: case 9: r[rt] = sext32((uint32_t)r[rs] + (uint32_t)imm); break;
+        case 10: r[rt] = (int64_t)r[rs] < imm; break;
+        case 11: r[rt] = r[rs] < (uint64_t)imm; break;
+        case 12: r[rt] = r[rs] & uimm; break;
+        case 13: r[rt] = r[rs] | uimm; break;
+        case 14: r[rt] = r[rs] ^ uimm; break;
+        case 15: r[rt] = sext32(uimm << 16); break;
+        case 16: return cop0(insn);
+        case 17: return cop1(insn, pc, target);
+        case 24: case 25: r[rt] = r[rs] + (uint64_t)imm; break;
+        case 26: r[rt] = loadPartial(addr, r[rt], 8, true); break;
+        case 27: r[rt] = loadPartial(addr, r[rt], 8, false); break;
+        case 32: r[rt] = (uint64_t)(int64_t)(int8_t)n64_mem_read8(rdram, addr); break;
+        case 33: r[rt] = (uint64_t)(int64_t)(int16_t)n64_mem_read16(rdram, addr); break;
+        case 34: r[rt] = sext32((uint32_t)loadPartial(addr, r[rt], 4, true)); break;
+        case 35: r[rt] = sext32((uint32_t)n64_mem_read32(rdram, addr)); break;
+        case 36: r[rt] = (uint8_t)n64_mem_read8(rdram, addr); break;
+        case 37: r[rt] = (uint16_t)n64_mem_read16(rdram, addr); break;
+        case 38: r[rt] = sext32((uint32_t)loadPartial(addr, r[rt], 4, false)); break;
+        case 39: r[rt] = (uint32_t)n64_mem_read32(rdram, addr); break;
+        case 40: n64_mem_write8(rdram, addr, (uint8_t)r[rt]); break;
+        case 41: n64_mem_write16(rdram, addr, (uint16_t)r[rt]); break;
+        case 42: storePartial(addr, r[rt], 4, true); break;
+        case 43: n64_mem_write32(rdram, addr, (uint32_t)r[rt]); break;
+        case 44: storePartial(addr, r[rt], 8, true); break;
+        case 45: storePartial(addr, r[rt], 8, false); break;
+        case 46: storePartial(addr, r[rt], 4, false); break;
+        case 47: break;  // cache
+        case 48: r[rt] = sext32((uint32_t)n64_mem_read32(rdram, addr)); break;  // ll
+        case 49: single(rt) = (uint32_t)n64_mem_read32(rdram, addr); break;
+        case 52: r[rt] = load64(addr); break;  // lld
+        case 53: wide(rt) = load64(addr); break;
+        case 55: r[rt] = load64(addr); break;
+        case 56: n64_mem_write32(rdram, addr, (uint32_t)r[rt]); r[rt] = 1; break;  // sc
+        case 57: n64_mem_write32(rdram, addr, single(rt)); break;
+        case 60: store64(addr, r[rt]); r[rt] = 1; break;  // scd
+        case 61: store64(addr, wide(rt)); break;
+        case 63: store64(addr, r[rt]); break;
+        default: return Flow::Bad;
+        }
+        return Flow::Next;
+    }
+
+    Flow special(uint32_t insn, uint32_t pc, uint32_t& target, uint32_t& link) {
+        (void)pc;
+        const unsigned rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u, rd = (insn >> 11) & 31u, sa = (insn >> 6) & 31u;
+        const uint64_t a = r[rs], b = r[rt];
+        switch (insn & 63u) {
+        case 0: r[rd] = sext32((uint32_t)b << sa); break;
+        case 2: r[rd] = sext32((uint32_t)b >> sa); break;
+        case 3: r[rd] = sext32((uint32_t)((int64_t)b >> sa)); break;
+        case 4: r[rd] = sext32((uint32_t)b << (a & 31u)); break;
+        case 6: r[rd] = sext32((uint32_t)b >> (a & 31u)); break;
+        case 7: r[rd] = sext32((uint32_t)((int64_t)b >> (a & 31u))); break;
+        case 8: target = (uint32_t)a; return Flow::Jump;
+        case 9: target = (uint32_t)a; link = rd; return Flow::Call;
+        case 12: return Flow::Syscall;
+        case 13: do_break(pc); break;
+        case 15: break;  // sync
+        case 16: r[rd] = ctx->hi; break;
+        case 17: ctx->hi = a; break;
+        case 18: r[rd] = ctx->lo; break;
+        case 19: ctx->lo = a; break;
+        case 20: r[rd] = b << (a & 63u); break;
+        case 22: r[rd] = b >> (a & 63u); break;
+        case 23: r[rd] = (uint64_t)((int64_t)b >> (a & 63u)); break;
+        case 24: { const int64_t p = (int64_t)(int32_t)a * (int64_t)(int32_t)b; ctx->lo = sext32((uint32_t)p); ctx->hi = sext32((uint32_t)(p >> 32)); break; }
+        case 25: { const uint64_t p = (uint64_t)(uint32_t)a * (uint32_t)b; ctx->lo = sext32((uint32_t)p); ctx->hi = sext32((uint32_t)(p >> 32)); break; }
+        case 26: {
+            const int32_t n = (int32_t)a, d = (int32_t)b;
+            if (d == 0) { ctx->lo = sext32(n < 0 ? 1u : 0xFFFFFFFFu); ctx->hi = sext32((uint32_t)n); }
+            else if (n == INT32_MIN && d == -1) { ctx->lo = sext32((uint32_t)n); ctx->hi = 0; }
+            else { ctx->lo = sext32((uint32_t)(n / d)); ctx->hi = sext32((uint32_t)(n % d)); }
+            break;
+        }
+        case 27: {
+            const uint32_t n = (uint32_t)a, d = (uint32_t)b;
+            if (d == 0) { ctx->lo = ~0ull; ctx->hi = sext32(n); }
+            else { ctx->lo = sext32(n / d); ctx->hi = sext32(n % d); }
+            break;
+        }
+        case 28: { int64_t low, high; DMULT((int64_t)a, (int64_t)b, &low, &high); ctx->lo = (uint64_t)low; ctx->hi = (uint64_t)high; break; }
+        case 29: { uint64_t low, high; DMULTU(a, b, &low, &high); ctx->lo = low; ctx->hi = high; break; }
+        case 30: {
+            const int64_t n = (int64_t)a, d = (int64_t)b;
+            if (d == 0) { ctx->lo = n < 0 ? 1ull : ~0ull; ctx->hi = a; }
+            else if (n == INT64_MIN && d == -1) { ctx->lo = a; ctx->hi = 0; }
+            else { ctx->lo = (uint64_t)(n / d); ctx->hi = (uint64_t)(n % d); }
+            break;
+        }
+        case 31:
+            if (b == 0) { ctx->lo = ~0ull; ctx->hi = a; }
+            else { ctx->lo = a / b; ctx->hi = a % b; }
+            break;
+        case 32: case 33: r[rd] = sext32((uint32_t)a + (uint32_t)b); break;
+        case 34: case 35: r[rd] = sext32((uint32_t)a - (uint32_t)b); break;
+        case 36: r[rd] = a & b; break;
+        case 37: r[rd] = a | b; break;
+        case 38: r[rd] = a ^ b; break;
+        case 39: r[rd] = ~(a | b); break;
+        case 42: r[rd] = (int64_t)a < (int64_t)b; break;
+        case 43: r[rd] = a < b; break;
+        case 44: case 45: r[rd] = a + b; break;
+        case 46: case 47: r[rd] = a - b; break;
+        case 48: case 49: case 50: case 51: case 52: case 54: break;  // trampas
+        case 56: r[rd] = b << sa; break;
+        case 58: r[rd] = b >> sa; break;
+        case 59: r[rd] = (uint64_t)((int64_t)b >> sa); break;
+        case 60: r[rd] = b << (sa + 32u); break;
+        case 62: r[rd] = b >> (sa + 32u); break;
+        case 63: r[rd] = (uint64_t)((int64_t)b >> (sa + 32u)); break;
+        default: return Flow::Bad;
+        }
+        return Flow::Next;
+    }
+
+    Flow cop0(uint32_t insn) {
+        const unsigned rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u, rd = (insn >> 11) & 31u;
+        if (rs == 0 || rs == 1) {  // mfc0, dmfc0
+            uint32_t value = 0;
+            if (rd == 9) {
+                const uint64_t keep = r[2];
+                n64_os_get_count(rdram, ctx);
+                value = (uint32_t)r[2];
+                r[2] = keep;
+            }
+            else if (rd == 12) value = inException ? exceptionStatus : ctx->status_reg;
+            else if (rd == 13) value = inException ? kCauseSyscall : 0u;
+            else if (rd == 14) value = epc;
+            r[rt] = sext32(value);
+            return Flow::Next;
+        }
+        if (rs == 4 || rs == 5) {  // mtc0, dmtc0
+            if (rd == 12) { if (inException) exceptionStatus = (uint32_t)r[rt]; else ctx->status_reg = (uint32_t)r[rt]; }
+            else if (rd == 14) epc = (uint32_t)r[rt];
+            return Flow::Next;
+        }
+        if (rs == 16 && (insn & 63u) == 24u) {  // eret
+            if (!inException) return Flow::Bad;
+            ctx->status_reg = exceptionStatus & ~2u;
+            return Flow::Eret;
+        }
+        return rs == 16 ? Flow::Next : Flow::Bad;  // tlbr / tlbwi / tlbp: la TLB la gestionan los ganchos
+    }
+
+    Flow cop1(uint32_t insn, uint32_t pc, uint32_t& target) {
+        const unsigned fmt = (insn >> 21) & 31u, ft = (insn >> 16) & 31u, fs = (insn >> 11) & 31u, fd = (insn >> 6) & 31u;
+        switch (fmt) {
+        case 0: r[ft] = sext32(single(fs)); return Flow::Next;
+        case 1: r[ft] = wide(fs); return Flow::Next;
+        case 2: r[ft] = sext32(fs == 31 ? t_fcr31 : 0xB00u); return Flow::Next;
+        case 4: single(fs) = (uint32_t)r[ft]; return Flow::Next;
+        case 5: wide(fs) = r[ft]; return Flow::Next;
+        case 6: if (fs == 31) t_fcr31 = (uint32_t)r[ft]; return Flow::Next;
+        case 8: {
+            const bool condition = (t_fcr31 & (1u << 23)) != 0;
+            return branch((ft & 1u) ? condition : !condition, (ft & 2u) != 0, pc, insn, target);
+        }
+        default: break;
+        }
+        const unsigned fn = insn & 63u;
+        if (fmt == 16 || fmt == 17) {
+            const bool d = fmt == 17;
+            const double a = d ? readD(fs) : (double)readS(fs);
+            const double b = d ? readD(ft) : (double)readS(ft);
+            if (fn >= 48) {  // c.cond
+                const bool unordered = std::isnan(a) || std::isnan(b);
+                const bool result = (unordered && (fn & 1u)) || (!unordered && a == b && (fn & 2u)) || (!unordered && a < b && (fn & 4u));
+                t_fcr31 = result ? t_fcr31 | (1u << 23) : t_fcr31 & ~(1u << 23);
+                return Flow::Next;
+            }
+            switch (fn) {
+            case 0: if (d) writeD(fd, a + b); else writeS(fd, readS(fs) + readS(ft)); break;
+            case 1: if (d) writeD(fd, a - b); else writeS(fd, readS(fs) - readS(ft)); break;
+            case 2: if (d) writeD(fd, a * b); else writeS(fd, readS(fs) * readS(ft)); break;
+            case 3: if (d) writeD(fd, a / b); else writeS(fd, readS(fs) / readS(ft)); break;
+            case 4: if (d) writeD(fd, std::sqrt(a)); else writeS(fd, std::sqrt(readS(fs))); break;
+            case 5: if (d) writeD(fd, std::fabs(a)); else writeS(fd, std::fabs(readS(fs))); break;
+            case 6: if (d) wide(fd) = wide(fs); else single(fd) = single(fs); break;
+            case 7: if (d) writeD(fd, -a); else writeS(fd, -readS(fs)); break;
+            case 8: case 9: case 10: case 11: wide(fd) = toLong(roundWith(a, fn == 8 ? 0u : fn - 8u)); break;
+            case 12: case 13: case 14: case 15: single(fd) = toWord(roundWith(a, fn == 12 ? 0u : fn - 12u)); break;
+            case 32: writeS(fd, (float)a); break;
+            case 33: writeD(fd, a); break;
+            case 36: single(fd) = toWord(roundWith(a, t_fcr31)); break;
+            case 37: wide(fd) = toLong(roundWith(a, t_fcr31)); break;
+            default: return Flow::Bad;
+            }
+            return Flow::Next;
+        }
+        if (fmt == 20 || fmt == 21) {  // desde entero de 32 o 64 bits
+            const double value = fmt == 20 ? (double)(int32_t)single(fs) : (double)(int64_t)wide(fs);
+            if (fn == 32) writeS(fd, fmt == 20 ? (float)(int32_t)single(fs) : (float)(int64_t)wide(fs));
+            else if (fn == 33) writeD(fd, value);
+            else return Flow::Bad;
+            return Flow::Next;
+        }
+        return Flow::Bad;
+    }
+};
+
+void runPending(uint8_t* rdram, recomp_context* ctx) { n64_interp_call(rdram, ctx, t_pendingTarget); }
+
+}  // namespace
+
+extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
+    if (logOnce(vram)) INTERP_LOGI("Interprete: codigo sin recompilar en 0x%08X", vram);
+    n64_trace_func(vram);
+    Cpu(rdram, ctx).run(vram);
+}
+
+// Resultado de LOOKUP_FUNC: la funcion recompilada o, si no la hay para lo que esta en memoria, el interprete.
+// La llamada ocurre justo despues, asi que el destino se pasa por una variable del hilo
+extern "C" recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn) {
+    const bool found = fn && fn != noopFunction() &&
+        (!g_dynamicCode.load(std::memory_order_relaxed) || !n64_function_matches || n64_function_matches(vram));
+    const bool code = !found && looksLikeCode(n64_rdram_base, vram);
+    n64_log_jalr(vram, found || code);
+    if (found) return fn;
+    if (!code) return noopFunction();
+    t_pendingTarget = vram;
+    return runPending;
+}
+
+extern "C" size_t n64_interp_frames(uint64_t* out, size_t max) {
+    size_t n = 0;
+    for (size_t i = 0; i < t_depth && i < kMaxDepth && n < max; ++i)
+        out[n++] = ((uint64_t)t_frames[i].pc << 32) | t_frames[i].ra;
+    return n;
+}
+
+extern "C" uint64_t n64_interp_take_count(void) { return g_executed.exchange(0, std::memory_order_relaxed); }

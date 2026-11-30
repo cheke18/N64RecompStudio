@@ -4,6 +4,8 @@
 #include "menu_overlay.h"
 #include "savestate.h"
 #include "guest_sched.h"
+#include "mips_interp.h"
+#include "rsp_lle.h"
 #include <sys/stat.h>
 #include <ctime>
 #include <cstdio>
@@ -64,6 +66,9 @@ static std::atomic<bool> g_cpuRunning{ false };
 static std::atomic<bool> g_cpuFaulted{ false };
 static std::atomic<uint32_t> g_viOrigin{ 0x00100000u };
 static std::atomic<uint32_t> g_viWidth{ 320u };
+// Formato (bits 0-1 de VI_STATUS: 2 = 16 bits, 3 = 32), ventana visible y escalas: para el cuadro de la CPU
+static std::atomic<uint32_t> g_viStatus{ 2u }, g_viHStart{ 0x006C02ECu }, g_viVStart{ 0x002501FFu };
+static std::atomic<uint32_t> g_viXScale{ 0x200u }, g_viYScale{ 0x400u };
 static std::atomic<uint32_t> g_dmaCount{ 0 };
 static std::atomic<uint32_t> g_mmioOps{ 0 };
 static std::atomic<uint32_t> g_lastMmioRead{ 0 };
@@ -133,9 +138,6 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGBUS, &sa, nullptr);
 
-    recomp_func_t* fn = get_function((int32_t)entry);
-    if (!fn) { LOGE("OSThread id=%u sin funcion en 0x%08X", id, entry); return; }
-
     recomp_context tctx{};
     tctx.r4 = (int32_t)arg;
     tctx.r29 = (sp >= 0x80000400u && sp < 0x80800000u) ? (int64_t)(int32_t)sp : 0xFFFFFFFF807EF000ULL;
@@ -147,7 +149,8 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
     adoptScheduledThread(key);
     if (sigsetjmp(t_jmpBuf, 1) == 0) {
         t_inCpu = 1;
-        fn(g_rdram, &tctx);
+        // El hilo puede empezar en codigo cargado en ejecucion (Resident Evil 2): entonces lo ejecuta el interprete
+        LOOKUP_FUNC(entry)(g_rdram, &tctx);
         t_inCpu = 0;
     } else {
         t_inCpu = 0;
@@ -163,6 +166,8 @@ static bool isCodeAddress(uint32_t a) {
     return (a >= 0x80000450u && a < 0x80800000u) || (a >= 0x70000450u && a < 0x70800000u) || (a >= 0x7F000000u && a < 0x7F800000u);
 }
 
+static std::mutex g_mqMutex;  // colas de mensajes y planificador
+
 extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
     (void)rdram;
     if (!isCodeAddress(entry)) return;
@@ -173,6 +178,11 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
         slot = { id, entry, arg, sp, !gsched::active() };
     }
     if (gsched::active()) {  // corre cuando el juego llame a osStartThread
+        // Crear de nuevo sobre la misma estructura deja atras al hilo anterior: sin esto osStartThread reanudaria
+        // aquel en vez de arrancar la entrada nueva (Resident Evil 2 reutiliza la estructura para sus overlays)
+        const uint32_t key = tAddr & 0x007FFFFFu;
+        std::unique_lock<std::mutex> lk(g_mqMutex);
+        if (key != gsched::currentKey()) gsched::destroy(lk, key);
         LOGI("osCreateThread -> id=%u entry=0x%08X sp=0x%08X", id, entry, sp);
         return;
     }
@@ -185,7 +195,6 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
 }
 
 #include <set>
-static std::mutex g_mqMutex;
 static std::set<uint32_t> g_blockingQueues;   // solo para registrar cada cola una vez
 static std::multiset<uint32_t> g_waitingQueues; // colas con un hilo bloqueado ahora mismo
 
@@ -261,13 +270,35 @@ extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
     }
 }
 
+// Tareas con un microcodigo que no se traduce a alto nivel: graficos sin lista de ordenes (decodificadores de video
+// propios), audio sin lista de ordenes (el motor de Factor 5 de Resident Evil 2) y las de otros tipos (JPEG)
+static bool needsRspEmulation(uint32_t type) {
+    if (type == 1u) return rcp_hle_read_dmem(0xFF0u) == 0u;
+    if (type == 2u) return rcp_hle_read_dmem(0xFF4u) < 0x40u;
+    return type >= 3u && type < 8u;
+}
+
+static void emulateRspTask(uint8_t* rdram) {
+    uint8_t dmem[0x1000];
+    for (uint32_t at = 0; at < 0x1000u; at += 4) {
+        const uint32_t w = rcp_hle_read_dmem(at);
+        dmem[at] = (uint8_t)(w >> 24); dmem[at + 1] = (uint8_t)(w >> 16); dmem[at + 2] = (uint8_t)(w >> 8); dmem[at + 3] = (uint8_t)w;
+    }
+    rsp_lle_run_task(rdram, dmem);
+    for (uint32_t at = 0; at < 0x1000u; at += 4)
+        rcp_hle_write_dmem(at, ((uint32_t)dmem[at] << 24) | ((uint32_t)dmem[at + 1] << 16) | ((uint32_t)dmem[at + 2] << 8) | dmem[at + 3]);
+}
+
 // Ejecuta la tarea cuya cabecera esta en DMEM (0xFC0) y avisa como las interrupciones SP y DP
 static void runRspTask(uint8_t* rdram) {
     const uint32_t type = rcp_hle_read_dmem(0xFC0u);
     const uint32_t count = ++g_spTasks;
-    if (type == 1u) rcp_hle_submit_task(rdram, 0x00800000u);                                            // M_GFXTASK
-    else if (type == 2u) audio_hle_run_task(rdram, rcp_hle_read_dmem(0xFF0u), rcp_hle_read_dmem(0xFF4u));  // M_AUDTASK
-    if (count <= 12 || count % 600 == 0) LOGI("Tarea RSP #%u: tipo=%u datos=0x%08X bytes=%u", count, type, rcp_hle_read_dmem(0xFF0u), rcp_hle_read_dmem(0xFF4u));
+    // La cabecera se anota antes: un microcodigo emulado usa la DMEM y la sobrescribe
+    const uint32_t data = rcp_hle_read_dmem(0xFF0u), bytes = rcp_hle_read_dmem(0xFF4u);
+    if (needsRspEmulation(type)) emulateRspTask(rdram);
+    else if (type == 1u) rcp_hle_submit_task(rdram, 0x00800000u);   // M_GFXTASK
+    else if (type == 2u) audio_hle_run_task(rdram, data, bytes);    // M_AUDTASK
+    if (count <= 12 || count % 600 == 0) LOGI("Tarea RSP #%u: tipo=%u datos=0x%08X bytes=%u", count, type, data, bytes);
     g_miIntr.fetch_or(0x01u);
     postOsEvent(rdram, OS_EVENT_SP);
     if (type == 1u) {
@@ -576,6 +607,34 @@ static bool joybusCommand(int channel, const uint8_t* cmd, int tx, uint8_t* res,
         return true;
     }
     return false;
+}
+
+// Reto del chip CIC-NUS-6105 (orden 0x02 en el ultimo byte): algunos juegos de esa placa lo piden por el PIF y, con
+// una respuesta que no cuadra, dejan de comportarse bien. Algoritmo publico de X-Scale (el que usan los emuladores)
+static bool g_pifChallenged = false;  // la siguiente lectura devuelve la respuesta, sin ejecutar ordenes
+static void pifCicChallenge() {
+    static const uint8_t lut0[16] = { 0x4, 0x7, 0xA, 0x7, 0xE, 0x5, 0xE, 0x1, 0xC, 0xF, 0x8, 0xF, 0x6, 0x3, 0x6, 0x9 };
+    static const uint8_t lut1[16] = { 0x4, 0x1, 0xA, 0x7, 0xE, 0x5, 0xE, 0x1, 0xC, 0x9, 0x8, 0x5, 0x6, 0x3, 0xC, 0x9 };
+    uint8_t challenge[30], response[30];
+    for (int i = 0; i < 15; ++i) { challenge[2 * i] = g_pifRam[48 + i] >> 4; challenge[2 * i + 1] = g_pifRam[48 + i] & 0xF; }
+    uint8_t key = 0xB;
+    const uint8_t* lut = lut0;
+    for (int i = 0; i < 30; ++i) {
+        const uint8_t r = (uint8_t)((key + 5 * challenge[i]) & 0xF);
+        response[i] = r;
+        key = lut[r];
+        const int sign = (r >> 3) & 1, magnitude = (sign ? ~r : r) & 7;
+        int mod = magnitude % 3 == 1 ? sign : 1 - sign;
+        if (lut == lut1 && (r == 0x1 || r == 0x9)) mod = 1;
+        if (lut == lut1 && (r == 0xB || r == 0xE)) mod = 0;
+        lut = mod ? lut1 : lut0;
+    }
+    g_pifRam[46] = g_pifRam[47] = 0;
+    for (int i = 0; i < 15; ++i) g_pifRam[48 + i] = (uint8_t)((response[2 * i] << 4) | response[2 * i + 1]);
+    g_pifRam[63] = 0;
+    g_pifChallenged = true;
+    static int s_logs = 0;
+    if (s_logs < 4) { ++s_logs; LOGI("PIF: reto del CIC respondido"); }
 }
 
 static void pifRunCommands() {
@@ -1022,6 +1081,18 @@ extern "C" void n64_os_stop_thread(uint8_t* rdram, recomp_context* ctx) {  // (O
     gsched::signal();
 }
 
+extern "C" void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx) {  // (OSThread* o NULL)
+    (void)rdram;
+    uint32_t thread = (uint32_t)ctx->r4;
+    if (!thread && gsched::currentKey()) thread = 0x80000000u | gsched::currentKey();
+    if (thread < 0x80000400u || thread >= 0x807FFFE0u || !gsched::active()) return;
+    const uint32_t key = thread & 0x007FFFFFu;
+    std::unique_lock<std::mutex> lk(g_mqMutex);
+    if (key == gsched::currentKey()) savestate::threadEnd();
+    gsched::destroy(lk, key);
+    gsched::signal();
+}
+
 // __osDisableInt / __osRestoreInt: se siguen ejecutando (llevan el registro Status), pero el planificador necesita
 // saberlo: en la consola nadie quita el turno a un hilo con las interrupciones desactivadas. Resident Evil 2 lanza la
 // tarea grafica dentro de una de esas secciones y apunta despues quien espera su final
@@ -1064,11 +1135,11 @@ extern "C" {
     gpr cop0_status_read(recomp_context* ctx) { return ctx ? (gpr)ctx->status_reg : 0; }
     void switch_error(const char* f, uint32_t v, uint32_t j) { LOGE("switch_error %s 0x%08X 0x%08X", f ? f : "?", v, j); }
     void do_break(uint32_t v) { LOGE("do_break 0x%08X", v); }
-    void recomp_syscall_handler(uint8_t* r, recomp_context* c, int32_t v) { (void)r; (void)c; (void)v; }
+    // `syscall` dentro de codigo recompilado: es un salto sin retorno, lo atiende el manejador del juego
+    void recomp_syscall_handler(uint8_t* r, recomp_context* c, int32_t v) { n64_interp_call(r, c, (uint32_t)v); }
 extern "C" void n64_log_jalr(uint32_t vram, int found) {
-    // Llamada indirecta a una direccion sin funcion recompilada (get_function devuelve un no-op): registrar una vez
-    static recomp_func_t* const s_noop = get_function(0);
-    if (get_function((int32_t)vram) == s_noop) {
+    // Llamada indirecta a una direccion sin funcion recompilada ni codigo que interpretar: registrar una vez
+    if (!found) {
         static std::mutex s_mu; static std::set<uint32_t> s_missing; std::lock_guard<std::mutex> lk(s_mu);
         if (s_missing.size() < 64 && s_missing.insert(vram).second) LOGE("LOOKUP sin funcion: 0x%08X (tid=%u)", vram, tl_threadId);
     }
@@ -1214,7 +1285,12 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     if (paddr == 0x04500010u) {  // AI_DACRATE: frecuencia = reloj de video / (valor + 1)
         setAudioRate(videoClock() / ((val & 0x3FFFu) + 1u)); return;
     }
-    if (paddr == 0x04400008u && val > 0 && val <= 640) { g_viWidth = val; return; }
+    if (paddr == 0x04400008u && val > 0 && val <= 640) { g_viWidth = val; rcp_hle_set_vi_width(val); return; }
+    if (paddr == 0x04400000u) { g_viStatus = val; return; }
+    if (paddr == 0x04400024u) { g_viHStart = val; return; }
+    if (paddr == 0x04400028u) { g_viVStart = val; return; }
+    if (paddr == 0x04400030u) { g_viXScale = val; return; }
+    if (paddr == 0x04400034u) { g_viYScale = val; return; }
     if (paddr == 0x04600000u) { g_piDramAddr = val & 0x007FFFFFu; return; }
     if (paddr == 0x04600004u) { g_piCartAddr = val; return; }
     if (paddr == 0x04600008u || paddr == 0x0460000Cu) {  // PI_RD_LEN (RDRAM -> cartucho) / PI_WR_LEN (cartucho -> RDRAM)
@@ -1237,8 +1313,11 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     if ((paddr == 0x04800004u || paddr == 0x04800010u) && g_siDramAddr + 64 <= 0x00800000u) {
         if (paddr == 0x04800010u) {  // SI_PIF_ADDR_WR64B: RDRAM -> PIF
             for (uint32_t i = 0; i < 64; ++i) g_pifRam[i] = g_rdram[(g_siDramAddr + i) ^ 3u];
+            g_pifChallenged = false;
+            if (g_pifRam[63] == 0x02) pifCicChallenge();
         } else {                     // SI_PIF_ADDR_RD64B: ejecutar y devolver PIF -> RDRAM
-            pifRunCommands();
+            if (!g_pifChallenged) pifRunCommands();
+            g_pifChallenged = false;
             for (uint32_t i = 0; i < 64; ++i) g_rdram[(g_siDramAddr + i) ^ 3u] = g_pifRam[i];
         }
         postOsEvent(g_rdram, OS_EVENT_SI);
@@ -1642,28 +1721,30 @@ static void destroyEgl(EglState& e) {
 // Un solo layout (en pixeles) para dibujar (sprites del atlas) y para detectar toques.
 struct TouchButton { uint16_t mask; float cx, cy, r; SpriteId sprite; };
 
+// Tamano de los controles tactiles respecto al diseno original (los centros no cambian)
+constexpr float kPadScale = 0.85f;
 static std::array<TouchButton, 10> padLayout(float w, float h) {
-    const float u = std::min(w, h);
-    const float cX = w - u * 0.22f, cY = h - u * 0.62f, cOff = u * 0.11f, cR = u * 0.055f;  // rombo de botones C
+    const float u = std::min(w, h), k = u * kPadScale;
+    const float cX = w - u * 0.22f, cY = h - u * 0.62f, cOff = k * 0.11f, cR = k * 0.055f;  // rombo de botones C
     return {{
-        { 0x8000, w - u * 0.16f, h - u * 0.20f, u * 0.085f, SPR_A },
-        { 0x4000, w - u * 0.36f, h - u * 0.27f, u * 0.085f, SPR_B },
-        { 0x2000, u * 0.18f,     h - u * 0.47f, u * 0.070f, SPR_Z },          // bajo la cruceta
-        { 0x1000, w * 0.50f,     h - u * 0.10f, u * 0.055f, SPR_STICK_CAP },  // Start: no esta en el atlas (ver drawPad)
-        { 0x0020, u * 0.18f,     u * 0.09f,     u * 0.070f, SPR_L },          // sobre la cruceta
-        { 0x0010, w - u * 0.17f, u * 0.13f,     u * 0.075f, SPR_R },
+        { 0x8000, w - u * 0.16f, h - u * 0.20f, k * 0.085f, SPR_A },
+        { 0x4000, w - u * 0.36f, h - u * 0.27f, k * 0.085f, SPR_B },
+        { 0x2000, u * 0.18f,     h - u * 0.47f, k * 0.070f, SPR_Z },          // bajo la cruceta
+        { 0x1000, w * 0.50f,     h - u * 0.10f, k * 0.055f, SPR_STICK_CAP },  // Start: no esta en el atlas (ver drawPad)
+        { 0x0020, u * 0.18f,     u * 0.09f,     k * 0.070f, SPR_L },          // sobre la cruceta
+        { 0x0010, w - u * 0.17f, u * 0.13f,     k * 0.075f, SPR_R },
         { 0x0008, cX,            cY - cOff,     cR,         SPR_C_UP },
         { 0x0004, cX,            cY + cOff,     cR,         SPR_C_DOWN },
         { 0x0002, cX - cOff,     cY,            cR,         SPR_C_LEFT },
         { 0x0001, cX + cOff,     cY,            cR,         SPR_C_RIGHT },
     }};
 }
-static void stickGeometry(float h, float u, float& cx, float& cy, float& r) { cx = u * 0.24f; cy = h - u * 0.24f; r = u * 0.14f; }
+static void stickGeometry(float h, float u, float& cx, float& cy, float& r) { cx = u * 0.24f; cy = h - u * 0.24f; r = u * 0.14f * kPadScale; }
 
 // Cruceta (D-Pad): `half` = media longitud de cada eje, `arm` = medio ancho del brazo. Cabe en el margen
 // izquierdo (0.38 u en pantallas 20:9) entre L y Z sin tapar la imagen 4:3 ni el stick.
 struct DPadGeometry { float cx, cy, half, arm; };
-static DPadGeometry dpadGeometry(float u) { return { u * 0.18f, u * 0.31f, u * 0.13f, u * 0.045f }; }
+static DPadGeometry dpadGeometry(float u) { return { u * 0.18f, u * 0.31f, u * 0.13f * kPadScale, u * 0.045f * kPadScale }; }
 
 // Bits del D-Pad para un toque (8 direcciones, admite diagonales). `inside`: el toque pertenece a la cruceta.
 static uint16_t dpadBits(const DPadGeometry& d, float x, float y, bool& inside) {
@@ -1782,7 +1863,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     eglQuerySurface(e.display, e.surface, EGL_HEIGHT, &e.height);
     if (e.width <= 0 || e.height <= 0) return;
     const uint64_t t0 = perfNowNs();
-    const uint32_t fbW = 320, fbH = 240;
+    uint32_t fbW = 320, fbH = 240;
     uint32_t orig = g_viOrigin.load() & 0x007FFFFFu;
     // Si el RCP ha entregado un cuadro hace poco, el framebuffer en RDRAM no se ha dibujado (contiene restos):
     // solo se muestra el de la CPU cuando el juego no usa el RCP
@@ -1795,15 +1876,48 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     const bool rcpActive = s_rcpSeenNs != 0 && t0 - s_rcpSeenNs < 1000000000ull;
     s_wasActive = rcpActive;
     bool hasPx = false;
-    if (!rcpActive && orig + fbW * fbH * 2 <= 8 * 1024 * 1024) {
-        const uint8_t* s = g_rdram + orig;
-        for (uint32_t i = 0; i < fbW * fbH; ++i) {
-            uint16_t p = ((uint16_t)s[i * 2] << 8) | s[i * 2 + 1];
-            if (p != 0) hasPx = true;
-            e.rgbaBuffer[i] = 0xFF000000u | ((((p >> 1) & 31) * 255 / 31) << 16) | ((((p >> 6) & 31) * 255 / 31) << 8) | (((p >> 11) & 31) * 255 / 31);
+    // Cuadro pintado por la CPU (videos, pantallas fijas), como lo describe el VI: ancho de linea en memoria, parte
+    // visible (ventana por escala) y 16 o 32 bits. La RDRAM tiene las palabras invertidas: un pixel de 16 bits esta
+    // en su direccion con el bit 1 cambiado. `window` es el trozo de la pantalla de la consola que ocupa
+    float window[4] = { 0.f, 0.f, 1.f, 1.f };
+    if (!rcpActive) {
+        const uint32_t stride = std::min(640u, std::max(160u, g_viWidth.load()));
+        const uint32_t h = g_viHStart.load(), v = g_viVStart.load();
+        const int left = (int)((h >> 16) & 0x3FFu), right = (int)(h & 0x3FFu), top = (int)((v >> 16) & 0x3FFu), bottom = (int)(v & 0x3FFu);
+        uint32_t visible = right > left ? (uint32_t)(right - left) * (g_viXScale.load() & 0xFFFu) / 1024u : 0u;
+        uint32_t lines = bottom > top ? (uint32_t)((bottom - top) / 2) * (g_viYScale.load() & 0xFFFu) / 1024u : 0u;
+        if (visible < 64u || visible > stride) visible = std::min(stride, 640u);
+        if (lines < 32u || lines > 480u) lines = stride * 3u / 4u;
+        // Ventana NTSC completa: 640 puntos desde 108 y 237 lineas (474 medias lineas) desde 37
+        const float wx0 = (left - 108) / 640.f, wx1 = (right - 108) / 640.f, wy0 = (top - 37) / 474.f, wy1 = (bottom - 37) / 474.f;
+        if (wx1 - wx0 > 0.1f && wy1 - wy0 > 0.1f) {
+            window[0] = std::max(0.f, wx0); window[1] = std::max(0.f, wy0); window[2] = std::min(1.f, wx1); window[3] = std::min(1.f, wy1);
+        }
+        const bool wide = (g_viStatus.load() & 3u) == 3u;
+        const uint32_t bytes = wide ? 4u : 2u;
+        const uint32_t base = orig & ~(bytes - 1u);
+        if (base + stride * lines * bytes <= 8u * 1024u * 1024u) {
+            fbW = visible; fbH = lines;
+            if (e.rgbaBuffer.size() < (size_t)fbW * fbH) e.rgbaBuffer.resize((size_t)fbW * fbH);
+            for (uint32_t y = 0; y < fbH; ++y)
+                for (uint32_t x = 0; x < fbW; ++x) {
+                    const uint32_t at = base + (y * stride + x) * bytes;
+                    uint32_t& out = e.rgbaBuffer[y * fbW + x];
+                    if (wide) {
+                        const uint32_t p = *reinterpret_cast<const uint32_t*>(g_rdram + at);
+                        if (p >> 8) hasPx = true;
+                        out = 0xFF000000u | (((p >> 8) & 0xFFu) << 16) | (((p >> 16) & 0xFFu) << 8) | (p >> 24);
+                    } else {
+                        const uint16_t p = *reinterpret_cast<const uint16_t*>(g_rdram + (at ^ 2u));
+                        if (p != 0) hasPx = true;
+                        out = 0xFF000000u | ((((p >> 1) & 31) * 255 / 31) << 16) | ((((p >> 6) & 31) * 255 / 31) << 8) | (((p >> 11) & 31) * 255 / 31);
+                    }
+                }
         }
     }
     if (!rcpActive && !hasPx) {
+        fbW = 320; fbH = 240;
+        window[0] = window[1] = 0.f; window[2] = window[3] = 1.f;
         uint32_t fill = std::min<uint32_t>(240, 20 + g_dmaCount.load() * 12 + ((frameIdx * 4) % 240) / 4);
         for (uint32_t y = 0; y < fbH; ++y)
             for (uint32_t x = 0; x < fbW; ++x)
@@ -1821,7 +1935,9 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     }
     glUseProgram(e.texProg); glBindVertexArray(e.vao); glBindTexture(GL_TEXTURE_2D, e.tex);
     if (!rcpActive) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, e.rgbaBuffer.data());
-    const float q[] = { -sx,-sy,0,1, sx,-sy,1,1, -sx,sy,0,0, sx,sy,1,0 };
+    const float qx0 = -sx + 2.f * sx * window[0], qx1 = -sx + 2.f * sx * window[2];
+    const float qy0 = sy - 2.f * sy * window[3], qy1 = sy - 2.f * sy * window[1];
+    const float q[] = { qx0,qy0,0,1, qx1,qy0,1,1, qx0,qy1,0,0, qx1,qy1,1,0 };
     GLuint vbo = 0; glGenBuffers(1, &vbo); glBindBuffer(GL_ARRAY_BUFFER, vbo); glBufferData(GL_ARRAY_BUFFER, sizeof(q), q, GL_STREAM_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void*)0);
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
@@ -1863,6 +1979,8 @@ static void logPerf() {
          audio.tasks / secs, audio.commands, audio.unknownCommands, audio.framesIn / secs, audio.framesOut / secs,
          (unsigned long long)audio.silentFrames, (unsigned long long)audio.droppedFrames, audio.peak, (unsigned long long)audio.clipped,
          audio.rate, audio.deviceRate);
+    if (const uint64_t interpreted = n64_interp_take_count()) LOGI("PERF interprete: %.2f M instrucciones/s", interpreted / secs / 1e6);
+    if (const uint64_t emulated = rsp_lle_take_count()) LOGI("PERF RSP emulado: %.2f M instrucciones/s", emulated / secs / 1e6);
     std::vector<std::pair<uint64_t, WaitPerf>> waits;
     { std::lock_guard<std::mutex> lk(g_mqMutex); waits.assign(g_waitPerf.begin(), g_waitPerf.end()); g_waitPerf.clear(); }
     std::sort(waits.begin(), waits.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });

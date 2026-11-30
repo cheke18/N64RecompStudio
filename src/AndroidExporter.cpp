@@ -393,7 +393,8 @@ namespace
     }
 
     // Huella de cada funcion para distinguir overlays: FNV-1a de sus instrucciones (de 64 repartidas si es mayor)
-    struct FunctionSignature { uint32_t words = 0, hash = 0; };
+    // `first` y `second`: sus dos primeras instrucciones; `hardware`: toca el coprocesador del sistema o la cache
+    struct FunctionSignature { uint32_t words = 0, hash = 0, first = 0, second = 0; bool hardware = false; };
 
     std::map<std::string, FunctionSignature> readSignatures(const std::filesystem::path& symbols, const std::vector<uint8_t>& rom)
     {
@@ -421,9 +422,80 @@ namespace
                                    (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
                 hash = (hash ^ w) * 16777619u;
             }
-            out[m[1].str()] = { words, hash };
+            auto word = [&rom](size_t at) -> uint32_t {
+                if (at + 4 > rom.size()) return 0;
+                return (static_cast<uint32_t>(rom[at]) << 24) | (static_cast<uint32_t>(rom[at + 1]) << 16) |
+                       (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
+            };
+            bool hardware = false;
+            for (uint32_t i = 0; i < words && !hardware; ++i)
+            {
+                const uint32_t op = word(start + i * 4ull) >> 26;
+                hardware = op == 16u || op == 47u;  // COP0, cache
+            }
+            out[m[1].str()] = { words, hash, word(start), word(start + 4), hardware };
         }
         return out;
+    }
+
+    // Entrada de una tabla de overlays llamados por excepcion (Banjo-Tooie): `syscall` (o el `j` que el juego
+    // escribe encima al cargar el overlay) seguido de la posicion de la funcion en `$t0`. El codigo cambia en
+    // ejecucion, asi que debe leerse de la RDRAM
+    bool isOverlayThunk(const std::string& body)
+    {
+        const size_t first = body.find("// 0x");
+        if (first == std::string::npos) return false;
+        const size_t second = body.find("// 0x", first + 5);
+        if (second == std::string::npos) return false;
+        static const std::regex jump(R"(^(j |syscall))"), offset(R"(^(addi|xori)\s+\$t0, \$zero,)");
+        const std::string a = body.substr(body.find(": ", first) + 2, 40), b = body.substr(body.find(": ", second) + 2, 40);
+        return std::regex_search(a, jump) && std::regex_search(b, offset);
+    }
+
+    // Matematicas de Rare y rutinas en ensamblador: `or $a1, $ra, $zero; jal x; jr $a1`. El recompilador trata ese
+    // `jr` como un salto indirecto; en codigo nativo es un retorno (seguirlo repetiria el resto de quien llamo)
+    int fixReturnThroughRegister(std::string& fullC)
+    {
+        static const std::vector<std::string> names = { "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3",
+            "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra" };
+        static const std::regex move(R"(// 0x[0-9A-F]+: (?:or|addu)\s+\$(\w+), \$ra, \$zero)");
+        int fixed = 0;
+        size_t pos = 0;
+        while ((pos = fullC.find("RECOMP_FUNC void ", pos)) != std::string::npos)
+        {
+            size_t end = fullC.find("\n;}", pos);
+            if (end == std::string::npos) break;
+            std::string body = fullC.substr(pos, end - pos);
+            bool changed = false;
+            std::smatch m;
+            for (auto from = body.cbegin(); std::regex_search(from, body.cend(), m, move); from = m.suffix().first)
+            {
+                const std::string reg = m[1].str();
+                const auto found = std::find(names.begin(), names.end(), reg);
+                if (found == names.end() || reg == "ra" || reg == "zero") continue;
+                // Solo si nada mas escribe ese registro dentro de la funcion
+                const std::regex writes(R"(// (0x[0-9A-F]+): (?!s[wbhd]|b|j|mtc|dmtc)[\w.]+\s+\$)" + reg + ",");
+                std::set<std::string> writers;
+                for (std::sregex_iterator it(body.begin(), body.end(), writes), last; it != last; ++it) writers.insert((*it)[1].str());
+                if (writers.size() > 1) continue;
+                const std::string call = "LOOKUP_FUNC(ctx->r" + std::to_string(found - names.begin()) + ")(rdram, ctx);";
+                const std::regex jumps(R"(: jr\s+\$)" + reg + R"(\b)");
+                std::smatch j;
+                if (!std::regex_search(body, j, jumps)) continue;
+                for (size_t at = body.find(call); at != std::string::npos; at = body.find(call, at))
+                {
+                    const std::string back = "/* retorno por $" + reg + " */;";
+                    // La regex deja de ser valida al cambiar el texto: se recorre de nuevo desde el principio
+                    body.replace(at, call.size(), back);
+                    changed = true;
+                    ++fixed;
+                }
+                break;
+            }
+            if (changed) { fullC.replace(pos, end - pos, body); end = pos + body.size(); }
+            pos = end + 3;
+        }
+        return fixed;
     }
 
     // libultra compilada con GCC (Resident Evil 2 y otros): toca los mismos campos de OSThread, OSMesgQueue y OSTimer
@@ -991,6 +1063,15 @@ copiedCount++;
                     if (bodyStart == std::string::npos || bodyEnd == std::string::npos) break;
                     // Bloques comprimidos (func_XXXXXXXX_cN) sin libultra: son codigo del juego, sin ganchos
                     const size_t nameEnd = fullC.find('(', pos + 17);
+                    if (isOverlayThunk(fullC.substr(bodyStart, bodyEnd - bodyStart)) &&
+                        fullC.compare(bodyStart + 1, 22, "\n    n64_interp_call(r") != 0)
+                    {
+                        const std::string hook = "\n    n64_interp_call(rdram, ctx, 0x" + fullC.substr(pos + 22, 8) + "u); return;";
+                        fullC.insert(bodyStart + 1, hook);
+                        modifiedOs = true;
+                        pos = bodyEnd + hook.size() + 3;
+                        continue;
+                    }
                     if (nameEnd < bodyStart && isGameBlockFunction(fullC.substr(pos + 17, nameEnd - pos - 17), osBlocks))
                     { pos = bodyEnd + 3; continue; }
                     std::string body = fullC.substr(bodyStart, bodyEnd - bodyStart);
@@ -1140,6 +1221,19 @@ copiedCount++;
                                  has(R"(sh\s+\$t\d, 0x10\(\$t\d\))") && has(R"(lw\s+\$t\d, 0x[0-9A-F]+\(\$t\d\))") &&
                                  !has(R"(\$a0, 0x\w+\(\$sp\))") && has(R"(jal[\s\S]*jal[\s\S]*jal)"))
                             threadHook = "n64_os_yield_thread";
+                        // osStopThread / osDestroyThread (IDO): sacan el hilo de las colas de libultra, que aqui no se
+                        // mantienen; la funcion original recorreria una lista sin fin (Banjo-Tooie)
+                        else if (lines >= 25 && lines <= 100 && has(R"(sw\s+\$a0, 0x(28|38)\(\$sp\))") &&
+                                 !has(R"(sw\s+\$a1, 0x(2C|3C)\(\$sp\))") && has(R"(lhu\s+\$\w+, 0x10\(\$)") &&
+                                 !has(R"(slt\s+\$)") && !has("break ") && has(R"(jal[\s\S]*jal[\s\S]*jal)"))
+                        {
+                            if (has(R"(sh\s+\$\w+, 0x10\(\$)") && has(R"(addiu\s+\$at, \$zero, 0x2\n)") &&
+                                has(R"(addiu\s+\$at, \$zero, 0x4\n)") && has(R"(addiu\s+\$at, \$zero, 0x8\n)"))
+                                threadHook = "n64_os_stop_thread";
+                            else if (!has(R"(sh\s+\$\w+, 0x10\(\$)") && has(R"(addiu\s+\$at, \$zero, -0x1\n)") &&
+                                     has(R"(addiu\s+\$at, \$zero, 0x1\n)") && has(R"(lw\s+\$\w+, 0xC\(\$)"))
+                                threadHook = "n64_os_destroy_thread";
+                        }
                         if (threadHook && body.find(threadHook) == std::string::npos)
                         {
                             const std::string hook = std::string("\n    ") + threadHook + "(rdram, ctx); return;";
@@ -1209,6 +1303,11 @@ copiedCount++;
                     pos = bodyEnd + 3;
                 }
                 if (separateJumpTableDeclarations(fullC)) modifiedOs = true;
+                if (const int returns = fixReturnThroughRegister(fullC))
+                {
+                    modifiedOs = true;
+                    logs.push_back("Retornos por registro en " + fname + ": " + std::to_string(returns));
+                }
                 if (const int odd = fixOddFloatRegisters(fullC))
                 {
                     modifiedOs = true;
@@ -1259,12 +1358,34 @@ copiedCount++;
         if (!std::filesystem::exists(romImage, ec)) romImage = std::filesystem::path(recompOutputDir) / "normalized.z64";
         std::ifstream romIn(romImage, std::ios::binary);
         const std::vector<uint8_t> romBytes((std::istreambuf_iterator<char>(romIn)), std::istreambuf_iterator<char>());
-        // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones de hardware reconocidas
+        const std::map<std::string, FunctionSignature> stubSignatures = readSignatures(
+            std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes);
+        // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones de hardware reconocidas y las entradas de tablas
+        // de overlays como las de Banjo-Tooie (`syscall`, o el `j` ya escrito encima), que atiende el interprete
         auto stubBody = [&](const std::string& fname) -> std::string {
+            const auto signature = stubSignatures.find(fname);
+            if (signature != stubSignatures.end() && fname.size() >= 13 && fname.rfind("func_", 0) == 0 &&
+                ((signature->second.first & 0xFC00003Fu) == 0x0000000Cu ||
+                 ((signature->second.first >> 26) == 2u && ((signature->second.second >> 16) == 0x2008u ||
+                                                            (signature->second.second >> 16) == 0x3808u))))
+            {
+                char call[64];
+                std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8su); }", fname.c_str() + 5);
+                return call;
+            }
             if (const char* hook = hardwareHookFor(fname, romSections, romBytes, osBlocks))
             {
                 logs.push_back("Hardware HLE: " + fname + " -> " + hook);
                 return std::string("{ ") + hook + "(rdram, ctx); }";
+            }
+            // Codigo que el recompilador no supo traducir: se interpreta, salvo las rutinas de hardware (coprocesador
+            // del sistema o cache), que en este runtime no tienen nada que hacer
+            if (signature != stubSignatures.end() && !signature->second.hardware && signature->second.first != 0 &&
+                fname.size() >= 13 && fname.rfind("func_", 0) == 0)
+            {
+                char call[64];
+                std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8su); }", fname.c_str() + 5);
+                return call;
             }
             return "{ (void)rdram; ctx->r2 = 0; }";
         };
@@ -1431,6 +1552,33 @@ copiedCount++;
                 tblOut << "    if (target >= 0x80000000u && target < 0x80800000u) return get_function((int32_t)(target - 0x10000000u));\n";
             tblOut << "    return " << notFound << ";\n";
             tblOut << "}\n";
+            // Interprete de respaldo: con codigo cargado en ejecucion, una direccion de la tabla puede contener ya otra cosa
+            if (shared.empty() && relocatable.empty()) tblOut << "extern uint8_t* n64_rdram_base;\n";
+            tblOut << "\ntypedef struct { uint32_t words, signature; } FuncCheck;\n";
+            tblOut << "static const FuncCheck kFuncChecks[] = {\n";
+            for (size_t i = 0; i < entries.size();)
+            {
+                size_t end = i + 1;
+                while (end < entries.size() && entries[end].first == entries[i].first) ++end;
+                const auto found = signatures.find(entries[i].second);
+                const FunctionSignature s = end - i == 1 && found != signatures.end() ? found->second : FunctionSignature{};
+                tblOut << "    { 0x" << std::hex << s.words << "u, 0x" << s.hash << "u },\n";
+                i = end;
+            }
+            tblOut << "};\n";
+            tblOut << "int n64_function_matches(uint32_t vram) {\n"
+                      "    if (vram < 0x80000000u) return 1;\n"
+                      "    size_t lo = 0, hi = sizeof(kFuncTable) / sizeof(kFuncTable[0]);\n"
+                      "    while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (kFuncTable[mid].vram < vram) lo = mid + 1; else hi = mid; }\n"
+                      "    if (lo >= sizeof(kFuncTable) / sizeof(kFuncTable[0]) || kFuncTable[lo].vram != vram || !kFuncTable[lo].fn) return 1;\n"
+                      "    const FuncCheck* c = &kFuncChecks[lo];\n"
+                      "    if (!c->words || (vram & 0x007FFFFFu) + c->words * 4u > 0x00800000u) return 1;\n"
+                      "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + (vram & 0x007FFFFFu));\n"
+                      "    const uint32_t samples = c->words < 64u ? c->words : 64u;\n"
+                      "    uint32_t hash = 2166136261u;\n"
+                      "    for (uint32_t s = 0; s < samples; ++s) hash = (hash ^ code[(uint64_t)c->words * s / samples]) * 16777619u;\n"
+                      "    return hash == c->signature;\n"
+                      "}\n";
             logs.push_back("Tabla de funciones VRAM generada: " + std::to_string(entries.size()) + " entradas.");
         }
     }

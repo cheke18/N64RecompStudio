@@ -19,6 +19,8 @@ uint32_t rcp_hle_color_image(void);  // framebuffer en el que dibujo la ultima t
 void rcp_hle_gl_lost(void);
 // Memoria baja: la siguiente tarea grafica reduce la cache de texturas
 void rcp_hle_trim_textures(void);
+// Ancho de linea del VI: distingue las imagenes que se muestran de las que el juego usa como memoria
+void rcp_hle_set_vi_width(uint32_t width);
 // 0 = imagen 4:3 centrada; 1 = estirada a toda la pantalla
 void rcp_hle_set_stretch(int stretch);
 // Espera hasta `timeoutMs` a un cuadro distinto de `lastSeq`; devuelve el numero del ultimo entregado

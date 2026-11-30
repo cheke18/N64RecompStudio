@@ -134,6 +134,16 @@ void stop(std::unique_lock<std::mutex>& lk, uint32_t key) {
     acquire(lk);
 }
 
+void destroy(std::unique_lock<std::mutex>& lk, uint32_t key) {
+    Thread* t = find(key);
+    if (!t) return;
+    t->dead = true;  // un osCreateThread posterior con la misma estructura crea un hilo nuevo
+    if (t != t_self) return;
+    release(t);
+    schedule();
+    while (true) t->cv.wait(lk);  // el hilo se destruye a si mismo: no vuelve nunca
+}
+
 void exit() {
     if (!t_self) return;
     t_self->dead = true;

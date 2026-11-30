@@ -24,6 +24,8 @@ constexpr float kPanelW = 900.f, kRefH = 1080.f;
 constexpr float kEdgeZone = 42.f, kHandleHalf = 105.f, kHandleW = 40.f;
 constexpr float kSwipeToOpen = 90.f;
 constexpr int kVisibleOpacity = 20;  // por debajo no se recuerda como opacidad a restaurar
+// Version de los controles de fabrica: al cambiarla, los ajustes guardados toman la opacidad nueva
+constexpr int kPadDefaults = 2;
 
 enum Item { NONE = -1, CLOSE, OPACITY, TOGGLE_PAD, SLOT1, SLOT2, SLOT3, SAVE, LOAD, ASPECT, FRAME_RATE, VOLUME, RESUME, RESET, ITEM_COUNT };
 struct Box { float x, y, w, h; };
@@ -51,7 +53,7 @@ const PieceDef kPieces[PIECE_COUNT] = {
 // ---- Estado ----------------------------------------------------------------------------------
 android_app* g_app = nullptr;
 MenuSettings g_set;
-int g_lastOpacity = 100;
+int g_lastOpacity = kDefaultPadOpacity;
 int g_gameFps = 60;
 bool g_fpsAdjustable = false;
 std::string g_status, g_slotInfo[kMenuSlots];
@@ -74,7 +76,7 @@ int shownFps() { return g_set.fpsLimit ? g_set.fpsLimit : g_gameFps; }
 void saveSettings() {
     if (!g_settingsUnsaved || g_cfgPath.empty()) return;
     if (FILE* f = std::fopen(g_cfgPath.c_str(), "w")) {
-        std::fprintf(f, "%d %d %d %d %d\n", g_set.padOpacity, g_set.volume, g_set.fullScreen ? 1 : 0, g_set.slot, g_set.fpsLimit);
+        std::fprintf(f, "%d %d %d %d %d %d\n", g_set.padOpacity, g_set.volume, g_set.fullScreen ? 1 : 0, g_set.slot, g_set.fpsLimit, kPadDefaults);
         std::fclose(f);
         g_settingsUnsaved = false;
     }
@@ -83,8 +85,10 @@ void saveSettings() {
 void loadSettings() {
     FILE* f = std::fopen(g_cfgPath.c_str(), "r");
     if (!f) return;
-    int opacity = 100, volume = 100, full = 0, slot = 0, fps = 0;  // el limite de FPS falta en archivos anteriores
-    if (std::fscanf(f, "%d %d %d %d %d", &opacity, &volume, &full, &slot, &fps) >= 4) {
+    // El limite de FPS y la version de los controles faltan en archivos anteriores
+    int opacity = kDefaultPadOpacity, volume = 100, full = 0, slot = 0, fps = 0, padDefaults = 0;
+    if (std::fscanf(f, "%d %d %d %d %d %d", &opacity, &volume, &full, &slot, &fps, &padDefaults) >= 4) {
+        if (padDefaults != kPadDefaults) opacity = kDefaultPadOpacity;
         g_set.fpsLimit = fps == 30 || fps == 60 ? fps : 0;
         g_set.padOpacity = std::clamp(opacity, 0, 100); g_set.volume = std::clamp(volume, 0, 100);
         g_set.fullScreen = full != 0; g_set.slot = std::clamp(slot, 0, kMenuSlots - 1);

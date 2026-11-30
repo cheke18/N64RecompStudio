@@ -1,4 +1,5 @@
 #include "savestate.h"
+#include "mips_interp.h"
 #include "n64_mmio.h"
 
 #include <android/log.h>
@@ -125,7 +126,13 @@ void waitEnter(uint32_t queue, uint32_t msgOut, bool paused) {
     if (!t) return;
     t->blocked = t->everBlocked = true;
     t->queue = queue; t->msgOut = msgOut;
-    if (paused && t->frames.empty()) _Unwind_Backtrace(addFrame, &t->frames);
+    if (paused && t->frames.empty()) {
+        _Unwind_Backtrace(addFrame, &t->frames);
+        // El interprete guarda su posicion en variables del host: un estado solo vale si coincide
+        uint64_t guest[48];
+        const size_t count = n64_interp_frames(guest, 48);
+        t->frames.insert(t->frames.end(), guest, guest + count);
+    }
 }
 
 void waitLeave() {

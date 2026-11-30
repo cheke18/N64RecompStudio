@@ -173,6 +173,8 @@ extern "C" uint32_t rcp_hle_read_dmem(uint32_t offset) {
 extern "C" uint32_t rcp_hle_get_draw_calls(void) { return g_drawCalls.load(); }
 extern "C" uint32_t rcp_hle_color_image(void) { return g_colorImg; }  // la llama el hilo que acaba de analizar la tarea
 static std::atomic<bool> g_stretch{ false };
+static std::atomic<uint32_t> g_screenWidth{ 320u };
+extern "C" void rcp_hle_set_vi_width(uint32_t width) { g_screenWidth.store(width); }
 extern "C" void rcp_hle_set_stretch(int stretch) { g_stretch.store(stretch != 0); }
 extern "C" void rcp_hle_gl_lost(void) { g_glLost.store(true); }
 extern "C" void rcp_hle_trim_textures(void) { g_trimRequested.store(true); }
@@ -358,6 +360,22 @@ static void loadTlut(const uint8_t* r, uint32_t w0, uint32_t w1) {
     const uint32_t src = g_timgAddr + (ult * g_timgWidth + uls) * 2u;
     uint32_t count = ((w1>>14)&0x3FFu) + 1u, base = (t.tmem >= 256u) ? t.tmem - 256u : 0u;
     for (uint32_t i = 0; !(i >= count) && !(i >= 256u); ++i) g_tlut[(base + i) & 255u] = rdBE16U(r, src + i * 2u);
+    g_texDirty = true;
+}
+
+// S2DEX G_OBJ_LOADTXTR: una paleta o un bloque de textura descritos por un uObjTxtr en la RDRAM. Sin la paleta,
+// los fondos CI8 de Resident Evil 2 salian negros
+static void loadObjectTexture(const uint8_t* r, uint32_t at) {
+    if (at == 0 || at + 24u > 0x00800000u) return;
+    const uint32_t type = rdBE32(r, at), image = resolveAddr(rdBE32(r, at + 4));
+    const uint32_t tmem = rdBE16U(r, at + 8), size = rdBE16U(r, at + 10);
+    if (type == 0x00000030u) {  // paleta: posicion en palabras de TMEM (256..511) y numero de colores menos uno
+        const uint32_t base = tmem >= 256u ? tmem - 256u : 0u;
+        for (uint32_t i = 0; i <= size && i < 256u && image + i * 2u + 2u <= 0x00800000u; ++i)
+            g_tlut[(base + i) & 255u] = rdBE16U(r, image + i * 2u);
+    } else if (type == 0x00001033u) {  // bloque: tamano en palabras de 64 bits menos uno
+        tmemCopy(r, image, (tmem & 511u) * 8u, std::min<uint32_t>((size + 1u) * 8u, 4096u));
+    }
     g_texDirty = true;
 }
 
@@ -687,6 +705,24 @@ static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool co
     const int width = (int)imageW, height = (int)imageH;
     if (fmt > 4 || siz > 2 || width < 1 || width > 1024 || height < 1 || height > 1024 || !(scaleX > 0.f) || !(scaleY > 0.f)) return;
     const uint32_t rowBytes = (((uint32_t)width << siz) + 1u) >> 1, stride = (rowBytes + 7u) & ~7u;
+    // Copia a una imagen que no es de pantalla (otro ancho): el juego usa el RDP para mover datos en memoria
+    // (Resident Evil 2 con sus videos), asi que se hace en la RDRAM y no se dibuja
+    const uint32_t screen = g_screenWidth.load();
+    if (copy && siz == 2 && g_colorWidth && g_colorWidth != screen && g_colorWidth * 2u != screen && g_colorWidth != 320u && g_colorWidth != 640u) {
+        uint8_t* ram = const_cast<uint8_t*>(r);
+        const int columns = std::min((int)frameW, (int)g_colorWidth - (int)frameX);
+        for (int y = 0; y < (int)frameH && frameX >= 0.f && frameY >= 0.f; ++y) {
+            const uint32_t from = image + ((uint32_t)((int)imageY + y) % (uint32_t)height) * rowBytes;
+            const uint32_t to = g_colorImg + ((uint32_t)((int)frameY + y) * g_colorWidth + (uint32_t)frameX) * 2u;
+            if (to + g_colorWidth * 2u > 0x00800000u) break;
+            for (int x = 0; x < columns; ++x) {
+                const uint32_t a = from + (uint32_t)(((int)imageX + x) % width) * 2u, b = to + (uint32_t)x * 2u;
+                if (a + 2u > 0x00800000u) break;
+                *reinterpret_cast<uint16_t*>(ram + (b ^ 2u)) = *reinterpret_cast<const uint16_t*>(ram + (a ^ 2u));
+            }
+        }
+        return;
+    }
     const int rows = (int)((fmt == 2 ? 2048u : 4096u) / stride);
     if (rows < 1 || image == 0 || image + (uint64_t)rowBytes * height > 0x00800000u) return;
     const TileDesc saved = g_tiles[7];
@@ -729,8 +765,8 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     g_s2dex = name.find("S2DEX") != std::string::npos;
     const bool v2 = name.find("fifo 2") != std::string::npos || name.find("xbus 2") != std::string::npos ||
                     name.find("F3DEX2") != std::string::npos || name.find("F3DZEX") != std::string::npos;
-    static std::string s_last;
-    if (name != s_last) { s_last = name; RCP_LOGI("RCP microcodigo: %s -> %s", name.c_str(), v2 ? "F3DEX2" : "F3DEX"); }
+    static std::vector<std::string> s_seen;
+    if (std::find(s_seen.begin(), s_seen.end(), name) == s_seen.end()) { s_seen.push_back(name); RCP_LOGI("RCP microcodigo: %s -> %s", name.c_str(), v2 ? "F3DEX2" : "F3DEX"); }
     return v2 ? UCODE_F3DEX2 : UCODE_F3DEX;
 }
 
@@ -757,8 +793,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
             const Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
             f2 = next == UCODE_F3DEX2; ex = next == UCODE_F3DEX; g_f3dex2 = f2;
-        } else if (f2 && g_s2dex && op >= 0x01u && op <= 0x0Bu) {  // objetos 2D: de momento solo los fondos
+        } else if (f2 && g_s2dex && op >= 0x01u && op <= 0x0Bu) {  // objetos 2D: fondos y carga de paletas
             if (op == 0x09u || op == 0x0Au) drawBackground(frame, rdram, resolveAddr(w1), op == 0x0Au);
+            else if (op == 0x05u) loadObjectTexture(rdram, resolveAddr(w1));
         } else if (f2) {
             if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; continue; } break; }
             else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) stk[sp++]=pc; pc=t; }

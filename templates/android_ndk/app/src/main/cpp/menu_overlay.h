@@ -7,8 +7,10 @@
 enum class MenuAction { None, Opened, Closed, SettingsChanged, SaveState, LoadState, Reset };
 enum class MenuKey { Up, Down, Left, Right, Select, Back };
 
+constexpr int kDefaultPadOpacity = 35;  // opacidad de fabrica de los controles tactiles
+
 struct MenuSettings {
-    int padOpacity = 100;     // controles tactiles, 0..100 (0 = ocultos y sin responder)
+    int padOpacity = kDefaultPadOpacity;  // controles tactiles, 0..100 (0 = ocultos y sin responder)
     int volume = 100;         // 0..100
     bool fullScreen = false;  // false = 4:3
     int slot = 0;             // ranura de estado elegida, 0..2

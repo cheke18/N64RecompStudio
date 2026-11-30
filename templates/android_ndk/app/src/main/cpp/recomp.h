@@ -472,14 +472,16 @@ void n64_os_probe_tlb(uint8_t* rdram, recomp_context* ctx);
 void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx);
 void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx);
 void n64_os_stop_thread(uint8_t* rdram, recomp_context* ctx);
+void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx);
 void n64_os_jam_mesg(uint8_t* rdram, recomp_context* ctx);
 void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx);
 void n64_on_os_restore_int(uint8_t* rdram, recomp_context* ctx);
 void n64_log_jalr(uint32_t vram, int found);
+// Interprete de respaldo (mips_interp.cpp): codigo cargado en ejecucion sin funcion recompilada
+recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn);
+void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram);
 static inline recomp_func_t* n64_lookup_safe(int32_t vram) {
-    recomp_func_t* fn = get_function(vram);
-    n64_log_jalr((uint32_t)vram, fn != 0);
-    return fn ? fn : n64_missing_func_stub;
+    return n64_resolve_lookup((uint32_t)vram, get_function(vram));
 }
 #define LOOKUP_FUNC(val) n64_lookup_safe((int32_t)(val))
 
