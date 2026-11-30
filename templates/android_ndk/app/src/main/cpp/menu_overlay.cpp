@@ -25,16 +25,17 @@ constexpr float kEdgeZone = 42.f, kHandleHalf = 105.f, kHandleW = 40.f;
 constexpr float kSwipeToOpen = 90.f;
 constexpr int kVisibleOpacity = 20;  // por debajo no se recuerda como opacidad a restaurar
 
-enum Item { NONE = -1, CLOSE, OPACITY, TOGGLE_PAD, SLOT1, SLOT2, SLOT3, SAVE, LOAD, ASPECT, VOLUME, RESUME, RESET, ITEM_COUNT };
+enum Item { NONE = -1, CLOSE, OPACITY, TOGGLE_PAD, SLOT1, SLOT2, SLOT3, SAVE, LOAD, ASPECT, FRAME_RATE, VOLUME, RESUME, RESET, ITEM_COUNT };
 struct Box { float x, y, w, h; };
 const Box kBoxes[ITEM_COUNT] = {
     { 776, 30, 76, 76 },                                                // cerrar
     { 48, 196, 492, 76 }, { 660, 196, 192, 76 },                        // opacidad, mostrar / ocultar
     { 48, 356, 257, 76 }, { 321.5f, 356, 257, 76 }, { 595, 356, 257, 76 },  // ranuras
     { 48, 448, 394, 76 }, { 458, 448, 394, 76 },                        // guardar, cargar
-    { 560, 662, 292, 76 },                                              // relacion de aspecto
-    { 116, 764, 604, 76 },                                              // volumen
-    { 48, 910, 394, 86 }, { 458, 910, 394, 86 },                        // reanudar, reiniciar
+    { 560, 652, 292, 72 },                                              // relacion de aspecto
+    { 560, 736, 292, 72 },                                              // limite de FPS
+    { 116, 822, 604, 72 },                                              // volumen
+    { 48, 924, 394, 86 }, { 458, 924, 394, 86 },                        // reanudar, reiniciar
 };
 
 // ---- Piezas del atlas (rectangulo en menu_atlas.jpg, 864 x 1152) ---------------------------
@@ -51,6 +52,8 @@ const PieceDef kPieces[PIECE_COUNT] = {
 android_app* g_app = nullptr;
 MenuSettings g_set;
 int g_lastOpacity = 100;
+int g_gameFps = 60;
+bool g_fpsAdjustable = false;
 std::string g_status, g_slotInfo[kMenuSlots];
 bool g_open = false, g_dirty = true, g_settingsUnsaved = false, g_padFocus = false;
 float g_progress = 0.f;  // 0 cerrado, 1 abierto
@@ -66,10 +69,12 @@ uint64_t nowNs() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+int shownFps() { return g_set.fpsLimit ? g_set.fpsLimit : g_gameFps; }
+
 void saveSettings() {
     if (!g_settingsUnsaved || g_cfgPath.empty()) return;
     if (FILE* f = std::fopen(g_cfgPath.c_str(), "w")) {
-        std::fprintf(f, "%d %d %d %d\n", g_set.padOpacity, g_set.volume, g_set.fullScreen ? 1 : 0, g_set.slot);
+        std::fprintf(f, "%d %d %d %d %d\n", g_set.padOpacity, g_set.volume, g_set.fullScreen ? 1 : 0, g_set.slot, g_set.fpsLimit);
         std::fclose(f);
         g_settingsUnsaved = false;
     }
@@ -78,8 +83,9 @@ void saveSettings() {
 void loadSettings() {
     FILE* f = std::fopen(g_cfgPath.c_str(), "r");
     if (!f) return;
-    int opacity = 100, volume = 100, full = 0, slot = 0;
-    if (std::fscanf(f, "%d %d %d %d", &opacity, &volume, &full, &slot) == 4) {
+    int opacity = 100, volume = 100, full = 0, slot = 0, fps = 0;  // el limite de FPS falta en archivos anteriores
+    if (std::fscanf(f, "%d %d %d %d %d", &opacity, &volume, &full, &slot, &fps) >= 4) {
+        g_set.fpsLimit = fps == 30 || fps == 60 ? fps : 0;
         g_set.padOpacity = std::clamp(opacity, 0, 100); g_set.volume = std::clamp(volume, 0, 100);
         g_set.fullScreen = full != 0; g_set.slot = std::clamp(slot, 0, kMenuSlots - 1);
         if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
@@ -302,11 +308,14 @@ void composePanel(Painter& p, float height) {
 
     p.icon(I_SCREEN, 72.f, 622.f, 42.f);
     p.text("Pantalla y audio", 112.f, 633.f, 32.f, kGrey, j.alignLeft, true);
-    p.text("Relación de aspecto", 48.f, 711.f, 32.f, kWhite, j.alignLeft);
+    p.text("Relación de aspecto", 48.f, 699.f, 32.f, kWhite, j.alignLeft);
     button(p, ASPECT, g_set.fullScreen ? "Completa" : "4:3");
-    p.icon(I_SPEAKER, 76.f, 802.f, 46.f);
+    p.text("Límite de FPS", 48.f, 783.f, 32.f, kWhite, j.alignLeft);
+    if (g_fpsAdjustable) button(p, FRAME_RATE, std::to_string(shownFps()) + " FPS");
+    else p.text("Según el juego", 852.f, 783.f, 28.f, kDim, j.alignRight);
+    p.icon(I_SPEAKER, 76.f, 858.f, 46.f);
     slider(p, VOLUME, g_set.volume);
-    p.text(std::to_string(g_set.volume) + " %", 852.f, 813.f, 30.f, kWhite, j.alignRight);
+    p.text(std::to_string(g_set.volume) + " %", 852.f, 869.f, 30.f, kWhite, j.alignRight);
 
     button(p, RESUME, "Reanudar", false, PIECE_COUNT, 36.f);
     button(p, RESET, g_resetArmedUntil ? "¿Reiniciar? Toca otra vez" : "Reiniciar", g_resetArmedUntil != 0, PIECE_COUNT,
@@ -406,6 +415,12 @@ MenuAction activate(int item) {
         case SAVE: return MenuAction::SaveState;
         case LOAD: return MenuAction::LoadState;
         case ASPECT: g_set.fullScreen = !g_set.fullScreen; return changed();
+        case FRAME_RATE: {
+            if (!g_fpsAdjustable) return MenuAction::None;
+            const int next = shownFps() == 60 ? 30 : 60;
+            g_set.fpsLimit = next == g_gameFps ? 0 : next;
+            return changed();
+        }
         case RESET:
             if (g_resetArmedUntil && nowNs() < g_resetArmedUntil) { g_resetArmedUntil = 0; saveSettings(); return MenuAction::Reset; }
             g_resetArmedUntil = nowNs() + 4000000000ull;
@@ -443,6 +458,7 @@ void menu_init(struct android_app* app) {
 }
 
 const MenuSettings& menu_settings() { return g_set; }
+void menu_set_frame_rate(int gameFps, bool adjustable) { g_gameFps = gameFps; g_fpsAdjustable = adjustable; g_dirty = true; }
 bool menu_is_open() { return g_open; }
 void menu_close() { close(); }
 void menu_set_status(const char* text) { g_status = text ? text : ""; g_dirty = true; }
@@ -517,13 +533,16 @@ MenuAction menu_key(MenuKey key) {
     g_dirty = true;
     if (!g_padFocus) { g_padFocus = true; if (key != MenuKey::Select) return MenuAction::None; }
     // Filas del panel, de arriba abajo
-    static const int kRows[][3] = { { CLOSE }, { OPACITY, TOGGLE_PAD }, { SLOT1, SLOT2, SLOT3 }, { SAVE, LOAD }, { ASPECT }, { VOLUME }, { RESUME, RESET } };
-    static const int kRowSize[] = { 1, 2, 3, 2, 1, 1, 2 };
+    static const int kRows[][3] = { { CLOSE }, { OPACITY, TOGGLE_PAD }, { SLOT1, SLOT2, SLOT3 }, { SAVE, LOAD }, { ASPECT }, { FRAME_RATE }, { VOLUME }, { RESUME, RESET } };
+    static const int kRowSize[] = { 1, 2, 3, 2, 1, 1, 1, 2 };
+    constexpr int kRowCount = 8;
     int row = 0, column = 0;
-    for (int r = 0; r < 7; ++r) for (int c = 0; c < kRowSize[r]; ++c) if (kRows[r][c] == g_focus) { row = r; column = c; }
+    for (int r = 0; r < kRowCount; ++r) for (int c = 0; c < kRowSize[r]; ++c) if (kRows[r][c] == g_focus) { row = r; column = c; }
     MenuAction action = MenuAction::None;
     if (key == MenuKey::Up || key == MenuKey::Down) {
-        row = (row + (key == MenuKey::Up ? 6 : 1)) % 7;
+        const int step = key == MenuKey::Up ? kRowCount - 1 : 1;
+        row = (row + step) % kRowCount;
+        if (kRows[row][0] == FRAME_RATE && !g_fpsAdjustable) row = (row + step) % kRowCount;
         g_focus = kRows[row][std::min(column, kRowSize[row] - 1)];
         g_resetArmedUntil = 0;
     } else if (key == MenuKey::Left || key == MenuKey::Right) {

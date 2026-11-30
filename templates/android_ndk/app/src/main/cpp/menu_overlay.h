@@ -12,12 +12,15 @@ struct MenuSettings {
     int volume = 100;         // 0..100
     bool fullScreen = false;  // false = 4:3
     int slot = 0;             // ranura de estado elegida, 0..2
+    int fpsLimit = 0;         // 30 o 60; 0 = el propio del juego
 };
 constexpr int kMenuSlots = 3;
 
 // Carga el atlas y los ajustes guardados en la carpeta de datos de la app
 void menu_init(struct android_app* app);
 const MenuSettings& menu_settings();
+// Limite propio del juego (30 o 60) y si se puede cambiar (solo los proyectos con planificador marcan el ritmo)
+void menu_set_frame_rate(int gameFps, bool adjustable);
 bool menu_is_open();
 void menu_close();
 

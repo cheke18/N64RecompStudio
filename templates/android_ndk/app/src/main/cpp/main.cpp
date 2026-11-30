@@ -246,7 +246,8 @@ static std::atomic<uint32_t> g_dpPending{ 0 };    // avisos DP retenidos...
 static std::atomic<uint32_t> g_dpCountdown{ 0 };  // ...y retrazos que faltan para entregarlos
 // Retrazos que dura como minimo un cuadro. 1 salvo en los juegos cuyas escenas avanzan por cuadro dibujado y en la
 // consola van a 30 porque el dibujo no da para mas: a 60 correrian el doble (Donkey Kong 64)
-static std::atomic<uint32_t> g_frameRetraces{ 1 };
+static std::atomic<uint32_t> g_defaultRetraces{ 1 };  // el del juego
+static std::atomic<uint32_t> g_frameRetraces{ 1 };    // el que se aplica: el menu puede cambiarlo
 
 extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
     uint32_t taskVaddr = (uint32_t)ctx->r4;
@@ -1212,7 +1213,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         const int cic = n64boot::detectCic(buf, (size_t)size);
         const uint32_t loadAddr = n64boot::loadAddress(headerEntry, cic);  // 6103 / 6106 cargan mas abajo
         g_isSm64 = std::memcmp(buf + 0x3B, "NSM", 3) == 0;
-        g_frameRetraces = std::memcmp(buf + 0x3B, "NDO", 3) == 0 ? 2u : 1u;
+        g_defaultRetraces = std::memcmp(buf + 0x3B, "NDO", 3) == 0 ? 2u : 1u;
         LOGI("ROM %.4s: CIC %d, entrada de cabecera 0x%08X, carga en 0x%08X", (const char*)(buf + 0x3B), cic, headerEntry, loadAddr);
         n64_mmio_init(buf, (size_t)size, g_rdram);
         // entry.s (inicio del codigo cargado) acaba saltando a bootproc con `jr` o `jal`
@@ -1982,6 +1983,8 @@ static void stateTick() {
 static void applySettings() {
     rcp_hle_set_stretch(menu_settings().fullScreen);
     audio_out_set_volume(menu_settings().volume);
+    const int fps = menu_settings().fpsLimit;
+    g_frameRetraces = fps == 30 ? 2u : fps == 60 ? 1u : g_defaultRetraces.load();
     g_padDirty = true;
 }
 
@@ -2244,6 +2247,7 @@ extern "C" void android_main(struct android_app* state) {
     } else {
         LOGI("Actividad recreada: el juego continua donde estaba");
     }
+    menu_set_frame_rate(g_defaultRetraces.load() == 2u ? 30 : 60, gsched::active());
     uint32_t f = 0, frameSeq = 0;
     uint64_t lastDraw = 0;
     while (state && !state->destroyRequested) {
