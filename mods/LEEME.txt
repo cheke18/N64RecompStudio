@@ -1,0 +1,7 @@
+Carpeta base de mods de N64RecompStudio.
+Estructura: mods/<GAMEID>/<Tipo>/<mod>/   (GAMEID = el mismo que usa N64RecompStudio, p. ej. NGEE, NSME)
+Tipos: Traducciones, Hacks, Texturas, Partidas, Trucos, Utilidades, Documentos, Otros.
+Cada mod lleva mod.txt (clave=valor, UTF-8): tipo, idioma, juego, gameid, crc32_rom, origen, instalado, parches.
+La crea y la llena ModFinder\N64ModFinder.exe; los .zip/.7z/.rar se descomprimen y se borran.
+Configuracion (URL de busqueda y carpeta de descargas): mods/modfinder.ini
+Cache de Game ID y CRC32 de las ROMs: mods/rom_index.tsv (se puede borrar; se regenera).
