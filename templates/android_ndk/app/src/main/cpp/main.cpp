@@ -632,7 +632,7 @@ extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
 static uint32_t g_deferredEvents[2];  // SP, DP; protegido por g_mqMutex
 static void deliverDeferredLocked(uint8_t* rdram);
 
-static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg) {
+static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg, bool front = false) {
     int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
     int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
     int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
@@ -642,6 +642,10 @@ static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg) {
     if (validCount >= msgCount) return -1;
 
     int32_t slot = (first + validCount) % msgCount;
+    if (front) {  // osJamMesg: delante del primero
+        slot = (first + msgCount - 1) % msgCount;
+        n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)slot);
+    }
     if (msgArr >= 0x80000400u && msgArr < 0x80800000u) {
         n64_mem_write32(rdram, (uint64_t)(msgArr + (uint32_t)(slot * 4)), msg);
     }
@@ -649,7 +653,7 @@ static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg) {
     return 0;
 }
 
-extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
+static void sendMesg(uint8_t* rdram, recomp_context* ctx, bool front) {
     uint32_t mq = (uint32_t)ctx->r4;
     uint32_t msg = (uint32_t)ctx->r5;
     if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
@@ -660,7 +664,7 @@ extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
         bool waited = false;
         for (;;) {
             if (!waited || gsched::holds()) {
-                ctx->r2 = enqueueMesgLocked(rdram, mq, msg);
+                ctx->r2 = enqueueMesgLocked(rdram, mq, msg, front);
                 if (ctx->r2 == 0 || !block) break;
             }
             waited = true;
@@ -675,6 +679,9 @@ extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) {
         if (gsched::isGuest()) gsched::checkpoint(lk);
     }
 }
+
+extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx) { sendMesg(rdram, ctx, false); }
+extern "C" void n64_os_jam_mesg(uint8_t* rdram, recomp_context* ctx) { sendMesg(rdram, ctx, true); }
 
 static bool postEventLocked(uint8_t* rdram, const OsEvent& ev) {
     if (ev.mq < 0x80000400u || ev.mq >= 0x80800000u || enqueueMesgLocked(rdram, ev.mq, ev.msg) != 0) return false;
@@ -860,14 +867,15 @@ static void timerThreadMain() {
         for (size_t i = 0; i < g_timers.size();) {
             GuestTimer& t = g_timers[i];
             // Mientras esta armado, el enlace `next` de su OSTimer apunta a si mismo; osStopTimer lo pone a cero
-            const bool armed = (uint32_t)n64_mem_read32(g_rdram, t.addr) == t.addr;
+            // addr = 0: aviso de la interfaz de audio, que no tiene OSTimer
+            const bool armed = t.addr == 0 || (uint32_t)n64_mem_read32(g_rdram, t.addr) == t.addr;
             if (armed && g_gameTimeNs < t.due) { ++i; continue; }
             if (armed) {
                 std::lock_guard<std::mutex> queues(g_mqMutex);
                 sent = postEventLocked(g_rdram, { t.mq, t.msg }) || sent;
             }
             if (armed && t.interval) { t.due = std::max(t.due + t.interval, g_gameTimeNs); ++i; continue; }
-            if (armed) { n64_mem_write32(g_rdram, t.addr, 0); n64_mem_write32(g_rdram, t.addr + 4u, 0); }
+            if (armed && t.addr) { n64_mem_write32(g_rdram, t.addr, 0); n64_mem_write32(g_rdram, t.addr + 4u, 0); }
             g_timers.erase(g_timers.begin() + (std::ptrdiff_t)i);
         }
         if (sent) g_mqCv.notify_all();
@@ -894,6 +902,22 @@ extern "C" void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx) {  // (OST
     }
     g_timerCv.notify_all();
     ctx->r2 = 0;
+}
+
+// Interrupcion de la interfaz de audio: llega cuando acaba de sonar cada bufer. Resident Evil 2 genera el siguiente
+// al recibirla (otros juegos preguntan cuanto queda y no registran el aviso)
+static void scheduleAiInterrupt(uint32_t bytes, uint32_t rate) {
+    if (!gsched::active() || !bytes || !rate) return;
+    OsEvent event;
+    { std::lock_guard<std::mutex> lk(g_mqMutex); event = g_osEvents[OS_EVENT_AI]; }
+    if (!event.mq) return;
+    {
+        std::lock_guard<std::mutex> lk(g_timerMutex);
+        static uint64_t s_end = 0;  // en tiempo de juego
+        s_end = std::max(s_end, g_gameTimeNs) + (uint64_t)(bytes / 4u) * 1000000000ull / rate;
+        if (g_timers.size() < 64) g_timers.push_back({ 0, event.mq, event.msg, 0, s_end, 0 });
+    }
+    g_timerCv.notify_all();
 }
 
 // Reloj de VBlank independiente del dibujado: 60 Hz sobre un calendario fijo
@@ -988,6 +1012,22 @@ extern "C" void n64_os_set_thread_pri(uint8_t* rdram, recomp_context* ctx) {  //
     if (gsched::isGuest()) gsched::checkpoint(lk);
 }
 
+extern "C" void n64_os_stop_thread(uint8_t* rdram, recomp_context* ctx) {  // (OSThread* o NULL)
+    uint32_t thread = (uint32_t)ctx->r4;
+    if (!thread && gsched::currentKey()) thread = 0x80000000u | gsched::currentKey();
+    if (thread < 0x80000400u || thread >= 0x807FFFE0u || !gsched::active()) return;
+    std::unique_lock<std::mutex> lk(g_mqMutex);
+    n64_mem_write16(rdram, thread + 0x10u, 1u);  // OS_STATE_STOPPED
+    gsched::stop(lk, thread & 0x007FFFFFu);
+    gsched::signal();
+}
+
+// __osDisableInt / __osRestoreInt: se siguen ejecutando (llevan el registro Status), pero el planificador necesita
+// saberlo: en la consola nadie quita el turno a un hilo con las interrupciones desactivadas. Resident Evil 2 lanza la
+// tarea grafica dentro de una de esas secciones y apunta despues quien espera su final
+extern "C" void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; gsched::interrupts(false); }
+extern "C" void n64_on_os_restore_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; gsched::interrupts((ctx->r4 & 1) != 0); }
+
 // osGetThreadPri / osGetThreadId con NULL: "el hilo actual". Sin esto leian __osRunningThread, que aqui nadie
 // actualiza, y Donkey Kong 64 "restauraba" una prioridad basura que dejaba sin turno al audio
 extern "C" void n64_on_os_get_thread(uint8_t* rdram, recomp_context* ctx) {
@@ -1012,7 +1052,9 @@ extern "C" void n64_f_to_ll(uint8_t* rdram, recomp_context* ctx) {
 
 extern "C" void n64_os_get_count(uint8_t* rdram, recomp_context* ctx) {  // registro Count: 46,875 MHz
     (void)rdram;
-    static const uint64_t s_start = perfNowNs();
+    // En la consola el juego arranca con el contador ya avanzado (IPL3 copia y comprueba el cartucho). Sin ese
+    // margen osContInit espera medio segundo y Resident Evil 2 busca el mando antes de que termine
+    static const uint64_t s_start = perfNowNs() - 600000000ull;
     ctx->r2 = (int32_t)(uint32_t)((perfNowNs() - s_start) * 3u / 64u);
 }
 
@@ -1109,7 +1151,8 @@ static uint32_t videoClock() {
     const bool pal = g_romCopy.size() > 0x3E && g_romCopy[0x3E] != 0 && std::strchr("DFIPSUXY", g_romCopy[0x3E]) != nullptr;
     return pal ? 49656530u : 48681812u;
 }
-static void setAudioRate(uint32_t hz) { audio_out_set_rate(hz); LOGI("AI: frecuencia %u Hz", hz); }
+static std::atomic<uint32_t> g_aiRate{ 0 };
+static void setAudioRate(uint32_t hz) { g_aiRate = hz; audio_out_set_rate(hz); LOGI("AI: frecuencia %u Hz", hz); }
 
 extern "C" void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx) {  // (Hz) -> frecuencia real
     (void)rdram;
@@ -1167,7 +1210,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     }
     static uint32_t s_aiDramAddr = 0;
     if (paddr == 0x04500000u) { s_aiDramAddr = val & 0x00FFFFF8u; return; }
-    if (paddr == 0x04500004u) { audio_out_push(g_rdram, s_aiDramAddr, val & 0x3FFF8u); return; }
+    if (paddr == 0x04500004u) { audio_out_push(g_rdram, s_aiDramAddr, val & 0x3FFF8u); scheduleAiInterrupt(val & 0x3FFF8u, g_aiRate); return; }
     if (paddr == 0x04500010u) {  // AI_DACRATE: frecuencia = reloj de video / (valor + 1)
         setAudioRate(videoClock() / ((val & 0x3FFFu) + 1u)); return;
     }

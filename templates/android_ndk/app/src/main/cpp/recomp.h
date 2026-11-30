@@ -471,6 +471,10 @@ void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx);
 void n64_os_probe_tlb(uint8_t* rdram, recomp_context* ctx);
 void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx);
 void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx);
+void n64_os_stop_thread(uint8_t* rdram, recomp_context* ctx);
+void n64_os_jam_mesg(uint8_t* rdram, recomp_context* ctx);
+void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx);
+void n64_on_os_restore_int(uint8_t* rdram, recomp_context* ctx);
 void n64_log_jalr(uint32_t vram, int found);
 static inline recomp_func_t* n64_lookup_safe(int32_t vram) {
     recomp_func_t* fn = get_function(vram);

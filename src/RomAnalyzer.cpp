@@ -1698,7 +1698,8 @@ namespace
             for (uint32_t a = c.vramStart; a + 4 <= c.textEnd; a += 4)
             {
                 const uint32_t insn = romWord(c.romStart + (a - c.vramStart));
-                if ((insn >> 26) != 0x03) continue;
+                // Un `j` que llega desde otra seccion es un salto de cola: su destino es una funcion de esta
+                if ((insn >> 26) != 0x03 && ((insn >> 26) != 0x02 || c.romStart == range.romStart)) continue;
                 const uint32_t target = jumpTarget(a, insn);
                 if (target < lo || target >= hi) continue;
                 calls.insert(target);
@@ -1739,7 +1740,9 @@ namespace
         uint32_t lastEnd = lo;
         for (uint32_t p : candidates)
         {
-            if (known.count(p) || word(p) == 0) continue;
+            // Un destino que empieza por `syscall` no es una funcion: Banjo-Tooie salta a una tabla de ellos y su
+            // manejador de excepciones carga el overlay. La llamada se resuelve en ejecucion
+            if (known.count(p) || word(p) == 0 || (word(p) & 0xFC00003Fu) == 0x0000000Cu) continue;
             const bool called = calls.count(p) != 0;
             // Un puntero solo es creible si cae fuera de lo conocido y justo despues de un retorno
             if (!called && (p < lastEnd || covered[(p - lo) / 4] || !afterReturn(p))) continue;
@@ -1817,6 +1820,52 @@ namespace
             if (end > start) result[start] = end - start;
         }
         return result;
+    }
+
+    // Funciones hoja a las que solo se llega por un puntero que no esta a la vista (tablas que el juego construye en
+    // memoria): en un hueco, justo detras de un retorno, instrucciones validas sin llamadas ni saltos al exterior
+    // hasta un `jr ra`. `covered`: comienzo -> tamano de las ya declaradas
+    std::vector<std::pair<uint32_t, uint32_t>> gapLeafFunctions(const std::vector<uint8_t>& rom, const CodeRange& range,
+                                                                const std::map<uint32_t, uint32_t>& covered)
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> found;
+        const uint32_t lo = range.vramStart, hi = range.textEnd;
+        if (hi <= lo || range.romStart + (hi - lo) > rom.size()) return found;
+        auto word = [&](uint32_t vram) {
+            const size_t off = range.romStart + (vram - lo);
+            return (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
+                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
+        };
+        uint32_t reach = lo;  // hasta donde llegan las declaradas
+        auto next = covered.begin();
+        for (uint32_t p = lo + 8; p + 8 <= hi; p += 4)
+        {
+            while (next != covered.end() && next->first <= p) { reach = (std::max)(reach, next->first + next->second); ++next; }
+            if (p < reach || word(p) == 0) continue;
+            uint32_t back = p - 4;
+            while (back >= lo + 4 && word(back) == 0 && word(back - 4) != kJrRaWord) back -= 4;
+            if (back < lo + 4 || word(back - 4) != kJrRaWord) continue;
+            const uint32_t limit = (std::min)(hi, next != covered.end() ? next->first : hi);
+            uint32_t farthest = p, end = 0;
+            for (uint32_t a = p; a + 8 <= limit && a < p + 256; a += 4)
+            {
+                const uint32_t w = word(a), op = w >> 26, funct = w & 0x3Fu;
+                if (!isValidInstruction(w) || op == 2 || op == 3 || op == 16 || op == 47 ||
+                    (op == 0 && (funct == 9 || funct == 12 || funct == 13 || (funct == 8 && w != kJrRaWord))) ||
+                    (op == 15 && (w & 0xFF00u) == 0xA400u)) break;
+                if (op == 1 || (op >= 4 && op <= 7) || (op >= 20 && op <= 23) || (op == 17 && ((w >> 21) & 31u) == 8))
+                {
+                    const uint32_t to = a + 4 + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu)) * 4);
+                    if (to < p || to >= limit) break;
+                    farthest = (std::max)(farthest, to);
+                }
+                if (w == kJrRaWord && a >= farthest) { end = a + 8; break; }
+            }
+            if (!end) continue;
+            found.push_back({ p, end - p });
+            reach = end;
+        }
+        return found;
     }
 
     void writeFunctionEntry(std::ofstream& out, uint32_t vram, uint32_t size, uint32_t block = 0)
@@ -1899,7 +1948,10 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
     {
         std::vector<CodeRange> callers = code;
         callers.insert(callers.end(), overlayCode.begin(), overlayCode.end());
+        std::map<uint32_t, uint32_t> declared = known;
         for (const auto& fn : findMissingFunctions(image, code.front(), callers, known))
+            if (fn.first < mainLimit) { writeFunctionEntry(out, fn.first, fn.second); declared[fn.first] = fn.second; }
+        for (const auto& fn : gapLeafFunctions(image, code.front(), declared))
             if (fn.first < mainLimit) writeFunctionEntry(out, fn.first, fn.second);
     }
     out << "]\n";
@@ -1932,12 +1984,13 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
         callers.insert(callers.end(), overlayCode.begin(), overlayCode.end());
         const size_t refLimit = s.block && s.rom >= romData_.size() ? romData_.size() : SIZE_MAX;
         // Los prologos recuperan funciones a las que nadie llama, pero un `addiu sp` intermedio puede partir una
-        // funcion: si contradicen a las funciones referenciadas, en esa seccion solo cuentan las referencias
+        // funcion: donde contradicen a una funcion referenciada manda la referencia
         std::map<uint32_t, uint32_t> prologues = prologueFunctions(image, range);
         for (const auto& fn : findMissingFunctions(image, range, callers, {}, refLimit, s.size))
         {
             const auto cut = prologues.find(fn.first);
-            if (cut != prologues.end() && cut->second < fn.second) { prologues.clear(); break; }
+            if (cut == prologues.end() || cut->second >= fn.second) continue;
+            prologues.erase(prologues.lower_bound(fn.first), prologues.lower_bound(fn.first + fn.second));
         }
         // El comienzo de un bloque comprimido es una funcion aunque solo se la llame por puntero (arranque del modulo)
         if (s.block && prologues.empty())
@@ -1948,9 +2001,14 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
             for (const auto& fn : findMissingFunctions(image, range, callers, {}, refLimit, s.size)) referenced = referenced || fn.first == s.vram;
             if (first != all.end() && !referenced) prologues.insert(*first);
         }
+        std::map<uint32_t, uint32_t> declared = prologues;
         for (const auto& fn : prologues) writeFunctionEntry(out, fn.first, fn.second, s.block);
         for (const auto& fn : findMissingFunctions(image, range, callers, prologues, refLimit, s.size))
+        {
             writeFunctionEntry(out, fn.first, fn.second, s.block);
+            declared[fn.first] = fn.second;
+        }
+        for (const auto& fn : gapLeafFunctions(image, range, declared)) writeFunctionEntry(out, fn.first, fn.second, s.block);
         out << "]\n";
     }
     out.close();

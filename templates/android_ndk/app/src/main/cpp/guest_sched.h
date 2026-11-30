@@ -27,6 +27,7 @@ uint32_t currentKey();  // direccion fisica de su OSThread, 0 si no lo es
 bool start(uint32_t key);
 void adopt(uint32_t key, std::unique_lock<std::mutex>& lk);  // el hilo nativo recien creado espera su primer turno
 void exit();                                                  // el hilo actual termina
+void stop(std::unique_lock<std::mutex>& lk, uint32_t key);    // osStopThread; si es el actual, vuelve al reanudarlo
 
 bool holds();  // el hilo actual tiene el turno
 // Cede el turno y espera (como mucho 4 ms) a recibirlo cuando la cola `queue` tenga datos (Recv) o hueco (Send)
@@ -37,5 +38,6 @@ void yield(std::unique_lock<std::mutex>& lk);       // osYieldThread
 void sleep(std::unique_lock<std::mutex>& lk, uint32_t ms);  // bucle ocioso
 void watchdog();      // quita el turno a quien no lo entrega (bucle sin llamadas) para no bloquear el juego
 void preemptPoint();  // toma el mutex
+void interrupts(bool enabled);  // del hilo actual: desactivadas, conserva el turno
 
 }  // namespace gsched

@@ -318,6 +318,51 @@ namespace
         }
     }
 
+    // Llamadas (jal) y saltos de cola (j) a direcciones de otra seccion donde no hay ninguna funcion conocida: codigo
+    // que el juego carga despues y no se ha recuperado. N64Recomp descartaba entera a quien llama. Declarando dos funciones vacias en esa
+    // direccion la llamada queda ambigua y se resuelve en ejecucion por la direccion (get_function). Devuelve sus
+    // nombres, que van como stubs
+    std::vector<std::string> addLookupTargets(const RomAnalyzer& analyzer, const std::filesystem::path& symbolsFile)
+    {
+        const std::vector<TomlEntry> symbols = parseSymbols(symbolsFile);
+        const std::vector<uint8_t>& rom = analyzer.getRecompRom();
+        const auto ranges = analyzer.codeRanges();
+        std::set<uint32_t> known, unresolved;
+        for (const TomlEntry& e : symbols) known.insert(e.vram);
+        for (const TomlEntry& e : symbols)
+        {
+            bool inCode = false;  // las entradas de fuera del codigo son datos
+            for (const auto& r : ranges) inCode = inCode || (e.vram >= r.first && e.vram < r.second);
+            if (!inCode) continue;
+            const uint32_t start = sectionValue(e.sectionHeader, "vram"), length = sectionValue(e.sectionHeader, "size");
+            const uint64_t at = static_cast<uint64_t>(sectionValue(e.sectionHeader, "rom")) + (e.vram - start);
+            for (uint32_t off = 0; off + 4 <= e.size && at + off + 4 <= rom.size(); off += 4)
+            {
+                const size_t i = static_cast<size_t>(at + off);
+                if ((rom[i] >> 2) != 3 && (rom[i] >> 2) != 2) continue;  // jal, j
+                const uint32_t index = (static_cast<uint32_t>(rom[i] & 3u) << 24) | (static_cast<uint32_t>(rom[i + 1]) << 16) |
+                                       (static_cast<uint32_t>(rom[i + 2]) << 8) | rom[i + 3];
+                const uint32_t target = ((e.vram + off) & 0xF0000000u) | (index << 2);
+                const bool inMemory = (target >= 0x80000400u && target < 0x80800000u) || (target >= 0x70000400u && target < 0x7F800000u);
+                if (inMemory && !(target >= start && target - start < length) && !known.count(target)) unresolved.insert(target);
+            }
+        }
+        std::vector<std::string> names;
+        std::ofstream out(symbolsFile, std::ios::app);
+        for (const uint32_t target : unresolved)
+        {
+            for (const char* copy : { "a", "b" })
+            {
+                char name[32], text[256];
+                std::snprintf(name, sizeof(name), "lookup_%s_%08x", copy, target);
+                std::snprintf(text, sizeof(text), "[[section]]\nrom = 0x1000\nvram = 0x%x\nsize = 0x8\nname = \".%s\"\n\nfunctions = [\n    { name = \"%s\", vram = 0x%x, size = 0x8 },\n]\n\n", target, name, name, target);
+                out << text;
+                names.push_back(name);
+            }
+        }
+        return names;
+    }
+
     // ROM que lee N64Recomp: con bloques comprimidos, la imagen ampliada
     std::filesystem::path recompRomPath(const RomAnalyzer& analyzer, const std::filesystem::path& outDir)
     {
@@ -405,7 +450,8 @@ namespace
         return true;
     }
 
-    // Genera funcs_large.c con las funciones que la pasada principal omitio por tamano
+    // Genera funcs_large.c con las funciones que la pasada principal omitio: por tamano o porque su final se dedujo
+    // antes de tiempo (un retorno temprano) y les quedan saltos fuera
     void recoverOversizedFunctions(const RomAnalyzer& analyzer, const std::filesystem::path& outDir,
                                    const std::filesystem::path& appDir, std::vector<std::string>& logs)
     {
@@ -427,10 +473,17 @@ namespace
         std::set<std::string> seen;
         const std::vector<TomlEntry> symbols = parseSymbols(outDir / "symbols.toml");
         const SectionList sectionList = parseSections(outDir / "symbols.toml");
+        std::set<std::string> cut;
+        {
+            const std::string log = readFile(outDir / "n64recomp_stdout.log");
+            static const std::regex unhandled(R"(Unhandled branch in (\w+) at )");
+            for (std::sregex_iterator it(log.begin(), log.end(), unhandled), end; it != end; ++it) cut.insert((*it)[1].str());
+        }
         for (const TomlEntry& e : symbols)
         {
             const bool aliased = pagedData && e.vram >= 0x70000000u && e.vram < 0x70800000u;
-            if ((e.size / 4 <= kMainRecompMaxInstructions && !aliased) || defined.count(e.name) || !seen.insert(e.name).second) continue;
+            if ((e.size / 4 <= kMainRecompMaxInstructions && !aliased && !cut.count(e.name)) || defined.count(e.name) ||
+                !seen.insert(e.name).second) continue;
             bool inCode = ranges.empty();
             for (const auto& r : ranges) inCode = inCode || (e.vram >= r.first && e.vram < r.second);
             if (inCode) pending.push_back(e);
@@ -520,7 +573,7 @@ namespace
                 std::ofstream(outDir / "funcs.h", std::ios::binary | std::ios::trunc) << header;
             }
         }
-        logs.push_back("Funciones grandes recuperadas: " + std::to_string(recovered.size()) + " de " + std::to_string(pending.size()));
+        logs.push_back("Funciones grandes o cortadas recuperadas: " + std::to_string(recovered.size()) + " de " + std::to_string(pending.size()));
         for (const auto& name : failed) logs.push_back("ADVERTENCIA: no se pudo recompilar " + name);
     }
 }
@@ -578,6 +631,10 @@ bool RecompilerEngine::recompileRom(
         return false;
     }
 
+    const std::vector<std::string> lookups = addLookupTargets(analyzer, absOutDir / "symbols.toml");
+    if (!lookups.empty())
+        logs.push_back("Llamadas a codigo no recuperado, resueltas en ejecucion: " + std::to_string(lookups.size() / 2) + " direcciones");
+
     {
         const std::string romFile = forwardSlashes(recompRomPath(analyzer, absOutDir));
         const std::string symbolsFile = absOutDirStr + "/symbols.toml";
@@ -596,6 +653,12 @@ bool RecompilerEngine::recompileRom(
         outFile << "output_func_path = \"" << absOutDirStr << "\"\n";
         outFile << "functions_per_output_file = 50\n";
         outFile << "single_file_output = false\n";
+        if (!lookups.empty())
+        {
+            outFile << "\n[patches]\nstubs = [";
+            for (const std::string& name : lookups) outFile << "\"" << name << "\", ";
+            outFile << "]\n";
+        }
         outFile.close();
     }
 
@@ -681,7 +744,7 @@ bool RecompilerEngine::recompileRom(
         while (std::getline(logIn, line) && shown < 25)
         {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty())
+            if (!line.empty() && line.rfind("[Info] Ambiguous", 0) != 0)
             {
                 logs.push_back(line);
                 shown++;

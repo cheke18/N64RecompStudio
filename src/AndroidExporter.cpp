@@ -426,6 +426,86 @@ namespace
         return out;
     }
 
+    // libultra compilada con GCC (Resident Evil 2 y otros): toca los mismos campos de OSThread, OSMesgQueue y OSTimer
+    // que la de IDO pero reparte los registros de otra forma, asi que se reconoce por esos accesos. `replaces`: el
+    // gancho sustituye a la funcion; si no, solo la observa
+    const char* libultraGccHook(const std::string& body, bool& replaces)
+    {
+        // Instrucciones (de los comentarios), una por direccion y sin espacios repetidos
+        std::string code;
+        size_t lines = 0, calls = 0;
+        std::set<std::string> seen;
+        for (size_t at = body.find("// 0x"); at != std::string::npos; at = body.find("// 0x", at + 5))
+        {
+            if (!seen.insert(body.substr(at + 3, 10)).second) continue;  // las de los huecos de retardo salen repetidas
+            const size_t end = body.find('\n', at);
+            bool space = false;
+            for (size_t i = body.find(':', at) + 2; i < end && i < body.size(); ++i)
+            {
+                if (body[i] == ' ' || body[i] == '\r') { space = true; continue; }
+                if (space) code += ' ';
+                space = false;
+                code += body[i];
+            }
+            code += '\n';
+            ++lines;
+            if (code.size() > 5 && code.compare(code.rfind('\n', code.size() - 2) + 1, 4, "jal ") == 0) ++calls;
+        }
+        if (lines > 140) return nullptr;
+        std::smatch m;
+        auto has = [&code](const std::string& pattern) { return std::regex_search(code, std::regex(pattern)); };
+        replaces = false;
+        // GCC copia los argumentos a registros conservados con `addu`; IDO usa `or`: asi no se mira su libultra
+        if (!has(R"(addu \$s\d, \$a0, \$zero\n)")) return nullptr;
+        // osCreateThread: SR inicial 0xFF03 en el contexto del hilo
+        if (has(R"(ori \$\w+, \$zero, 0xFF03\n)") && has(R"(sw \$\w+, 0x118\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
+            return "n64_on_os_create_thread";
+        // osSetEventMesg: indexa la tabla de eventos (evento * 8) y guarda cola y mensaje
+        if (lines <= 40 && calls == 2 && has(R"(sll \$\w+, \$\w+, 3\n)") && std::regex_search(code, m, std::regex(R"(sw \$\w+, 0x0\(\$(\w+)\)\n)")) &&
+            code.find(", 0x4($" + m[1].str() + ")") != std::string::npos && !has("break ") && !has(R"(lhu )"))
+            return "n64_on_os_set_event_mesg";
+        // osViSetEvent: cola (0x10), mensaje (0x14) y periodo (0x2) en el contexto de video siguiente
+        if (lines <= 40 && calls == 2 && std::regex_search(code, m, std::regex(R"(sh \$\w+, 0x2\(\$(\w+)\)\n)")))
+        {
+            auto stores = [&](const char* field) { return has(std::string(R"(sw \$\w+, )") + field + R"(\(\$)" + m[1].str() + R"(\))"); };
+            if (stores("0x10") && stores("0x14")) return "n64_on_os_vi_set_event";
+        }
+        replaces = true;
+        // osSetTimer: borra los enlaces del OSTimer y guarda la cuenta (a2:a3), la cola y el mensaje
+        if (lines <= 60 && calls >= 1 && std::regex_search(code, m, std::regex(R"(sw \$zero, 0x0\(\$(\w+)\)\n)")))
+        {
+            const std::string t = m[1].str();
+            auto stores = [&](const std::string& value, const char* field) { return code.find("sw " + value + ", " + field + "($" + t + ")") != std::string::npos; };
+            auto any = [&](const char* field) { return has(std::string(R"(sw \$\w+, )") + field + R"(\(\$)" + t + R"(\))"); };
+            if (stores("$zero", "0x4") && stores("$a2", "0x10") && stores("$a3", "0x14") && any("0x18") && any("0x1C"))
+                return "n64_os_set_timer";
+        }
+        const bool state = has(R"(sh \$\w+, 0x10\(\$)");
+        // Colas: el que no puede seguir queda en espera (estado 8) sobre la cola
+        if (lines >= 45 && calls >= 4 && state && has("break 7") && has(R"(addiu \$\w+, \$zero, 0x8\n)") && has("mfhi") &&
+            has(R"(lw \$\w+, 0x10\(\$)") && has(R"(lw \$\w+, 0x14\(\$)"))
+        {
+            const bool full = has(R"(slt \$\w+, \$\w+, \$\w+\n)");        // compara ocupados con capacidad
+            const bool first = has(R"(sw \$\w+, 0xC\(\$(?!sp)\w+\))");     // mueve el primer mensaje
+            if (!full && first) return "n64_os_recv_mesg";
+            if (full && !first) return "n64_os_send_mesg";
+            return full ? "n64_os_jam_mesg" : nullptr;
+        }
+        // osStopThread: segun el estado (RUNNING 4, RUNNABLE 2, WAITING 8) deja el hilo en STOPPED (1) sin mirar prioridades
+        if (state && lines >= 30 && lines <= 70 && calls >= 3 && has(R"(lhu \$\w+, 0x10\(\$)") && !has(R"(slt \$)") && !has("break ") &&
+            has(R"(addiu \$\w+, \$zero, 0x1\n)") && has(R"(addiu \$\w+, \$zero, 0x2\n)") && has(R"(addiu \$\w+, \$zero, 0x4\n)") &&
+            has(R"(addiu \$\w+, \$zero, 0x8\n)") && !has(R"(sw \$\w+, 0x4\(\$(?!sp)\w+\))"))
+            return "n64_os_stop_thread";
+        const bool compares = state && lines >= 25 && calls >= 3 && has(R"(lhu \$\w+, 0x10\(\$)") && has(R"(slt \$\w+, \$\w+, \$\w+\n)") &&
+                              has(R"(addiu \$\w+, \$zero, 0x1\n)") && has(R"(addiu \$\w+, \$zero, 0x2\n)") && !has("break ");
+        if (!compares) return nullptr;
+        const bool storesPriority = has(R"(sw \$\w+, 0x4\(\$(?!sp)\w+\))");
+        // osStartThread: segun este STOPPED (1) o WAITING (8) pasa a RUNNABLE (2); osSetThreadPri cambia la prioridad
+        if (!storesPriority && has(R"(addiu \$\w+, \$zero, 0x8\n)") && !has(R"(addiu \$\w+, \$zero, 0x4\n)")) return "n64_os_start_thread";
+        if (storesPriority && !has(R"(addiu \$\w+, \$zero, 0x8\n)")) return "n64_os_set_thread_pri";
+        return nullptr;
+    }
+
     // Reconoce por su codigo (libultra compilada con IDO) las dos funciones que registran colas de eventos
     const char* libultraEventHook(const std::string& body)
     {
@@ -1080,6 +1160,41 @@ copiedCount++;
                             bodyEnd += hook.size();
                             modifiedOs = true;
                             logs.push_back("Gancho de hilos: n64_on_os_get_thread");
+                        }
+                    }
+                    // __osDisableInt / __osRestoreInt: hojas cortas que quitan o devuelven el bit IE del registro Status
+                    if (body.size() < 3000 && body.find("cop0_status_write") != std::string::npos && body.find("jal ") == std::string::npos &&
+                        body.find("n64_on_os_") == std::string::npos && body.find("n64_os_") == std::string::npos)
+                    {
+                        const char* name = nullptr;
+                        if (std::regex_search(body, std::regex(R"(andi\s+\$v0, \$\w+, 0x1\b)"))) name = "n64_on_os_disable_int";
+                        else if (std::regex_search(body, std::regex(R"(\sor\s+\$\w+, \$\w+, \$a0\b)"))) name = "n64_on_os_restore_int";
+                        if (name)
+                        {
+                            const std::string hook = std::string("\n    ") + name + "(rdram, ctx);";
+                            fullC.insert(bodyStart + 1, hook);
+                            bodyEnd += hook.size();
+                            body.insert(1, hook);
+                            modifiedOs = true;
+                            logs.push_back(std::string("Gancho de interrupciones: ") + name);
+                        }
+                    }
+                    // Las mismas funciones en la libultra de GCC, si la de IDO no ha reconocido esta
+                    if (body.find("n64_os_") == std::string::npos && body.find("n64_on_os_") == std::string::npos &&
+                        !libultraEventHook(body) && fullC.compare(bodyStart + 1, 9, "\n    n64_") != 0)
+                    {
+                        bool replaces = false;
+                        if (const char* hookName = libultraGccHook(body, replaces))
+                        {
+                            const std::string hook = std::string("\n    ") + hookName +
+                                (std::string(hookName) == "n64_on_os_create_thread"
+                                     ? "(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7, (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));"
+                                     : replaces ? "(rdram, ctx); return;" : "(rdram, ctx);");
+                            fullC.insert(bodyStart + 1, hook);
+                            bodyEnd += hook.size();
+                            modifiedOs = true;
+                            if (std::string(hookName) == "n64_os_start_thread") hasThreadScheduler = true;
+                            logs.push_back(std::string("Gancho de libultra (GCC): ") + hookName);
                         }
                     }
                     // osSetEventMesg / osViSetEvent: el runtime necesita saber a que cola avisar en cada

@@ -21,6 +21,7 @@ struct Thread {
     uint32_t queue = 0;
     uint64_t order = 0;  // antiguedad entre los de igual prioridad
     bool dead = false;
+    bool stopped = false;  // osStopThread: no corre hasta otro osStartThread
     std::atomic<bool> demoted{ false };  // perdio el turno sin enterarse: debe recuperarlo en su siguiente punto de relevo
     Clock::time_point wake{};
     std::condition_variable cv;
@@ -34,6 +35,7 @@ std::atomic<Thread*> g_running{ nullptr };  // se escribe con el mutex; preemptP
 uint64_t g_order = 0;
 Clock::time_point g_preemptSince;
 thread_local Thread* t_self = nullptr;
+thread_local bool t_interruptsOff = false;  // __osDisableInt: no cede el turno a otro mas prioritario
 
 int32_t word(uint32_t physical) { return (int32_t)n64_mem_read32(g_ram, (uint64_t)(0x80000000u + physical)); }
 int32_t priority(const Thread* t) { return word(t->key + 4u); }
@@ -44,7 +46,7 @@ Thread* find(uint32_t key) {
 }
 
 bool ready(const Thread* t) {
-    if (t->dead) return false;
+    if (t->dead || t->stopped) return false;
     if (t->wait == Wait::None) return true;
     if (t->wait == Wait::Sleep) return Clock::now() >= t->wake;
     const uint32_t q = t->queue & 0x007FFFFFu;
@@ -106,8 +108,8 @@ bool isGuest() { return t_self != nullptr; }
 uint32_t currentKey() { return t_self ? t_self->key : 0u; }
 
 bool start(uint32_t key) {
-    if (Thread* t = find(key)) {  // ya existe: osStartThread sobre un hilo en marcha no cambia nada
-        (void)t;
+    if (Thread* t = find(key)) {  // ya existe: osStartThread solo reanuda uno detenido
+        if (t->stopped) { t->stopped = false; t->order = ++g_order; }
         return false;
     }
     auto* t = new Thread;
@@ -120,6 +122,16 @@ bool start(uint32_t key) {
 void adopt(uint32_t key, std::unique_lock<std::mutex>& lk) {
     t_self = find(key);
     if (t_self) acquire(lk);
+}
+
+void stop(std::unique_lock<std::mutex>& lk, uint32_t key) {
+    Thread* t = find(key);
+    if (!t) return;
+    t->stopped = true;
+    if (t != t_self) return;  // otro hilo: solo el actual tiene el turno
+    release(t);
+    schedule();
+    acquire(lk);
 }
 
 void exit() {
@@ -163,6 +175,7 @@ void checkpoint(std::unique_lock<std::mutex>& lk) {
         if (self->demoted || g_running == nullptr) acquire(lk);
         return;
     }
+    if (t_interruptsOff) return;
     const Thread* next = best(self);
     g_preempt = false;
     if (next && priority(next) > priority(self)) {
@@ -209,7 +222,10 @@ void watchdog() {
     schedule();
 }
 
+void interrupts(bool enabled) { t_interruptsOff = !enabled; }
+
 void preemptPoint() {
+    if (t_interruptsOff) return;
     Thread* self = t_self;
     // El aviso es para quien tiene el turno (o lo perdio sin saberlo). Se comprueba sin el mutex: esto corre
     // en cada entrada a una funcion mientras haya aviso, y los demas hilos no deben disputar el candado

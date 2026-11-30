@@ -109,6 +109,8 @@ static uint32_t cycleType() { return (g_otherH >> 20) & 3u; }          // 0 = 1,
 static bool linearFilter() { return ((g_otherH >> 12) & 3u) != 0u; }   // G_TF_POINT = 0
 static uint32_t tlutType() { return (g_otherH >> 14) & 3u; }           // 3 = paleta IA16; otro = RGBA16
 static uint32_t g_colorImg = 0, g_depthImg = 0;
+static uint32_t g_colorWidth = 0, g_lastDepthImg = 0;  // la ultima imagen de profundidad vale entre tareas
+static bool g_s2dex = false;                           // microcodigo 2D: otros codigos para 0x01..0x0B
 static FrameStats g_stats{};
 static std::mutex g_parseMutex;  // el parser se invoca desde el hilo CPU y desde el bucle principal
 static std::mutex g_triMutex;
@@ -670,9 +672,50 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     });
 }
 
+// S2DEX2 G_BG_COPY / G_BG_1CYC: un fondo (uObjBg) tomado de la RDRAM. Se dibuja por franjas que caben en la TMEM,
+// con la misma decodificacion que el resto de texturas. Resident Evil 2 pinta asi sus escenarios
+static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool copy) {
+    if (bg == 0 || bg + 40 > 0x00800000u) return;
+    if (g_lastDepthImg != 0 && g_colorImg == g_lastDepthImg) return;  // copia del fondo de profundidad
+    const float imageX = rdBE16U(r, bg) / 32.f, imageW = rdBE16U(r, bg + 2) / 4.f;
+    const float frameX = rdBE16S(r, bg + 4) / 4.f, frameW = rdBE16U(r, bg + 6) / 4.f;
+    const float imageY = rdBE16U(r, bg + 8) / 32.f, imageH = rdBE16U(r, bg + 10) / 4.f;
+    const float frameY = rdBE16S(r, bg + 12) / 4.f, frameH = rdBE16U(r, bg + 14) / 4.f;
+    const uint32_t image = resolveAddr(rdBE32(r, bg + 16));
+    const uint8_t fmt = rdByte(r, bg + 22), siz = rdByte(r, bg + 23);
+    const float scaleX = copy ? 1.f : rdBE16U(r, bg + 28) / 1024.f, scaleY = copy ? 1.f : rdBE16U(r, bg + 30) / 1024.f;
+    const int width = (int)imageW, height = (int)imageH;
+    if (fmt > 4 || siz > 2 || width < 1 || width > 1024 || height < 1 || height > 1024 || !(scaleX > 0.f) || !(scaleY > 0.f)) return;
+    const uint32_t rowBytes = (((uint32_t)width << siz) + 1u) >> 1, stride = (rowBytes + 7u) & ~7u;
+    const int rows = (int)((fmt == 2 ? 2048u : 4096u) / stride);
+    if (rows < 1 || image == 0 || image + (uint64_t)rowBytes * height > 0x00800000u) return;
+    const TileDesc saved = g_tiles[7];
+    DrawState st = rdpState();
+    const int firstRow = (int)imageY;
+    const int lastRow = std::min(height, firstRow + (int)std::ceil(frameH * scaleY));
+    for (int top = firstRow; top < lastRow; top += rows) {
+        const int n = std::min(rows, lastRow - top);
+        for (int y = 0; y < n; ++y) tmemCopy(r, image + (uint32_t)(top + y) * rowBytes, (uint32_t)y * stride, rowBytes);
+        TileDesc& t = g_tiles[7];
+        t = {};
+        t.fmt = fmt; t.siz = siz; t.line = (uint16_t)(stride / 8u); t.palette = (uint8_t)(rdBE16U(r, bg + 24) & 15u);
+        t.cms = t.cmt = 2; t.lrs = (uint16_t)((width - 1) * 4); t.lrt = (uint16_t)((n - 1) * 4);
+        st.tex = resolveTexture(7, true);
+        const float y0 = frameY + (top - imageY) / scaleY, y1 = frameY + (top + n - imageY) / scaleY;
+        const float x1 = frameX + std::min(frameW, (width - imageX) / scaleX);
+        g_stats.rects++;
+        pushRect(f, st, frameX, std::max(y0, frameY), x1, std::min(y1, frameY + frameH), [&](float x, float y) {
+            return screenVertex(x, y, 1.f, 1.f, 1.f, (imageX + (x - frameX) * scaleX) / g_texW, (imageY + (y - frameY) * scaleY - top) / g_texH);
+        });
+    }
+    g_tiles[7] = saved;
+    g_texDirty = true;
+}
+
 // La seccion de datos del microcodigo lleva su nombre: "RSP SW Version: 2.0..." (Fast3D),
 // "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2)
 static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
+    g_s2dex = false;
     if (data == 0) return UCODE_FAST3D;
     size = std::min(size ? size : 0x800u, 0x1000u);
     if (data + size > 0x00800000u) return UCODE_FAST3D;
@@ -683,6 +726,7 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     const char* found = std::search(text, const_cast<char*>(end), tag, tag + sizeof(tag) - 1);
     if (found == end) return UCODE_FAST3D;
     const std::string name(found + sizeof(tag) - 1, std::find(found, end, '\n'));
+    g_s2dex = name.find("S2DEX") != std::string::npos;
     const bool v2 = name.find("fifo 2") != std::string::npos || name.find("xbus 2") != std::string::npos ||
                     name.find("F3DEX2") != std::string::npos || name.find("F3DZEX") != std::string::npos;
     static std::string s_last;
@@ -697,7 +741,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
     PerfScope perfSubmit(g_perfSubmitNs); ++g_perfTasks;
     const Ucode ucode = detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
-    const bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
+    bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
     setIdentity(g_projMtx); setIdentity(g_mvStack[0]); g_mvTop = 0; updateMvp();
     g_primColor = g_envColor = 0xFFFFFFFFu; g_cc0 = CC_SHADE0; g_cc1 = CC_SHADE1; g_otherL = 0; g_otherH = OTHERH_DEFAULT;
     g_texTile = 0; g_texDirty = true; g_curTex = 0;
@@ -710,7 +754,12 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
     while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768)) {
         uint32_t w0 = rdBE32(rdram, pc), w1 = rdBE32(rdram, pc+4); pc += 8; uint8_t op = (uint8_t)(w0 >> 24);
-        if (f2) {
+        if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
+            const Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
+            f2 = next == UCODE_F3DEX2; ex = next == UCODE_F3DEX; g_f3dex2 = f2;
+        } else if (f2 && g_s2dex && op >= 0x01u && op <= 0x0Bu) {  // objetos 2D: de momento solo los fondos
+            if (op == 0x09u || op == 0x0Au) drawBackground(frame, rdram, resolveAddr(w1), op == 0x0Au);
+        } else if (f2) {
             if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; continue; } break; }
             else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) stk[sp++]=pc; pc=t; }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==6) { uint32_t s=(w0&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
@@ -786,7 +835,14 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 pc += 16;
             }
         }
-        else if (op == 0xEDu) setScissor(w0, w1);                 // G_SETSCISSOR
+        else if (op == 0xEDu) {                                   // G_SETSCISSOR
+            // Resoluciones propias (Resident Evil 2: 512 o 436 de ancho): el recorte completo da la pantalla
+            const uint32_t right = ((w1 >> 12) & 0xFFFu) / 4u, bottom = (w1 & 0xFFFu) / 4u;
+            if (g_colorWidth != 320u && g_colorWidth != 640u && g_colorWidth >= 400u && right == g_colorWidth && bottom >= 200u) {
+                g_screenW = (float)right; g_screenH = (float)bottom;
+            }
+            setScissor(w0, w1);
+        }
         else if (op == 0xFDu) { g_timgSiz = (w0>>19)&3u; g_timgWidth = (w0&0xFFFu)+1u; g_timgAddr = resolveAddr(w1); }  // G_SETTIMG
         else if (op == 0xF5u) setTile(w0, w1);                    // G_SETTILE
         else if (op == 0xF2u) setTileSize(w0, w1);                // G_SETTILESIZE
@@ -797,9 +853,10 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xFFu) {  // G_SETCIMG: el ancho da la resolucion de los rectangulos (320x240 o 640x480)
             g_colorImg = resolveAddr(w1);
             const uint32_t width = (w0 & 0xFFFu) + 1u;
+            g_colorWidth = width;
             if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) { g_screenW = (float)width; g_screenH = g_screenW * 0.75f; }
         }
-        else if (op == 0xFEu) g_depthImg = resolveAddr(w1);  // G_SETZIMG
+        else if (op == 0xFEu) g_lastDepthImg = g_depthImg = resolveAddr(w1);  // G_SETZIMG
         else if (op == 0xF6u) {
             // Un FILLRECT sobre el Z-buffer es el borrado de profundidad: lo hace glClear, no se dibuja
             if (g_depthImg != 0 && g_colorImg == g_depthImg) { g_stats.zClears++; continue; }
