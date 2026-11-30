@@ -1,4 +1,5 @@
 #include "RomPatcher.h"
+#include "TaskProgress.h"
 #include "../templates/android_ndk/app/src/main/cpp/gameshark.h"
 
 #include <algorithm>
@@ -115,13 +116,13 @@ namespace
         if (patch.size() < 4 + 12) { error = "parche BPS truncado"; return false; }
         const size_t end = patch.size() - 12;
         if (crc32Of(patch.data(), patch.size() - 4) != little32(patch.data() + patch.size() - 4))
-        { error = "el parche BPS esta danado (CRC32 propio incorrecto)"; return false; }
+        { error = "el parche BPS está dañado (CRC32 propio incorrecto)"; return false; }
         const uint32_t sourceCrc = little32(patch.data() + end), targetCrc = little32(patch.data() + end + 4);
         size_t at = 4;
         uint64_t sourceSize = 0, targetSize = 0, metadata = 0;
         if (!bpsNumber(patch, at, end, sourceSize) || !bpsNumber(patch, at, end, targetSize) || !bpsNumber(patch, at, end, metadata) ||
             targetSize > kMaxRom || metadata > end - at)
-        { error = "cabecera BPS no valida"; return false; }
+        { error = "cabecera BPS no válida"; return false; }
         at += static_cast<size_t>(metadata);
         std::vector<uint8_t> input;
         int order = -1;
@@ -132,7 +133,7 @@ namespace
         }
         if (order < 0)
         {
-            error = "esta ROM no es la que espera el parche BPS (tamano o CRC32 distintos: otra region o revision)";
+            error = "esta ROM no es la que espera el parche BPS (tamaño o CRC32 distintos: otra región o revisión)";
             return false;
         }
         if (order) notes = "el parche esperaba la ROM en otro orden de bytes; se ha convertido";
@@ -145,10 +146,10 @@ namespace
             if (!bpsNumber(patch, at, end, data)) break;
             const unsigned action = data & 3u;
             const uint64_t length = (data >> 2) + 1;
-            if (length > targetSize - out.size()) { error = "parche BPS no valido (escribe fuera de la ROM)"; return false; }
+            if (length > targetSize - out.size()) { error = "parche BPS no válido (escribe fuera de la ROM)"; return false; }
             if (action == 0)
             {
-                if (out.size() + length > input.size()) { error = "parche BPS no valido (lee fuera de la ROM)"; return false; }
+                if (out.size() + length > input.size()) { error = "parche BPS no válido (lee fuera de la ROM)"; return false; }
                 out.insert(out.end(), input.begin() + out.size(), input.begin() + static_cast<size_t>(out.size() + length));
             }
             else if (action == 1)
@@ -166,7 +167,7 @@ namespace
                 {
                     sourceAt += shift;
                     if (sourceAt < 0 || static_cast<uint64_t>(sourceAt) + length > input.size())
-                    { error = "parche BPS no valido (copia fuera de la ROM)"; return false; }
+                    { error = "parche BPS no válido (copia fuera de la ROM)"; return false; }
                     out.insert(out.end(), input.begin() + static_cast<size_t>(sourceAt), input.begin() + static_cast<size_t>(sourceAt + length));
                     sourceAt += static_cast<int64_t>(length);
                 }
@@ -174,7 +175,7 @@ namespace
                 {
                     targetAt += shift;
                     if (targetAt < 0 || static_cast<uint64_t>(targetAt) >= out.size())
-                    { error = "parche BPS no valido (copia adelantada)"; return false; }
+                    { error = "parche BPS no válido (copia adelantada)"; return false; }
                     for (uint64_t i = 0; i < length; ++i) out.push_back(out[static_cast<size_t>(targetAt++)]);  // puede solaparse
                 }
             }
@@ -248,7 +249,7 @@ namespace
         Reader in{ patch.data() + 4, patch.data() + patch.size() };
         const uint8_t header = in.byte();
         if (header & 1u) in.byte();  // compresor secundario declarado: solo importa si alguna ventana lo usa
-        if (header & 2u) { error = "el parche xdelta usa una tabla de codigos propia, no admitida"; return false; }
+        if (header & 2u) { error = "el parche xdelta usa una tabla de códigos propia, no admitida"; return false; }
         if (header & 4u) in.section(in.number());  // cabecera de aplicacion (nombres de archivo)
         std::vector<uint8_t> out;
         while (in.ok && in.at < in.end)
@@ -270,12 +271,12 @@ namespace
             if (window & 4u) for (int i = 0; i < 4; ++i) checksum = (checksum << 8) | body.byte();
             Reader data = body.section(dataLength), instructions = body.section(instructionLength), addresses = body.section(addressLength);
             if (!in.ok || !body.ok || targetLength > kMaxRom || out.size() + targetLength > kMaxRom)
-            { error = "parche xdelta truncado o no valido"; return false; }
+            { error = "parche xdelta truncado o no válido"; return false; }
             const std::vector<uint8_t>& origin = (window & 2u) ? out : source;
             if ((window & 3u) && (segmentAt > origin.size() || segmentLength > origin.size() - segmentAt))
             {
                 wrongSource = true;
-                error = "esta ROM es mas corta de lo que espera el parche xdelta (otra region o revision)";
+                error = "esta ROM es más corta de lo que espera el parche xdelta (otra región o revisión)";
                 return false;
             }
             const std::vector<uint8_t> segment((window & 3u) ? origin.begin() + static_cast<size_t>(segmentAt) : origin.begin(),
@@ -292,7 +293,7 @@ namespace
                 {
                     if (step->type == kNoop) continue;
                     const uint64_t size = step->size ? step->size : instructions.number();
-                    if (size > targetLength - piece.size()) { error = "parche xdelta no valido (ventana desbordada)"; return false; }
+                    if (size > targetLength - piece.size()) { error = "parche xdelta no válido (ventana desbordada)"; return false; }
                     if (step->type == kAdd)
                     {
                         const Reader bytes = data.section(size);
@@ -308,7 +309,7 @@ namespace
                         else if (step->mode == 1) address = here - addresses.number();
                         else if (step->mode < 6) address = near_[step->mode - 2] + addresses.number();
                         else address = same[(step->mode - 6) * 256 + addresses.byte()];
-                        if (!addresses.ok || address >= here) { error = "parche xdelta no valido (direccion de copia)"; return false; }
+                        if (!addresses.ok || address >= here) { error = "parche xdelta no válido (dirección de copia)"; return false; }
                         near_[nextNear] = address;
                         nextNear = (nextNear + 1) % 4;
                         same[address % same.size()] = address;
@@ -318,11 +319,11 @@ namespace
                     }
                 }
             }
-            if (!data.ok || piece.size() != targetLength) { error = "parche xdelta truncado o no valido"; return false; }
+            if (!data.ok || piece.size() != targetLength) { error = "parche xdelta truncado o no válido"; return false; }
             if ((window & 4u) && adler32Of(piece.data(), piece.size()) != checksum)
             {
                 wrongSource = true;
-                error = "esta ROM no es la que espera el parche xdelta (suma de control distinta: otra region o revision)";
+                error = "esta ROM no es la que espera el parche xdelta (suma de control distinta: otra región o revisión)";
                 return false;
             }
             out.insert(out.end(), piece.begin(), piece.end());
@@ -349,7 +350,7 @@ bool applyRomPatch(const std::vector<uint8_t>& source, const std::vector<uint8_t
 {
     notes.clear();
     error.clear();
-    if (source.size() < 0x1000) { error = "la ROM de origen no es valida"; return false; }
+    if (source.size() < 0x1000) { error = "la ROM de origen no es válida"; return false; }
     if (patch.size() >= 8 && std::memcmp(patch.data(), "PATCH", 5) == 0) return applyIps(source, patch, target, error);
     if (patch.size() >= 4 && std::memcmp(patch.data(), "BPS1", 4) == 0) return applyBps(source, patch, target, notes, error);
     if (patch.size() >= 5 && patch[0] == 0xD6 && patch[1] == 0xC3 && patch[2] == 0xC4)
@@ -493,3 +494,120 @@ std::vector<ModPatch> scanModPatches(const std::filesystem::path& modsRoot, cons
     });
     return found;
 }
+
+namespace
+{
+    std::string lowerAscii(std::string text)
+    {
+        for (char& ch : text)
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+        return text;
+    }
+
+    bool hasTag(const std::string& name, std::initializer_list<const char*> tags)
+    {
+        for (const char* tag : tags)
+            if (name.find(tag) != std::string::npos) return true;
+        return false;
+    }
+
+    // Palabra suelta: sin letras pegadas ("pal" si, "palace" no)
+    bool hasWord(const std::string& name, const std::string& word)
+    {
+        auto letter = [](char ch) { return ch >= 'a' && ch <= 'z'; };
+        for (size_t at = name.find(word); at != std::string::npos; at = name.find(word, at + 1))
+            if ((at == 0 || !letter(name[at - 1])) && (at + word.size() >= name.size() || !letter(name[at + word.size()]))) return true;
+        return false;
+    }
+
+    // Aviso para un .ips cuyo nombre nombra otra region o revision que la de la ROM (vacio si cuadra o no dice nada)
+    std::string ipsWarning(const std::string& file, const std::vector<uint8_t>& rom)
+    {
+        if (rom.size() < 0x40) return {};
+        const std::string name = lowerAscii(file);
+        const char country = static_cast<char>(rom[0x3E]);
+        const bool america = country == 'E', japan = country == 'J';
+        const bool europe = country && std::string("PDFSIUXY").find(country) != std::string::npos;
+        const std::string unchecked = " Un .ips no lo comprueba: el juego puede fallar.";
+        if (america || japan || europe)
+        {
+            const bool saysAmerica = hasTag(name, { "(u)", "(usa)", "(us)" });
+            const bool saysJapan = hasTag(name, { "(j)", "(japan)", "(jp)" });
+            const bool saysEurope = hasTag(name, { "(e)", "(europe)", "(eur)" }) || hasWord(name, "pal");
+            const bool saysNtsc = hasWord(name, "ntsc");
+            const bool fits = (saysAmerica && america) || (saysJapan && japan) || (saysEurope && europe) || (saysNtsc && !europe);
+            if ((saysAmerica || saysJapan || saysEurope || saysNtsc) && !fits)
+                return std::string("Parece hecho para la versión ") +
+                       (saysEurope ? "europea (PAL)" : saysJapan ? "japonesa" : saysAmerica ? "americana" : "NTSC") +
+                       " y tu ROM es " + (europe ? "europea" : japan ? "japonesa" : "americana") + "." + unchecked;
+        }
+        // Solo marcas entre parentesis: un "v1.1" suelto suele ser la version del propio mod
+        const int version = hasTag(name, { "(v1.0)" }) ? 0 : hasTag(name, { "(rev a)", "(rev 1)", "(v1.1)" }) ? 1
+                          : hasTag(name, { "(rev b)", "(rev 2)", "(v1.2)" }) ? 2 : -1;
+        if (version >= 0 && version != rom[0x3F])
+            return "Parece hecho para la revisión 1." + std::to_string(version) + " y tu ROM es la 1." +
+                   std::to_string(rom[0x3F]) + "." + unchecked;
+        return {};
+    }
+
+    int formatRank(const std::string& extension) { return extension == ".bps" ? 0 : extension == ".ips" ? 2 : 1; }
+}
+
+void checkModPatches(std::vector<ModPatch>& patches, const std::vector<uint8_t>& rom, TaskProgress* task)
+{
+    // Huella (FNV-1a y tamano) de la ROM que produce cada parche
+    std::vector<std::pair<uint64_t, size_t>> results(patches.size());
+    for (size_t i = 0; i < patches.size(); ++i)
+    {
+        if (taskCancelled(task)) return;
+        taskAdvance(task, static_cast<double>(i) / static_cast<double>(patches.size()));
+        ModPatch& mod = patches[i];
+        std::ifstream in(mod.path, std::ios::binary);
+        const std::vector<uint8_t> patch((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::vector<uint8_t> out;
+        std::string notes, error;
+        if (patch.empty()) { mod.problem = "no se pudo leer el parche"; continue; }
+        if (!applyRomPatch(rom, patch, out, notes, error)) { mod.problem = error; continue; }
+        uint64_t hash = 1469598103934665603ull;
+        for (const uint8_t byte : out) hash = (hash ^ byte) * 1099511628211ull;
+        results[i] = { hash, out.size() };
+        if (lowerAscii(utf8(mod.path.extension())) == ".ips") mod.warning = ipsWarning(mod.file, rom);
+    }
+
+    std::vector<bool> repeated(patches.size(), false);
+    for (size_t i = 0; i < patches.size(); ++i)
+    {
+        if (repeated[i] || !patches[i].problem.empty()) continue;
+        std::vector<size_t> same{ i };
+        for (size_t j = i + 1; j < patches.size(); ++j)
+            if (!repeated[j] && patches[j].problem.empty() && patches[j].type == patches[i].type && patches[j].mod == patches[i].mod &&
+                results[j] == results[i]) same.push_back(j);
+        auto rank = [&](size_t k) { return formatRank(lowerAscii(utf8(patches[k].path.extension()))); };
+        const size_t kept = *std::min_element(same.begin(), same.end(), [&](size_t a, size_t b) { return rank(a) < rank(b); });
+        for (const size_t k : same)
+        {
+            if (k == kept) continue;
+            repeated[k] = true;
+            patches[kept].twins.push_back(patches[k].file);
+        }
+    }
+    // Si la version .bps o .xdelta del mismo archivo se ha rechazado, el .ips seguramente tampoco es para esta ROM
+    for (ModPatch& ips : patches)
+    {
+        if (!ips.problem.empty() || !ips.warning.empty() || lowerAscii(utf8(ips.path.extension())) != ".ips") continue;
+        for (const ModPatch& other : patches)
+        {
+            if (other.problem.empty() || other.path.parent_path() != ips.path.parent_path() || other.path.stem() != ips.path.stem()) continue;
+            ips.warning = "La versión " + utf8(other.path.extension()) + " del mismo parche no sirve para tu ROM: este .ips seguramente tampoco.";
+        }
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < patches.size(); ++i)
+    {
+        if (repeated[i]) continue;
+        if (count != i) patches[count] = std::move(patches[i]);
+        ++count;
+    }
+    patches.resize(count);
+}
+

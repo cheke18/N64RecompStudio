@@ -516,8 +516,10 @@ struct Analysis
 };
 
 // En el hilo de trabajo. false: no se reconoce la ROM o se ha cancelado
-static bool analyzeInBackground(const std::string& path, TaskProgress& progress, Analysis& out)
+// `checkMods`: ademas prueba los parches con esta ROM (solo con la original: es la base de la copia parcheada)
+static bool analyzeInBackground(const std::string& path, TaskProgress& progress, Analysis& out, bool checkMods)
 {
+    if (checkMods) progress.range(0.0f, 0.9f);
     auto analyzer = std::make_shared<RomAnalyzer>();
     analyzer->setTask(&progress);
     const bool ok = analyzer->loadRom(path);
@@ -527,6 +529,13 @@ static bool analyzeInBackground(const std::string& path, TaskProgress& progress,
     const std::string id = sanitizeId(header.gameId);
     const std::filesystem::path root = findModsRoot(getExeDir());
     out.patches = scanModPatches(root, id);
+    if (checkMods && !out.patches.empty())
+    {
+        progress.range(0.9f, 1.0f);
+        progress.step("Comprobando los parches de mods", 0.0f, 1.0f);
+        checkModPatches(out.patches, analyzer->getRomData(), &progress);
+        if (progress.cancelled()) return false;
+    }
     out.mods = scanModEntries(root, id, header.crc1, header.crc2);
     out.logo = findGameLogoFile(getExeDir(), id);
     out.analyzer = analyzer;
@@ -552,6 +561,13 @@ static void publishAnalysis(const Analysis& result, const std::string& path, con
         g_view.selected = std::move(selected);
         g_view.mods = result.mods;
         g_originalId = sanitizeId(result.analyzer->getHeader().gameId);
+        for (const ModPatch& mod : g_view.patches)
+        {
+            const std::string name = "Parche " + mod.mod + " / " + mod.file;
+            if (!mod.problem.empty()) appendLog(name + ": no sirve para esta ROM (" + mod.problem + ")", LogCategory::RomLoad);
+            if (!mod.warning.empty()) appendLog(name + ": " + mod.warning, LogCategory::RomLoad);
+            for (const std::string& twin : mod.twins) appendLog(name + ": mismo resultado que " + twin, LogCategory::RomLoad);
+        }
     }
     g_view.loaded = true;
     g_view.header = result.analyzer->getHeader();
@@ -580,7 +596,7 @@ static void startRomAnalysis(const std::string& path, const std::vector<std::str
     const StageState previous = g_view.stages[StageRom];
     startTask("Analizando la ROM", StageRom, [path, applied, previous](TaskProgress& progress) -> TaskRunner::Done {
         auto result = std::make_shared<Analysis>();
-        const bool ok = analyzeInBackground(path, progress, *result);
+        const bool ok = analyzeInBackground(path, progress, *result, applied.empty());
         const bool cancelled = !ok && progress.cancelled();
         return [=]() {
             if (ok)
@@ -655,7 +671,7 @@ static void startApplyPatches()
         if (problem.empty() && !progress.cancelled())
         {
             progress.range(0.1f, 1.0f);
-            if (analyzeInBackground(draft.string(), progress, *result))
+            if (analyzeInBackground(draft.string(), progress, *result, false))
             {
                 std::filesystem::rename(draft, copy, ec);
                 if (ec) problem = "No se pudo guardar la copia parcheada: " + ec.message();

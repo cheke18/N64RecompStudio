@@ -90,6 +90,22 @@ namespace
                       ImGui::GetColorU32(ImGuiCol_TextDisabled), hint);
     }
 
+    // Casilla de un parche, con lo que checkModPatches haya anotado de el
+    void drawPatch(StudioState& state, size_t index)
+    {
+        const ModPatch& patch = state.patches[index];
+        const ImVec4 dim = ImGui::GetStyle().Colors[ImGuiCol_TextDisabled];
+        bool marked = state.selected[index] != 0;
+        const std::string label = patch.file + "##patch" + std::to_string(index);
+        if (ImGui::Checkbox(label.c_str(), &marked)) state.selected[index] = marked ? 1 : 0;
+        ImGui::SetItemTooltip("%s", patch.file.c_str());
+        ImGui::Indent();
+        for (const std::string& twin : patch.twins) wrapped(dim, "Incluye " + twin + " (mismo resultado)");
+        if (!patch.warning.empty()) wrapped(kOrange, patch.warning);
+        if (!patch.problem.empty()) wrapped(dim, patch.problem);
+        ImGui::Unindent();
+    }
+
     // Una columna de la lista de mods
     void drawModColumn(StudioState& state, const char* type, const char* title, float width, float height)
     {
@@ -97,6 +113,8 @@ namespace
         const auto count = std::count_if(state.mods.begin(), state.mods.end(), [&](const ModEntry& m) { return m.type == type; });
         ImGui::TextColored(kYellow, "%s (%d)", title, static_cast<int>(count));
         ImGui::Separator();
+        // La columna admite desplazamiento lateral por los nombres de archivo largos: los textos se ajustan a lo que se ve
+        ImGui::PushTextWrapPos(ImGui::GetWindowWidth() - 24.0f);
         if (!count)
         {
             wrapped(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled],
@@ -123,22 +141,24 @@ namespace
             }
             else
             {
-                bool any = false;
+                // Primero los que sirven; los demas quedan plegados, con el motivo
+                std::vector<size_t> usable, unusable;
                 for (size_t i = 0; i < state.patches.size(); ++i)
+                    if (state.patches[i].type == type && state.patches[i].mod == mod.name)
+                        (state.patches[i].problem.empty() ? usable : unusable).push_back(i);
+                for (const size_t i : usable) drawPatch(state, i);
+                if (usable.empty() && unusable.empty()) ImGui::TextDisabled("Sin parche .bps / .ips / .xdelta");
+                else if (usable.empty()) wrapped(kOrange, "Ninguno de sus parches sirve para esta ROM.");
+                if (!unusable.empty() && ImGui::TreeNode("other", "No sirven para esta ROM (%d)", static_cast<int>(unusable.size())))
                 {
-                    const ModPatch& patch = state.patches[i];
-                    if (patch.type != type || patch.mod != mod.name) continue;
-                    any = true;
-                    bool marked = state.selected[i] != 0;
-                    const std::string label = patch.file + "##patch" + std::to_string(i);
-                    if (ImGui::Checkbox(label.c_str(), &marked)) state.selected[i] = marked ? 1 : 0;
-                    ImGui::SetItemTooltip("%s", patch.file.c_str());
+                    for (const size_t i : unusable) drawPatch(state, i);
+                    ImGui::TreePop();
                 }
-                if (!any) ImGui::TextDisabled("Sin parche .bps / .ips / .xdelta");
             }
             ImGui::Spacing();
             ImGui::PopID();
         }
+        ImGui::PopTextWrapPos();
         ImGui::EndChild();
     }
 }
@@ -287,11 +307,13 @@ SummaryAction drawSummary(StudioState& state, bool busy)
     const float height = std::max(190.0f, ImGui::GetContentRegionAvail().y - footer);
     const float column = (ImGui::GetContentRegionAvail().x - spacing * 2.0f) / 3.0f;
     ImGui::BeginDisabled(busy);
+    ImGui::PushID(h.gameId.c_str());  // otro juego empieza con las listas arriba y plegadas
     drawModColumn(state, "Traducciones", "TRADUCCIONES", column, height);
     ImGui::SameLine();
     drawModColumn(state, "Hacks", "HACKS", column, height);
     ImGui::SameLine();
     drawModColumn(state, "Trucos", "TRUCOS", column, height);
+    ImGui::PopID();
 
     const int marked = static_cast<int>(std::count(state.selected.begin(), state.selected.end(), 1));
     ImGui::BeginDisabled(!marked);

@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+class TaskProgress;
+
 // Parches de ROM (IPS, BPS y xdelta / VCDIFF) y lectura de la carpeta de mods que organiza N64ModFinder:
 // mods/<GAMEID>/<Tipo>/<mod>/mod.txt
 
@@ -21,6 +23,10 @@ struct ModPatch {
     std::string file;      // ruta del parche dentro del mod (UTF-8), como en mod.txt
     std::string language;  // idioma declarado, si lo hay
     std::filesystem::path path;
+    // Los rellena checkModPatches
+    std::string problem;             // no se puede aplicar a la ROM cargada: motivo
+    std::string warning;             // se aplica, pero su nombre apunta a otra region o revision
+    std::vector<std::string> twins;  // otros archivos del mod que dan exactamente la misma ROM (no se listan aparte)
 };
 
 // Carpeta `mods` junto a `start` o en una carpeta superior (vacia si no hay)
@@ -41,3 +47,8 @@ std::vector<ModEntry> scanModEntries(const std::filesystem::path& modsRoot, cons
 
 // Parches de mods/<gameId>/Traducciones y /Hacks, segun la linea `parches=` de cada mod.txt
 std::vector<ModPatch> scanModPatches(const std::filesystem::path& modsRoot, const std::string& gameId);
+
+// Prueba cada parche con la ROM cargada (`rom` en big endian) y limpia la lista: anota los que no sirven, deja uno
+// solo de los que, dentro de un mod, producen la misma ROM (antes .bps, despues .xdelta y por ultimo .ips) y avisa
+// en los .ips de otra region o revision, porque ese formato no lo comprueba. `task`: avance (0..1) y cancelacion
+void checkModPatches(std::vector<ModPatch>& patches, const std::vector<uint8_t>& rom, TaskProgress* task = nullptr);
