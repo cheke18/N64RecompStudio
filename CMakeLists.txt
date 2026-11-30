@@ -21,6 +21,7 @@ add_library(studio_core STATIC
     src/BootEmulator.cpp
     src/RecompilerEngine.cpp
     src/AndroidExporter.cpp
+    src/RomPatcher.cpp
 )
 
 target_include_directories(studio_core PUBLIC

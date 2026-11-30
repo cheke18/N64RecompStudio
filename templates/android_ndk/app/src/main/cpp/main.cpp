@@ -4,6 +4,8 @@
 #include "menu_overlay.h"
 #include "savestate.h"
 #include "guest_sched.h"
+#include "gameshark.h"
+#include <dirent.h>
 #include "mips_interp.h"
 #include "rsp_lle.h"
 #include <sys/stat.h>
@@ -257,6 +259,9 @@ static std::atomic<uint32_t> g_dpCountdown{ 0 };  // ...y retrazos que faltan pa
 // consola van a 30 porque el dibujo no da para mas: a 60 correrian el doble (Donkey Kong 64)
 static std::atomic<uint32_t> g_defaultRetraces{ 1 };  // el del juego
 static std::atomic<uint32_t> g_frameRetraces{ 1 };    // el que se aplica: el menu puede cambiarlo
+// El menu solo ofrece 60 / 30 FPS en los juegos que pueden ir a 60 sin acelerarse
+static std::atomic<bool> g_supports60{ false };
+static std::atomic<uint32_t> g_newFrames{ 0 };         // cambios de framebuffer visible desde la ultima medida
 
 extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
     uint32_t taskVaddr = (uint32_t)ctx->r4;
@@ -1017,6 +1022,7 @@ static void vblankThreadMain() {
             }
             pulseOsEventQueues(g_rdram, true);  // avisa tambien a quien espera (colas sin remitente, p. ej. temporizadores)
             if (g_stepVblanks.load() > 0) --g_stepVblanks;
+            gameshark::apply(g_rdram);  // trucos activos, una vez por retrazo como el GameShark
         }
         gsched::watchdog();
         static uint32_t s_flush = 0;
@@ -1260,7 +1266,13 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     g_lastMmioWrite = paddr;
     g_mmioOps++;
     if (paddr == 0x08010000u) { flashCommand(val); return; }
-    if (paddr == 0x04400004u) { g_viOrigin = val & 0x007FFFFFu; return; }
+    if (paddr == 0x04400004u) {
+        const uint32_t origin = val & 0x007FFFFFu;
+        static uint32_t s_buffer = 0;  // los dos campos entrelazados de un mismo cuadro estan a pocas lineas
+        if (origin > s_buffer + 0x1000u || s_buffer > origin + 0x1000u) { s_buffer = origin; ++g_newFrames; }
+        g_viOrigin = origin;
+        return;
+    }
     if (paddr == 0x04400010u) { g_miIntr.fetch_and(~0x08u); return; }
     if (paddr >= 0x04000000u && paddr < 0x04001000u) { rcp_hle_write_dmem(paddr, val); return; }
     static uint32_t s_spMemAddr = 0, s_spDramAddr = 0;
@@ -2144,9 +2156,41 @@ static void stateTick() {
 static void applySettings() {
     rcp_hle_set_stretch(menu_settings().fullScreen);
     audio_out_set_volume(menu_settings().volume);
-    const int fps = menu_settings().fpsLimit;
+    const int fps = g_supports60.load() ? menu_settings().fpsLimit : 0;  // sin la opcion manda el ritmo del juego
     g_frameRetraces = fps == 30 ? 2u : fps == 60 ? 1u : g_defaultRetraces.load();
     g_padDirty = true;
+}
+
+static void showFrameRateOption() {
+    menu_set_frame_rate(g_defaultRetraces.load() == 2u ? 30 : 60, gsched::active() && g_supports60.load());
+}
+
+// Comprobados a 60 sin acelerarse; los demas se reconocen al verlos (ver detectFrameRate)
+static void loadFrameRateSupport() {
+    const bool known = g_romCopy.size() >= 0x40 && std::memcmp(g_romCopy.data() + 0x3B, "NGE", 3) == 0;
+    bool seen = false;
+    if (!g_saveDir.empty()) if (FILE* f = std::fopen((g_saveDir + "/fps60").c_str(), "r")) { seen = true; std::fclose(f); }
+    g_supports60 = known || seen;
+}
+
+// Un juego que a su ritmo de fabrica presenta 50 o mas cuadros distintos por segundo durante 10 s seguidos puede ir
+// a 60: la opcion aparece en su menu y se recuerda. Los que van a 20 o 30 nunca la ven
+static void detectFrameRate() {
+    static uint64_t s_last = 0;
+    static int s_streak = 0;
+    const uint64_t now = perfNowNs();
+    if (now - s_last < 1000000000ull) return;
+    const double seconds = (now - s_last) / 1e9;
+    s_last = now;
+    const double fps = g_newFrames.exchange(0) / seconds;
+    if (g_supports60.load() || g_emuPaused.load() || g_defaultRetraces.load() != 1u || !gsched::active() || seconds > 1.5) { s_streak = 0; return; }
+    s_streak = (fps >= 50.0 && fps <= 66.0) ? s_streak + 1 : 0;
+    if (s_streak < 10) return;
+    g_supports60 = true;
+    if (!g_saveDir.empty()) if (FILE* f = std::fopen((g_saveDir + "/fps60").c_str(), "w")) std::fclose(f);
+    LOGI("El juego va a 60 FPS: el menu ofrece el limite 60 / 30");
+    showFrameRateOption();
+    applySettings();
 }
 
 // Reiniciar: el codigo recompilado no puede deshacer sus hilos, asi que se relanza el proceso
@@ -2176,6 +2220,124 @@ static void restartApp() {
     menu_set_status("No se pudo reiniciar");
 }
 
+// ---- Trucos GameShark: assets/mods/ del APK y <datos externos de la app>/mods/ --------------
+static bool isCheatFile(const std::string& name) {
+    std::string low = name;
+    for (char& c : low) c = (char)std::tolower((unsigned char)c);
+    const auto ends = [&low](const char* suffix) {
+        const size_t n = std::strlen(suffix);
+        return low.size() >= n && low.compare(low.size() - n, n, suffix) == 0;
+    };
+    return (ends(".cht") || ends(".txt")) && !ends("mod.txt");  // mod.txt describe el mod, no lleva codigos
+}
+
+constexpr size_t kMaxCheatFile = 4u * 1024u * 1024u;
+
+static void collectCheatFiles(const std::string& folder, int depth, std::vector<std::string>& out) {
+    DIR* dir = opendir(folder.c_str());
+    if (!dir) return;
+    while (const dirent* entry = readdir(dir)) {
+        if (entry->d_name[0] == '.') continue;
+        const std::string path = folder + "/" + entry->d_name;
+        struct stat info{};
+        if (stat(path.c_str(), &info) != 0) continue;
+        if (S_ISDIR(info.st_mode)) { if (depth < 3) collectCheatFiles(path, depth + 1, out); }
+        else if (isCheatFile(path) && (size_t)info.st_size <= kMaxCheatFile && out.size() < 200) out.push_back(path);
+    }
+    closedir(dir);
+}
+
+// Carpeta externa propia de la app. getExternalFilesDir la crea: Android no deja hacerlo con mkdir
+static std::string externalFilesFolder(struct android_app* app) {
+    std::string path;
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return path;
+    if (env->PushLocalFrame(16) == 0) {
+        jclass activity = env->GetObjectClass(app->activity->clazz);
+        jmethodID get = env->GetMethodID(activity, "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
+        jobject file = get ? env->CallObjectMethod(app->activity->clazz, get, nullptr) : nullptr;
+        if (file && !env->ExceptionCheck()) {
+            jclass type = env->GetObjectClass(file);
+            jstring text = (jstring)env->CallObjectMethod(file, env->GetMethodID(type, "getAbsolutePath", "()Ljava/lang/String;"));
+            if (text && !env->ExceptionCheck()) {
+                const char* chars = env->GetStringUTFChars(text, nullptr);
+                if (chars) { path = chars; env->ReleaseStringUTFChars(text, chars); }
+            }
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+    }
+    vm->DetachCurrentThread();
+    return path;
+}
+
+// Los trucos activos se recuerdan por su nombre en la carpeta de partidas de esta ROM
+static void saveCheats() {
+    if (g_saveDir.empty()) return;
+    const std::string path = g_saveDir + "/cheats.cfg";
+    if (FILE* f = std::fopen(path.c_str(), "w")) {
+        for (int i = 0; i < gameshark::count(); ++i)
+            if (gameshark::enabled(i)) std::fprintf(f, "%s\n", gameshark::at(i).name.c_str());
+        std::fclose(f);
+    }
+}
+
+static void loadCheats(struct android_app* app) {
+    std::vector<gameshark::Cheat> cheats;
+    const uint32_t crc1 = g_romCopy.size() >= 0x18 ? readBE32(g_romCopy.data() + 0x10) : 0u;
+    const uint32_t crc2 = g_romCopy.size() >= 0x18 ? readBE32(g_romCopy.data() + 0x14) : 0u;
+    if (AAssetManager* manager = app->activity->assetManager) {
+        std::vector<std::string> names;
+        if (AAssetDir* dir = AAssetManager_openDir(manager, "mods")) {
+            while (const char* name = AAssetDir_getNextFileName(dir)) if (isCheatFile(name)) names.push_back(name);
+            AAssetDir_close(dir);
+        }
+        std::sort(names.begin(), names.end());
+        for (const std::string& name : names) {
+            AAsset* asset = AAssetManager_open(manager, ("mods/" + name).c_str(), AASSET_MODE_BUFFER);
+            if (!asset) continue;
+            const void* data = AAsset_getBuffer(asset);
+            const size_t size = (size_t)AAsset_getLength(asset);
+            if (data && size <= kMaxCheatFile) gameshark::parse(std::string((const char*)data, size), crc1, crc2, cheats);
+            AAsset_close(asset);
+        }
+    }
+    std::string folder = externalFilesFolder(app);
+    if (!folder.empty()) {
+        folder += "/mods";
+        mkdir(folder.c_str(), 0770);
+        std::vector<std::string> files;
+        collectCheatFiles(folder, 0, files);
+        std::sort(files.begin(), files.end());
+        for (const std::string& path : files) {
+            FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) continue;
+            std::string text;
+            char block[4096];
+            for (size_t n; text.size() <= kMaxCheatFile && (n = std::fread(block, 1, sizeof(block), f)) > 0;) text.append(block, n);
+            std::fclose(f);
+            gameshark::parse(text, crc1, crc2, cheats);
+        }
+        const size_t android = folder.find("Android/data/");
+        menu_set_cheat_folder((android == std::string::npos ? folder : folder.substr(android)).c_str());
+    }
+    gameshark::load(std::move(cheats));
+    if (!g_saveDir.empty()) {
+        if (FILE* f = std::fopen((g_saveDir + "/cheats.cfg").c_str(), "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof(line), f)) {
+                std::string name = line;
+                while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) name.pop_back();
+                for (int i = 0; i < gameshark::count(); ++i)
+                    if (!gameshark::enabled(i) && gameshark::at(i).name == name) { gameshark::setEnabled(i, true); break; }
+            }
+            std::fclose(f);
+        }
+    }
+    LOGI("Trucos: %d leidos, %d activos", gameshark::count(), gameshark::enabledCount());
+}
+
 static void applyMenu(MenuAction action) {
     switch (action) {
         case MenuAction::None: return;
@@ -2185,6 +2347,10 @@ static void applyMenu(MenuAction action) {
         case MenuAction::SaveState: if (!g_stateOp.active) startStateOp(false); break;
         case MenuAction::LoadState: if (!g_stateOp.active) startStateOp(true); break;
         case MenuAction::Reset: restartApp(); break;
+        case MenuAction::CheatsChanged:
+            saveCheats();
+            LOGI("Trucos: %d activos", gameshark::enabledCount());
+            break;
     }
     g_padDirty = true;
 }
@@ -2394,6 +2560,7 @@ extern "C" void android_main(struct android_app* state) {
         if (state->activity->assetManager) { loadRomFromAssets(state->activity->assetManager); loadControlsAtlas(state); }
         rcp_hle_init();
         loadSaves(state->activity->internalDataPath);
+        loadCheats(state);  // antes de arrancar los hilos del juego
     }
     menu_init(state);
     applySettings();
@@ -2408,7 +2575,9 @@ extern "C" void android_main(struct android_app* state) {
     } else {
         LOGI("Actividad recreada: el juego continua donde estaba");
     }
-    menu_set_frame_rate(g_defaultRetraces.load() == 2u ? 30 : 60, gsched::active());
+    loadFrameRateSupport();
+    showFrameRateOption();
+    applySettings();
     uint32_t f = 0, frameSeq = 0;
     uint64_t lastDraw = 0;
     while (state && !state->destroyRequested) {
@@ -2418,6 +2587,7 @@ extern "C" void android_main(struct android_app* state) {
         if (state->destroyRequested) break;
         if (!ownsUi()) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
         if (g_background.load()) continue;
+        detectFrameRate();
         static uint32_t s_statusFrame = 0;
         if (f % 120 == 1 && s_statusFrame != f) {
             s_statusFrame = f;

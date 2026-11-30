@@ -2,6 +2,8 @@
 // vuelve a componer cuando algo cambia; GL lo dibuja como una textura que se desliza desde la izquierda.
 #include "menu_overlay.h"
 
+#include "gameshark.h"
+
 #include <GLES3/gl3.h>
 #include <android/asset_manager.h>
 #include <android/log.h>
@@ -27,9 +29,12 @@ constexpr int kVisibleOpacity = 20;  // por debajo no se recuerda como opacidad 
 // Version de los controles de fabrica: al cambiarla, los ajustes guardados toman la opacidad nueva
 constexpr int kPadDefaults = 2;
 
-enum Item { NONE = -1, CLOSE, OPACITY, TOGGLE_PAD, SLOT1, SLOT2, SLOT3, SAVE, LOAD, ASPECT, FRAME_RATE, VOLUME, RESUME, RESET, ITEM_COUNT };
+constexpr int kCheatRows = 8;  // trucos por pagina
+// Hasta CHEATS, la pagina principal; desde CH_BACK, la pagina "Mods / Trucos"
+enum Item { NONE = -1, CLOSE, OPACITY, TOGGLE_PAD, SLOT1, SLOT2, SLOT3, SAVE, LOAD, ASPECT, FRAME_RATE, VOLUME, RESUME, RESET, CHEATS,
+            CH_BACK, CH_ROW0, CH_PREV = CH_ROW0 + kCheatRows, CH_NEXT, CH_ALL_OFF, ITEM_COUNT };
 struct Box { float x, y, w, h; };
-const Box kBoxes[ITEM_COUNT] = {
+Box kBoxes[ITEM_COUNT] = {  // la fila del volumen sube si el juego no tiene la de FPS
     { 776, 30, 76, 76 },                                                // cerrar
     { 48, 196, 492, 76 }, { 660, 196, 192, 76 },                        // opacidad, mostrar / ocultar
     { 48, 356, 257, 76 }, { 321.5f, 356, 257, 76 }, { 595, 356, 257, 76 },  // ranuras
@@ -38,6 +43,12 @@ const Box kBoxes[ITEM_COUNT] = {
     { 560, 736, 292, 72 },                                              // limite de FPS
     { 116, 822, 604, 72 },                                              // volumen
     { 48, 924, 394, 86 }, { 458, 924, 394, 86 },                        // reanudar, reiniciar
+    { 430, 30, 320, 76 },                                               // mods / trucos
+    { 776, 30, 76, 76 },                                                // trucos: volver
+    { 48, 176, 804, 76 }, { 48, 260, 804, 76 }, { 48, 344, 804, 76 }, { 48, 428, 804, 76 },   // trucos: filas
+    { 48, 512, 804, 76 }, { 48, 596, 804, 76 }, { 48, 680, 804, 76 }, { 48, 764, 804, 76 },
+    { 48, 850, 394, 68 }, { 458, 850, 394, 68 },                        // anterior, siguiente
+    { 48, 926, 804, 60 },                                               // desactivar todos
 };
 
 // ---- Piezas del atlas (rectangulo en menu_atlas.jpg, 864 x 1152) ---------------------------
@@ -60,6 +71,9 @@ std::string g_status, g_slotInfo[kMenuSlots];
 bool g_open = false, g_dirty = true, g_settingsUnsaved = false, g_padFocus = false;
 float g_progress = 0.f;  // 0 cerrado, 1 abierto
 uint64_t g_lastDrawNs = 0, g_resetArmedUntil = 0;
+bool g_cheatPage = false;  // pagina "Mods / Trucos" abierta
+int g_page = 0;
+std::string g_cheatFolder;
 int g_focus = RESUME, g_pressed = NONE;
 int g_pointer = -1;      // dedo que maneja el panel abierto
 int g_edgePointer = -1;  // dedo que empezo en el borde con el menu cerrado
@@ -288,13 +302,69 @@ void slider(Painter& p, int item, int value) {
     p.icon(KNOB, knob, cy, 56.f);
 }
 
+int cheatPages() { return std::max(1, (gameshark::count() + kCheatRows - 1) / kCheatRows); }
+
+// true si el elemento existe en la pagina visible
+bool visible(int item) {
+    if (!g_cheatPage) return item <= CHEATS && (item != FRAME_RATE || g_fpsAdjustable) && (item != CHEATS || gameshark::count() > 0);
+    if (item >= CH_ROW0 && item < CH_ROW0 + kCheatRows) return g_page * kCheatRows + item - CH_ROW0 < gameshark::count();
+    if (item == CH_PREV || item == CH_NEXT) return cheatPages() > 1;
+    if (item == CH_ALL_OFF) return gameshark::count() > 0;
+    return item == CH_BACK;
+}
+
+// Primeros `limit` caracteres (no bytes) de un texto UTF-8
+std::string shorten(const std::string& text, size_t limit) {
+    size_t characters = 0;
+    for (size_t i = 0; i < text.size(); ++i)
+        if (((unsigned char)text[i] & 0xC0) != 0x80 && ++characters > limit) return text.substr(0, i) + "\u2026";
+    return text;
+}
+
+void focusOutline(Painter& p) {
+    if (!g_padFocus || !visible(g_focus)) return;
+    const Box& b = kBoxes[g_focus];
+    p.roundRect({ b.x - 6.f, b.y - 6.f, b.w + 12.f, b.h + 12.f }, 20.f, 0xFFFFD257u, 5.f);
+}
+
+void composeCheats(Painter& p) {
+    p.icon(I_STATE, 70.f, 68.f, 46.f);
+    p.text("Mods / Trucos", 116.f, 85.f, 50.f, kWhite, j.alignLeft, true);
+    button(p, CH_BACK, "");
+    p.icon(I_BACK, kBoxes[CH_BACK].x + 38.f, kBoxes[CH_BACK].y + 38.f, 36.f);
+    const int total = gameshark::count();  // la pagina solo existe si hay alguno
+    std::string summary = std::to_string(total) + " trucos, " + std::to_string(gameshark::enabledCount()) + " activos";
+    if (cheatPages() > 1) summary += "  -  pagina " + std::to_string(g_page + 1) + " de " + std::to_string(cheatPages());
+    p.text(summary, 48.f, 150.f, 28.f, kGrey, j.alignLeft);
+    for (int row = 0; row < kCheatRows; ++row) {
+        const int item = CH_ROW0 + row, index = g_page * kCheatRows + row;
+        if (!visible(item)) continue;
+        const Box& b = kBoxes[item];
+        const bool on = gameshark::enabled(index), usable = gameshark::at(index).usable;
+        p.sliced(on || g_pressed == item ? BUTTON_ON : BUTTON, b, 16, 19.f, usable ? 255 : 130);
+        p.text(shorten(gameshark::at(index).name, usable ? 38 : 30), b.x + 24.f, b.y + 49.f, 30.f, usable ? kWhite : kDim, j.alignLeft);
+        p.text(!usable ? "No compatible" : on ? "ON" : "OFF", b.x + b.w - 28.f, b.y + 50.f, usable ? 36.f : 26.f,
+               on ? 0xFFFFD257u : usable ? kGrey : kDim, j.alignRight, on);
+    }
+    if (cheatPages() > 1) { button(p, CH_PREV, "Anterior"); button(p, CH_NEXT, "Siguiente"); }
+    button(p, CH_ALL_OFF, "Desactivar todos");
+    p.text("Codigos 80, 81, D0 y D1, aplicados en cada retrazo", 450.f, 1008.f, 20.f, kDim, j.alignCenter);
+    p.text("Mas trucos (.cht / .txt): " + g_cheatFolder, 450.f, 1030.f, 18.f, kDim, j.alignCenter);
+    focusOutline(p);
+}
+
 void composePanel(Painter& p, float height) {
     p.sliced(PANEL, { 0.f, 0.f, kPanelW, height }, 20, 34.f, 232);  // translucido: el juego se adivina detras
+    if (g_cheatPage) { composeCheats(p); return; }
 
     p.icon(I_PAUSE, 70.f, 68.f, 46.f);
     p.text("Pausa", 116.f, 85.f, 50.f, kWhite, j.alignLeft, true);
     button(p, CLOSE, "");
     p.icon(I_BACK, kBoxes[CLOSE].x + 38.f, kBoxes[CLOSE].y + 38.f, 36.f);
+    if (visible(CHEATS)) {  // cada menu es el de su juego: sin trucos no hay boton
+        const int active = gameshark::enabledCount();
+        button(p, CHEATS, active ? "Mods / Trucos (" + std::to_string(active) + ")" : "Mods / Trucos", active > 0, PIECE_COUNT, 30.f);
+    }
 
     p.icon(I_PAD, 72.f, 160.f, 44.f);
     p.text("Controles táctiles", 112.f, 171.f, 32.f, kGrey, j.alignLeft, true);
@@ -314,22 +384,20 @@ void composePanel(Painter& p, float height) {
     p.text("Pantalla y audio", 112.f, 633.f, 32.f, kGrey, j.alignLeft, true);
     p.text("Relación de aspecto", 48.f, 699.f, 32.f, kWhite, j.alignLeft);
     button(p, ASPECT, g_set.fullScreen ? "Completa" : "4:3");
-    p.text("Límite de FPS", 48.f, 783.f, 32.f, kWhite, j.alignLeft);
-    if (g_fpsAdjustable) button(p, FRAME_RATE, std::to_string(shownFps()) + " FPS");
-    else p.text("Según el juego", 852.f, 783.f, 28.f, kDim, j.alignRight);
-    p.icon(I_SPEAKER, 76.f, 858.f, 46.f);
+    if (g_fpsAdjustable) {  // solo los juegos que pueden ir a 60
+        p.text("Límite de FPS", 48.f, 783.f, 32.f, kWhite, j.alignLeft);
+        button(p, FRAME_RATE, std::to_string(shownFps()) + " FPS");
+    }
+    p.icon(I_SPEAKER, 76.f, kBoxes[VOLUME].y + 36.f, 46.f);
     slider(p, VOLUME, g_set.volume);
-    p.text(std::to_string(g_set.volume) + " %", 852.f, 869.f, 30.f, kWhite, j.alignRight);
+    p.text(std::to_string(g_set.volume) + " %", 852.f, kBoxes[VOLUME].y + 47.f, 30.f, kWhite, j.alignRight);
 
     button(p, RESUME, "Reanudar", false, PIECE_COUNT, 36.f);
     button(p, RESET, g_resetArmedUntil ? "¿Reiniciar? Toca otra vez" : "Reiniciar", g_resetArmedUntil != 0, PIECE_COUNT,
            g_resetArmedUntil ? 28.f : 36.f);
     p.text("Atrás o Select abren y cierran el menú", 450.f, 1048.f, 24.f, kDim, j.alignCenter);
 
-    if (g_padFocus) {
-        const Box& b = kBoxes[g_focus];
-        p.roundRect({ b.x - 6.f, b.y - 6.f, b.w + 12.f, b.h + 12.f }, 20.f, 0xFFFFD257u, 5.f);
-    }
+    focusOutline(p);
 }
 
 // ---- GL --------------------------------------------------------------------------------------
@@ -385,7 +453,7 @@ void quad(GLuint texture, float x, float y, float w, float h, int screenW, int s
 MenuAction open() {
     if (g_open) return MenuAction::None;
     g_open = true; g_dirty = true; g_pressed = NONE; g_pointer = -1; g_focus = RESUME; g_padFocus = false;
-    g_status.clear(); g_resetArmedUntil = 0; g_lastDrawNs = nowNs();
+    g_status.clear(); g_resetArmedUntil = 0; g_lastDrawNs = nowNs(); g_cheatPage = false;
     return MenuAction::Opened;
 }
 
@@ -409,8 +477,21 @@ MenuAction setSlider(int item, int value) {
 MenuAction activate(int item) {
     g_dirty = true;
     if (item != RESET) g_resetArmedUntil = 0;
+    if (item >= CH_ROW0 && item < CH_ROW0 + kCheatRows) {
+        const int index = g_page * kCheatRows + item - CH_ROW0;
+        if (index >= gameshark::count() || !gameshark::at(index).usable) return MenuAction::None;
+        gameshark::setEnabled(index, !gameshark::enabled(index));
+        return MenuAction::CheatsChanged;
+    }
     switch (item) {
         case CLOSE: case RESUME: return close();
+        case CHEATS: g_cheatPage = true; g_page = 0; g_focus = gameshark::count() ? CH_ROW0 : CH_BACK; return MenuAction::None;
+        case CH_BACK: g_cheatPage = false; g_focus = CHEATS; return MenuAction::None;
+        case CH_PREV: g_page = (g_page + cheatPages() - 1) % cheatPages(); return MenuAction::None;
+        case CH_NEXT: g_page = (g_page + 1) % cheatPages(); return MenuAction::None;
+        case CH_ALL_OFF:
+            for (int i = 0; i < gameshark::count(); ++i) gameshark::setEnabled(i, false);
+            return MenuAction::CheatsChanged;
         case TOGGLE_PAD:
             if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
             g_set.padOpacity = g_set.padOpacity > 0 ? 0 : g_lastOpacity;
@@ -437,7 +518,7 @@ MenuAction activate(int item) {
 int itemAt(float x, float y) {
     for (int i = 0; i < ITEM_COUNT; ++i) {
         const Box& b = kBoxes[i];
-        if (x >= b.x - 8.f && x <= b.x + b.w + 8.f && y >= b.y - 8.f && y <= b.y + b.h + 8.f) return i;
+        if (visible(i) && x >= b.x - 4.f && x <= b.x + b.w + 4.f && y >= b.y - 4.f && y <= b.y + b.h + 4.f) return i;
     }
     return NONE;
 }
@@ -462,10 +543,14 @@ void menu_init(struct android_app* app) {
 }
 
 const MenuSettings& menu_settings() { return g_set; }
-void menu_set_frame_rate(int gameFps, bool adjustable) { g_gameFps = gameFps; g_fpsAdjustable = adjustable; g_dirty = true; }
+void menu_set_frame_rate(int gameFps, bool adjustable) {
+    g_gameFps = gameFps; g_fpsAdjustable = adjustable; g_dirty = true;
+    kBoxes[VOLUME].y = adjustable ? 822.f : 746.f;
+}
 bool menu_is_open() { return g_open; }
 void menu_close() { close(); }
 void menu_set_status(const char* text) { g_status = text ? text : ""; g_dirty = true; }
+void menu_set_cheat_folder(const char* folder) { g_cheatFolder = folder ? folder : ""; g_dirty = true; }
 void menu_set_slot_info(int slot, const char* text) {
     if (slot >= 0 && slot < kMenuSlots) { g_slotInfo[slot] = text ? text : ""; g_dirty = true; }
 }
@@ -533,12 +618,34 @@ MenuAction menu_toggle() { return !j.ready ? MenuAction::None : g_open ? close()
 
 MenuAction menu_key(MenuKey key) {
     if (!g_open) return MenuAction::None;
-    if (key == MenuKey::Back) return close();
+    if (key == MenuKey::Back) {
+        if (!g_cheatPage) return close();
+        g_dirty = true;
+        return activate(CH_BACK);
+    }
     g_dirty = true;
     if (!g_padFocus) { g_padFocus = true; if (key != MenuKey::Select) return MenuAction::None; }
+    if (g_cheatPage) {  // filas: volver, cada truco, anterior / siguiente, desactivar todos
+        std::vector<int> order{ CH_BACK };
+        for (int row = 0; row < kCheatRows; ++row) if (visible(CH_ROW0 + row)) order.push_back(CH_ROW0 + row);
+        if (visible(CH_PREV)) order.push_back(CH_PREV);
+        if (visible(CH_ALL_OFF)) order.push_back(CH_ALL_OFF);
+        const int wanted = g_focus == CH_NEXT ? CH_PREV : g_focus;
+        size_t at = 0;
+        for (size_t i = 0; i < order.size(); ++i) if (order[i] == wanted) at = i;
+        MenuAction result = MenuAction::None;
+        if (key == MenuKey::Up) g_focus = order[(at + order.size() - 1) % order.size()];
+        else if (key == MenuKey::Down) g_focus = order[(at + 1) % order.size()];
+        else if (key == MenuKey::Left || key == MenuKey::Right) {
+            if (g_focus == CH_PREV || g_focus == CH_NEXT) g_focus = key == MenuKey::Left ? CH_PREV : CH_NEXT;
+            else if (cheatPages() > 1) result = activate(key == MenuKey::Left ? CH_PREV : CH_NEXT);
+        } else if (key == MenuKey::Select) result = activate(g_focus);
+        if (!visible(g_focus)) g_focus = CH_BACK;
+        return result;
+    }
     // Filas del panel, de arriba abajo
-    static const int kRows[][3] = { { CLOSE }, { OPACITY, TOGGLE_PAD }, { SLOT1, SLOT2, SLOT3 }, { SAVE, LOAD }, { ASPECT }, { FRAME_RATE }, { VOLUME }, { RESUME, RESET } };
-    static const int kRowSize[] = { 1, 2, 3, 2, 1, 1, 1, 2 };
+    static const int kRows[][3] = { { CHEATS, CLOSE }, { OPACITY, TOGGLE_PAD }, { SLOT1, SLOT2, SLOT3 }, { SAVE, LOAD }, { ASPECT }, { FRAME_RATE }, { VOLUME }, { RESUME, RESET } };
+    static const int kRowSize[] = { 2, 2, 3, 2, 1, 1, 1, 2 };
     constexpr int kRowCount = 8;
     int row = 0, column = 0;
     for (int r = 0; r < kRowCount; ++r) for (int c = 0; c < kRowSize[r]; ++c) if (kRows[r][c] == g_focus) { row = r; column = c; }
@@ -548,11 +655,12 @@ MenuAction menu_key(MenuKey key) {
         row = (row + step) % kRowCount;
         if (kRows[row][0] == FRAME_RATE && !g_fpsAdjustable) row = (row + step) % kRowCount;
         g_focus = kRows[row][std::min(column, kRowSize[row] - 1)];
+        if (!visible(g_focus)) g_focus = CLOSE;
         g_resetArmedUntil = 0;
     } else if (key == MenuKey::Left || key == MenuKey::Right) {
         const int step = key == MenuKey::Left ? -1 : 1;
         if (g_focus == OPACITY || g_focus == VOLUME) action = setSlider(g_focus, (g_focus == OPACITY ? g_set.padOpacity : g_set.volume) + step * 10);
-        else g_focus = kRows[row][std::clamp(column + step, 0, kRowSize[row] - 1)];
+        else if (visible(kRows[row][std::clamp(column + step, 0, kRowSize[row] - 1)])) g_focus = kRows[row][std::clamp(column + step, 0, kRowSize[row] - 1)];
     } else if (key == MenuKey::Select) {
         action = activate(g_focus);
     }

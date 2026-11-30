@@ -11,6 +11,8 @@
 #include <filesystem>
 #include <cctype>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -20,6 +22,7 @@
 #include "RecompilerEngine.h"
 #include "AndroidExporter.h"
 #include "StudioLogo.h"
+#include "RomPatcher.h"
 #include "resource.h"
 
 using StringList = std::vector<std::string>;
@@ -57,6 +60,11 @@ static char g_keystoreBuf[512] = "E:/Programs/N64AndroidEmulator/keystore/keysto
 static char g_keyAliasBuf[128] = "key0";
 static char g_storePassBuf[128] = "";
 static char g_keyPassBuf[128] = "";
+
+// Parches de mods/<GAMEID>/ para la ROM cargada, cuales estan marcados y cuales se aplicaron a su copia
+static std::vector<ModPatch> g_modPatches;
+static std::vector<char> g_modSelected;
+static std::vector<std::string> g_appliedPatches;
 
 static std::atomic<bool> g_isBusy { false };
 static HWND g_mainHwnd = nullptr;
@@ -410,6 +418,78 @@ static void drawStartPanel()
     ImGui::TextDisabled("%s", hint);
 }
 
+static void scanMods()
+{
+    const std::filesystem::path root = findModsRoot(getExeDir());
+    const std::string gameId = sanitizeId(g_analyzer.getHeader().gameId);
+    g_modPatches = scanModPatches(root, gameId);
+    g_modSelected.assign(g_modPatches.size(), 0);
+    if (!g_modPatches.empty())
+        appendLog("Mods: " + std::to_string(g_modPatches.size()) + " parches en mods/" + gameId + "/ (Traducciones y Hacks).", LogCategory::RomLoad);
+}
+
+// Carga la ROM elegida (o su copia parcheada) y deja el resto del proceso como recien cargada
+static bool analyzeRom(const std::string& path)
+{
+    g_romLoaded = g_analyzer.loadRom(path);
+    g_recompDir.clear();
+    g_androidProjectDir.clear();
+    if (g_romLoaded)
+    {
+        appendLog("Cabecera leida: " + g_analyzer.getHeader().title, LogCategory::RomLoad);
+        appendLog("Escaneo automatico completado: " + std::to_string(g_analyzer.getTotalFunctions()) + " funciones MIPS.", LogCategory::RomLoad);
+    }
+    return g_romLoaded;
+}
+
+// Aplica los parches marcados, en el orden de la lista, a una copia de la ROM y la analiza. La original no se toca
+static void applySelectedPatches()
+{
+    startLogSection(LogCategory::RomLoad, "APLICAR MODS A UNA COPIA DE LA ROM");
+    std::ifstream in(g_romPath, std::ios::binary);
+    std::vector<uint8_t> rom((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (rom.size() < 0x1000) { appendLog("ERROR: no se pudo leer la ROM original.", LogCategory::ErrorMsg); return; }
+    RomAnalyzer converter;
+    converter.normalizeToBigEndian(rom);
+    std::vector<std::string> applied;
+    for (size_t i = 0; i < g_modPatches.size(); ++i)
+    {
+        if (!g_modSelected[i]) continue;
+        const ModPatch& mod = g_modPatches[i];
+        const std::string name = mod.mod + " / " + mod.file;
+        std::ifstream patchFile(mod.path, std::ios::binary);
+        const std::vector<uint8_t> patch((std::istreambuf_iterator<char>(patchFile)), std::istreambuf_iterator<char>());
+        std::vector<uint8_t> out;
+        std::string notes, error;
+        if (patch.empty() || !applyRomPatch(rom, patch, out, notes, error))
+        {
+            appendLog("ERROR en " + name + ": " + (patch.empty() ? "no se pudo leer el parche" : error), LogCategory::ErrorMsg);
+            appendLog("No se ha cambiado nada: sigue cargada la ROM anterior.", LogCategory::ErrorMsg);
+            return;
+        }
+        rom.swap(out);
+        applied.push_back(name);
+        appendLog("Aplicado: " + name + (notes.empty() ? "" : " (" + notes + ")"), LogCategory::RomLoad);
+    }
+    if (applied.empty()) return;
+    const std::filesystem::path folder = std::filesystem::path(getExeDir()) / "mod_rom";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const std::filesystem::path copy = folder / (sanitizeId(g_analyzer.getHeader().gameId) + "_mods.z64");
+    std::ofstream out(copy, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+    out.close();
+    if (!out) { appendLog("ERROR: no se pudo escribir la copia parcheada en " + copy.string(), LogCategory::ErrorMsg); return; }
+    appendLog("Copia temporal: " + copy.string(), LogCategory::RomLoad);
+    if (analyzeRom(copy.string())) g_appliedPatches = applied;
+    else
+    {
+        appendLog("ERROR: la ROM parcheada no se reconoce; se vuelve a la original.", LogCategory::ErrorMsg);
+        g_appliedPatches.clear();
+        analyzeRom(g_romPath);
+    }
+}
+
 static void workerRecompile(std::string outDir)
 {
     StringList localLogs;
@@ -555,18 +635,12 @@ while (!done)
             startLogSection(LogCategory::RomLoad, "CARGA Y ANALISIS DE ROM");
             g_romPath = path;
             g_lastSectionStart = g_logs.size(); appendLog("=== [ETAPA 1: CARGA ROM] ==="); appendLog("Archivo seleccionado: " + g_romPath, LogCategory::RomLoad);
-            if (g_analyzer.loadRom(g_romPath))
-            {
-                g_romLoaded = true;
-                g_recompDir.clear();
-                g_androidProjectDir.clear();
-                appendLog("Cabecera leida: " + g_analyzer.getHeader().title, LogCategory::RomLoad);
-                appendLog("Escaneo automatico completado: " +
-                std::to_string(g_analyzer.getTotalFunctions()) + " funciones MIPS.", LogCategory::RomLoad);
-            }
+            g_appliedPatches.clear();
+            if (analyzeRom(g_romPath)) scanMods();
             else
             {
-                g_romLoaded = false;
+                g_modPatches.clear();
+                g_modSelected.clear();
                 appendLog("ERROR: No se pudo cargar o reconocer la ROM.", LogCategory::ErrorMsg);
             }
         }
@@ -589,6 +663,50 @@ while (!done)
     else
     {
         ImGui::TextDisabled("Carga una ROM para ver sus metadatos.");
+    }
+    if (g_romLoaded)
+    {
+        ImGui::Spacing();
+        ImGui::TextColored(N64_YELLOW, "MODS (TRADUCCIONES Y HACKS)");
+        ImGui::Separator();
+        if (g_modPatches.empty())
+            ImGui::TextWrapped("No hay parches para %s en mods/<GAMEID>/Traducciones ni Hacks.", sanitizeId(g_analyzer.getHeader().gameId).c_str());
+        else
+        {
+            const float rows = static_cast<float>((std::min)(g_modPatches.size(), static_cast<size_t>(6)));
+            ImGui::BeginChild("ModList", ImVec2(0, rows * ImGui::GetFrameHeightWithSpacing() + 18.0f), true, ImGuiWindowFlags_HorizontalScrollbar);
+            for (size_t i = 0; i < g_modPatches.size(); ++i)
+            {
+                const ModPatch& mod = g_modPatches[i];
+                std::string label = std::string(mod.type == "Traducciones" ? "[Trad] " : "[Hack] ") + mod.mod + " / " + mod.file;
+                if (!mod.language.empty()) label += " (" + mod.language + ")";
+                label += "##mod" + std::to_string(i);
+                bool selected = g_modSelected[i] != 0;
+                if (ImGui::Checkbox(label.c_str(), &selected)) g_modSelected[i] = selected ? 1 : 0;
+            }
+            ImGui::EndChild();
+            const bool any = std::find(g_modSelected.begin(), g_modSelected.end(), 1) != g_modSelected.end();
+            ImGui::BeginDisabled(!any);
+            pushN64Button(N64Button::Green);
+            const bool apply = ImGui::Button("Aplicar parches marcados y analizar", ImVec2(-1, 30));
+            ImGui::PopStyleColor(3);
+            ImGui::EndDisabled();
+            if (apply) applySelectedPatches();
+            if (!g_appliedPatches.empty())
+            {
+                ImGui::TextWrapped("Se esta usando una copia parcheada (%d):", static_cast<int>(g_appliedPatches.size()));
+                for (const std::string& name : g_appliedPatches) ImGui::BulletText("%s", name.c_str());
+                pushN64Button(N64Button::Blue);
+                const bool restore = ImGui::Button("Volver a la ROM original", ImVec2(-1, 28));
+                ImGui::PopStyleColor(3);
+                if (restore)
+                {
+                    startLogSection(LogCategory::RomLoad, "ROM ORIGINAL");
+                    g_appliedPatches.clear();
+                    analyzeRom(g_romPath);
+                }
+            }
+        }
     }
     ImGui::Spacing();
     ImGui::TextColored(N64_YELLOW, "ANALISIS Y RECOMPILACION");

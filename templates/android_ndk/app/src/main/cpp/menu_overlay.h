@@ -4,7 +4,7 @@
 
 #include <android_native_app_glue.h>
 
-enum class MenuAction { None, Opened, Closed, SettingsChanged, SaveState, LoadState, Reset };
+enum class MenuAction { None, Opened, Closed, SettingsChanged, SaveState, LoadState, Reset, CheatsChanged };
 enum class MenuKey { Up, Down, Left, Right, Select, Back };
 
 constexpr int kDefaultPadOpacity = 35;  // opacidad de fabrica de los controles tactiles
@@ -25,6 +25,9 @@ const MenuSettings& menu_settings();
 void menu_set_frame_rate(int gameFps, bool adjustable);
 bool menu_is_open();
 void menu_close();
+
+// Carpeta donde el usuario puede copiar mas trucos (se muestra en la pagina "Mods / Trucos")
+void menu_set_cheat_folder(const char* folder);
 
 // Texto de la linea de estado y descripcion de cada ranura ("vacia", fecha...)
 void menu_set_status(const char* text);

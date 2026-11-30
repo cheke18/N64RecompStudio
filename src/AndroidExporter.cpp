@@ -2,6 +2,7 @@
 #include <unordered_set>
 #define NOMINMAX
 #include "AndroidExporter.h"
+#include "RomPatcher.h"
 
 #include <windows.h>
 #include <fstream>
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <cctype>
+#include <cwchar>
 #include <string>
 #include <regex>
 #include <set>
@@ -695,6 +697,41 @@ namespace
             if (dir == dir.root_path()) break;
         }
         return {};
+    }
+
+    // Trucos del juego (mods/<GAMEID>/Trucos) dentro del APK, en assets/mods/. Android solo lista los archivos de una
+    // carpeta de assets, asi que las subcarpetas pasan al nombre: <carpeta>__<archivo>
+    void copyGameCheats(const std::string& templateDir, const std::string& gameId, const std::string& androidOutDir,
+                        std::vector<std::string>& logs)
+    {
+        std::string id;
+        for (const char c : gameId) if (std::isalnum(static_cast<unsigned char>(c))) id += c;
+        const std::filesystem::path root = findModsRoot(templateDir);
+        std::error_code ec;
+        if (root.empty() || id.empty() || !std::filesystem::is_directory(root / id / "Trucos", ec)) return;
+        const std::filesystem::path source = root / id / "Trucos";
+        const std::filesystem::path assets = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "assets" / "mods";
+        std::set<std::string> used;
+        int copied = 0;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(source, ec))
+        {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string name;
+            for (const auto& part : entry.path().lexically_relative(source))
+            {
+                if (!name.empty()) name += "__";
+                for (const wchar_t c : part.wstring())
+                    name += (c < 128 && (std::isalnum(static_cast<int>(c)) || std::wcschr(L" ._-()[]", c))) ? static_cast<char>(c) : '_';
+            }
+            if (name.empty()) continue;
+            if (name.front() == '.' || name.front() == '_') name.insert(0, "m");  // aapt omite esos nombres
+            std::string unique = name;
+            for (int n = 2; !used.insert(unique).second; ++n) unique = std::to_string(n) + "_" + name;
+            std::filesystem::create_directories(assets, ec);
+            if (std::filesystem::copy_file(entry.path(), assets / unique, std::filesystem::copy_options::overwrite_existing, ec)) ++copied;
+            else logs.push_back("AVISO: no se pudo copiar el truco " + unique);
+        }
+        if (copied) logs.push_back("Trucos de mods/" + id + "/Trucos copiados a assets/mods: " + std::to_string(copied) + " archivos.");
     }
 
     // Icono adaptativo con el logo del juego. Sin logo (o si algo falla) el APK conserva el icono generico
@@ -1619,6 +1656,7 @@ if (!updateManifestLabel(androidOutDir, cleanTitle, logs))
 return false;
 logs.push_back("Actualizando AndroidManifest.xml");
 addGameIcon(templateDir, androidOutDir, header.gameId, logs);
+copyGameCheats(templateDir, header.gameId, androidOutDir, logs);
 }
 logs.push_back("Proyecto Android generado exitosamente en: " + androidOutDir);
 return true;
