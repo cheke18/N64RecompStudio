@@ -26,5 +26,18 @@ struct ModPatch {
 // Carpeta `mods` junto a `start` o en una carpeta superior (vacia si no hay)
 std::filesystem::path findModsRoot(const std::filesystem::path& start);
 
+// Una entrada de mods/<gameId>/Traducciones, /Hacks o /Trucos, para mostrarla
+struct ModEntry {
+    std::string type;      // "Traducciones", "Hacks" o "Trucos"
+    std::string name;      // carpeta o archivo (UTF-8)
+    std::string language;  // idioma declarado en mod.txt, si lo hay
+    std::vector<std::string> cheats;  // Trucos: nombres que ofrecera el menu del APK
+    int unsupportedCheats = 0;        // Trucos con codigos que el APK no admite
+};
+
+// `crc1` y `crc2` de la ROM: los archivos con codigos de varios juegos solo aportan los suyos
+std::vector<ModEntry> scanModEntries(const std::filesystem::path& modsRoot, const std::string& gameId,
+                                     uint32_t crc1, uint32_t crc2);
+
 // Parches de mods/<gameId>/Traducciones y /Hacks, segun la linea `parches=` de cada mod.txt
 std::vector<ModPatch> scanModPatches(const std::filesystem::path& modsRoot, const std::string& gameId);

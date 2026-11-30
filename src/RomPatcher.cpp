@@ -1,4 +1,5 @@
 #include "RomPatcher.h"
+#include "../templates/android_ndk/app/src/main/cpp/gameshark.h"
 
 #include <algorithm>
 #include <cstring>
@@ -385,6 +386,67 @@ std::filesystem::path findModsRoot(const std::filesystem::path& start)
         dir = dir.parent_path();
     }
     return {};
+}
+
+namespace
+{
+    // Los mismos archivos y el mismo lector que usa el menu de trucos del APK
+    void readCheats(const std::filesystem::path& file, uint32_t crc1, uint32_t crc2, ModEntry& entry)
+    {
+        std::string extension = utf8(file.extension()), name = utf8(file.filename());
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c); });
+        std::error_code ec;
+        if ((extension != ".txt" && extension != ".cht") || name == "mod.txt" || std::filesystem::file_size(file, ec) > 4u * 1024u * 1024u || ec) return;
+        std::ifstream in(file, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::vector<gameshark::Cheat> cheats;
+        gameshark::parse(text, crc1, crc2, cheats);
+        for (const gameshark::Cheat& cheat : cheats)
+        {
+            if (cheat.usable) entry.cheats.push_back(cheat.name);
+            else ++entry.unsupportedCheats;
+        }
+    }
+}
+
+std::vector<ModEntry> scanModEntries(const std::filesystem::path& modsRoot, const std::string& gameId,
+                                     uint32_t crc1, uint32_t crc2)
+{
+    std::vector<ModEntry> found;
+    if (modsRoot.empty() || gameId.empty()) return found;
+    std::error_code ec;
+    for (const char* type : { "Traducciones", "Hacks", "Trucos" })
+    {
+        const bool cheats = std::string(type) == "Trucos";
+        const size_t first = found.size();
+        for (const auto& item : std::filesystem::directory_iterator(modsRoot / gameId / type, ec))
+        {
+            const bool folder = item.is_directory(ec);
+            // En Trucos tambien valen archivos sueltos: el APK los incluye igual
+            if (!folder && !cheats) continue;
+            ModEntry entry{ type, utf8(item.path().filename()) };
+            if (folder)
+            {
+                std::ifstream manifest(item.path() / "mod.txt", std::ios::binary);
+                std::string line;
+                while (std::getline(manifest, line))
+                {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if (line.rfind("idioma=", 0) == 0) entry.language = line.substr(7);
+                }
+            }
+            if (cheats)
+            {
+                if (!folder) readCheats(item.path(), crc1, crc2, entry);
+                else
+                    for (const auto& file : std::filesystem::recursive_directory_iterator(item.path(), ec))
+                        if (file.is_regular_file(ec)) readCheats(file.path(), crc1, crc2, entry);
+            }
+            found.push_back(std::move(entry));
+        }
+        std::sort(found.begin() + first, found.end(), [](const ModEntry& a, const ModEntry& b) { return a.name < b.name; });
+    }
+    return found;
 }
 
 std::vector<ModPatch> scanModPatches(const std::filesystem::path& modsRoot, const std::string& gameId)

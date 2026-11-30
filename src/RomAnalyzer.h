@@ -5,6 +5,8 @@
 #include <mutex>
 #include <cstdint>
 
+class TaskProgress;
+
 struct RomHeader {
     std::string title;
     std::string gameId;
@@ -65,9 +67,13 @@ public:
     
     // Carga una ROM desde archivo
     bool loadRom(const std::string& filePath);
+
+    // Avance y cancelacion del analisis (loadRom / scanFunctions); nullptr = sin seguimiento. Si se cancela,
+    // loadRom y scanFunctions devuelven false y el analizador queda a medias
+    void setTask(TaskProgress* task) { task_ = task; }
     
-    // Exporta los datos a un archivo .toml
-    bool exportToml(const std::string& outputPath) const;
+    // Exporta los datos a un archivo .toml. Con `task`, informa del avance (0..1) y admite cancelar
+    bool exportToml(const std::string& outputPath, TaskProgress* task = nullptr) const;
 
     // Rangos de codigo real {vramInicio, vramFin} detectados (vacio = desconocidos).
     // Fuera de ellos las entradas del .toml son datos o alias y no merece la pena recompilarlas.
@@ -106,6 +112,7 @@ private:
     std::string addBootSnapshotSections(const uint8_t* data, size_t size);  // devuelve la linea de registro
     uint32_t mainVram() const;
 
+    TaskProgress* task_ = nullptr;
     std::vector<CodeSection> sections_;
     std::vector<CompressedCode> compressed_;
     std::vector<std::string> detectionLog_;

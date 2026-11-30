@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include "AndroidExporter.h"
 #include "RomPatcher.h"
+#include "TaskProgress.h"
 
 #include <windows.h>
 #include <fstream>
@@ -932,15 +933,96 @@ return bestMatch;
 }
 return bestMatch;
 }
+
+    // Avance de la compilacion: las tareas que Gradle anuncia y, durante la parte larga, los .o que va dejando ninja
+    class GradleProgress
+    {
+    public:
+        GradleProgress(const std::filesystem::path& project, TaskProgress* task)
+            : task_(task), objects_(project / "app" / ".cxx"), start_(std::filesystem::file_time_type::clock::now())
+        {
+            if (!task_) return;
+            const std::filesystem::path cpp = project / "app" / "src" / "main" / "cpp";
+            std::error_code ec;
+            for (const auto& entry : std::filesystem::directory_iterator(cpp, ec)) expected_ += entry.path().extension() == ".cpp";
+            for (const auto& entry : std::filesystem::directory_iterator(cpp / "recomp", ec)) expected_ += entry.path().extension() == ".c";
+            ++expected_;  // android_native_app_glue.c
+            task_->step("Iniciando Gradle", 0.0f, 0.05f);
+        }
+
+        void line(const std::string& text)
+        {
+            const std::string prefix = "> Task :app:";
+            if (!task_ || text.rfind(prefix, 0) != 0) return;
+            const std::string name = text.substr(prefix.size(), text.find_first_of(" [", prefix.size()) - prefix.size());
+            auto starts = [&](const char* value) { return name.rfind(value, 0) == 0; };
+            if (starts("configureCMake")) enter(1, "Configurando CMake", 0.07f, 0.1f);
+            else if (starts("buildCMake")) enter(2, "Compilando el código nativo", 0.1f, 0.9f);
+            else if (starts("merge") && name.find("NativeLibs") != std::string::npos) enter(3, "Reuniendo las bibliotecas", 0.9f, 0.92f);
+            else if (starts("strip")) enter(4, "Reduciendo la biblioteca nativa", 0.92f, 0.94f);
+            else if (name == "packageDebug" || name == "packageRelease") enter(5, "Empaquetando y firmando el APK", 0.94f, 0.99f);
+            else if (starts("assemble")) enter(6, "Terminando", 0.99f, 1.0f);
+            else if (phase_ == 0) enter(0, "Preparando el proyecto (" + name + ")", 0.05f, 0.07f);
+        }
+
+        void poll()
+        {
+            if (!task_ || phase_ > 2 || GetTickCount64() < nextCount_) return;
+            nextCount_ = GetTickCount64() + 1000;
+            size_t built = 0;
+            std::error_code ec;
+            for (std::filesystem::recursive_directory_iterator it(objects_, ec), end; !ec && it != end; it.increment(ec))
+            {
+                std::error_code timeEc;
+                if (it->path().extension() != ".o" || it->path().string().find("n64recomp_port.dir") == std::string::npos) continue;
+                const auto written = std::filesystem::last_write_time(it->path(), timeEc);
+                built += !timeEc && written >= start_;
+            }
+            if (!built || !expected_) return;
+            enter(2, "Compilando el código nativo", 0.1f, 0.9f);
+            task_->describe("Compilando el código nativo (" + std::to_string(built) + " de " + std::to_string(expected_) + " archivos)");
+            task_->advance(static_cast<double>(built) / static_cast<double>(expected_));
+        }
+
+    private:
+        void enter(int phase, const std::string& text, float from, float to)
+        {
+            if (phase < phase_ || (phase == phase_ && phase != 0)) return;
+            phase_ = phase;
+            task_->step(text, from, to);
+        }
+
+        TaskProgress* task_;
+        std::filesystem::path objects_;
+        std::filesystem::file_time_type start_;
+        size_t expected_ = 0;
+        int phase_ = 0;
+        ULONGLONG nextCount_ = 0;
+    };
 }
+
+std::string findGradleBat() { return findCachedGradleBat(); }
+
+std::filesystem::path findGameLogoFile(const std::string& startDir, const std::string& gameId)
+{
+    return findGameLogo(startDir, gameId);
+}
+
 bool exportAndroidProject(
 const std::string& templateDir,
 const std::string& recompOutputDir,
 const std::string& androidOutDir,
 const RomHeader& header,
-std::vector<std::string>& logs)
+std::vector<std::string>& logs,
+TaskProgress* task)
 {
 logs.clear();
+    // Punto de control entre pasos: informa del siguiente o abandona si se ha cancelado
+    const auto next = [&](const char* text, float from, float to) {
+        if (taskCancelled(task)) { logs.push_back("Exportacion cancelada."); return false; }
+        taskStep(task, text, from, to);
+        return true;
+    };
 std::error_code ec;
 if (!std::filesystem::exists(templateDir, ec))
 {
@@ -960,6 +1042,7 @@ logs.push_back("Validando directorios de entrada");
          << std::hex << std::uppercase << header.loadAddress << " (cabecera 0x" << header.entryPoint << ")";
     logs.push_back(boot.str());
 }
+if (!next("Copiando la plantilla Android", 0.0f, 0.1f)) return false;
 std::filesystem::remove_all(androidOutDir, ec);
 if (ec)
 {
@@ -969,6 +1052,7 @@ return false;
 if (!copyDirectoryRecursive(templateDir, androidOutDir, logs))
 return false;
 logs.push_back("Copiando plantilla a: " + androidOutDir);
+if (!next("Analizando las rutinas del sistema", 0.1f, 0.15f)) return false;
 int copiedCount = 0;
     std::set<std::string> osBlocks;  // bloques comprimidos que contienen libultra
     {
@@ -989,8 +1073,14 @@ if (ec)
 logs.push_back("ERROR: No se pudo crear el directorio recomp: " + recompDir.string());
 return false;
 }
+if (!next("Adaptando el código C recompilado", 0.15f, 0.7f)) return false;
+size_t sourceCount = 0, sourceIndex = 0;
+for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec)) sourceCount += entry.path().extension() == ".c";
 for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec))
 {
+if (taskCancelled(task)) { logs.push_back("Exportacion cancelada."); return false; }
+if (entry.path().extension() == ".c" && sourceCount)
+    taskAdvance(task, static_cast<double>(sourceIndex++) / static_cast<double>(sourceCount));
 if (ec)
 {
 logs.push_back("ERROR: No se pudo recorrer el directorio de recompilacion");
@@ -1364,6 +1454,7 @@ copiedCount++;
 }
 }
 }
+if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
 {
     logs.push_back("Archivos recompilados copiados a recomp/: " + std::to_string(copiedCount));
     // Generar stubs automaticos para funciones declaradas en funcs.h pero omitidas en funcs_*.c
@@ -1496,6 +1587,7 @@ copiedCount++;
 
             logs.push_back("Stubs generados para funciones omitidas: " + std::to_string(stubCount));
     // Generar tabla de despacho de funciones por VRAM (func_table.c)
+    if (!next("Generando la tabla de funciones", 0.86f, 0.94f)) return false;
     {
         std::vector<std::pair<uint32_t, std::string>> entries;
         for (const auto& fn : definedFuncs)
@@ -1622,6 +1714,7 @@ copiedCount++;
         }
     }
 
+    if (!next("Copiando la ROM, el icono y los trucos", 0.94f, 1.0f)) return false;
     std::filesystem::path assetsDir = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "assets";
 std::filesystem::create_directories(assetsDir, ec);
 if (ec)
@@ -1668,7 +1761,8 @@ const std::string& keystorePath,
 const std::string& keyAlias,
 const std::string& storePassword,
 const std::string& keyPassword,
-std::vector<std::string>& logs)
+std::vector<std::string>& logs,
+TaskProgress* task)
 {
 std::error_code ec;
 if (!std::filesystem::exists(androidProjectDir, ec))
@@ -1721,23 +1815,48 @@ startupInfo.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
 startupInfo.wShowWindow = SW_HIDE;
 startupInfo.hStdOutput = hWrite;
 startupInfo.hStdError = hWrite;
-std::string cmdLine = "cmd.exe /c " + gradleExe + " " + gradleTask + " --no-daemon";
+// --console=plain: una linea por tarea, que es lo que sigue GradleProgress
+std::string cmdLine = "cmd.exe /c " + gradleExe + " " + gradleTask + " --no-daemon --console=plain";
+if (taskCancelled(task))
+{
+CloseHandle(hWrite);
+CloseHandle(hRead);
+logs.push_back("Compilacion cancelada.");
+return false;
+}
+GradleProgress progress(androidProjectDir, task);
+// El trabajo agrupa cmd, Java, CMake, ninja y clang: asi se pueden detener todos a la vez al cancelar
+HANDLE job = CreateJobObjectA(nullptr, nullptr);
 PROCESS_INFORMATION processInfo;
 ZeroMemory(&processInfo, sizeof(processInfo));
-if (!CreateProcessA(nullptr, cmdLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+if (!CreateProcessA(nullptr, cmdLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
 androidProjectDir.c_str(), &startupInfo, &processInfo))
 {
+if (job) CloseHandle(job);
 logs.push_back("ERROR: No se pudo lanzar Gradle (WinError: " + std::to_string(GetLastError()) + ").");
 CloseHandle(hWrite);
 CloseHandle(hRead);
 return false;
 }
+const bool inJob = job && AssignProcessToJobObject(job, processInfo.hProcess);
+ResumeThread(processInfo.hThread);
 CloseHandle(hWrite);
 std::string pending;
 char buffer[4096];
 DWORD bytesRead = 0;
-while (ReadFile(hRead, buffer, sizeof(buffer) - 1, &bytesRead, nullptr) && bytesRead > 0)
+// Sin quedarse bloqueado en ReadFile: hay que atender a la cancelacion aunque Gradle calle
+for (;;)
 {
+if (taskCancelled(task)) break;
+progress.poll();
+DWORD available = 0;
+if (!PeekNamedPipe(hRead, nullptr, 0, nullptr, &available, nullptr)) break;
+if (!available)
+{
+if (WaitForSingleObject(processInfo.hProcess, 100) == WAIT_TIMEOUT) continue;
+if (!PeekNamedPipe(hRead, nullptr, 0, nullptr, &available, nullptr) || !available) break;
+}
+if (!ReadFile(hRead, buffer, sizeof(buffer) - 1, &bytesRead, nullptr) || bytesRead == 0) break;
 buffer[bytesRead] = '\0';
 pending += buffer;
 size_t pos = 0;
@@ -1747,18 +1866,33 @@ std::string line = pending.substr(0, pos);
 if (!line.empty() && line.back() == '\r')
 line.pop_back();
 if (!line.empty())
+{
 logs.push_back(line);
+progress.line(line);
+}
 pending.erase(0, pos + 1);
 }
 }
 if (!pending.empty())
 logs.push_back(pending);
 CloseHandle(hRead);
+if (taskCancelled(task) && WaitForSingleObject(processInfo.hProcess, 0) == WAIT_TIMEOUT)
+{
+if (inJob) TerminateJobObject(job, 1);
+else TerminateProcess(processInfo.hProcess, 1);
+WaitForSingleObject(processInfo.hProcess, 5000);
+CloseHandle(processInfo.hProcess);
+CloseHandle(processInfo.hThread);
+if (job) CloseHandle(job);
+logs.push_back("Compilacion cancelada.");
+return false;
+}
 WaitForSingleObject(processInfo.hProcess, INFINITE);
 DWORD exitCode = 0;
 GetExitCodeProcess(processInfo.hProcess, &exitCode);
 CloseHandle(processInfo.hProcess);
 CloseHandle(processInfo.hThread);
+if (job) CloseHandle(job);
 if (exitCode != 0)
 {
 logs.push_back("ERROR: Gradle termino con codigo de salida: " + std::to_string(exitCode));

@@ -1,5 +1,6 @@
 ﻿#include "RecompilerEngine.h"
 #include "RomAnalyzer.h"
+#include "TaskProgress.h"
 
 #include <windows.h>
 #include <fstream>
@@ -11,6 +12,7 @@
 #include <map>
 #include <regex>
 #include <cctype>
+#include <functional>
 
 namespace
 {
@@ -123,14 +125,17 @@ namespace
         return started;
     }
 
-    // Espera al proceso; false si hubo que cerrarlo (plazo agotado o aviso de error)
-    bool waitQuiet(const PROCESS_INFORMATION& pi, DWORD timeoutMs)
+    // Espera al proceso; false si hubo que cerrarlo (plazo agotado, aviso de error o tarea cancelada).
+    // `tick` se llama de vez en cuando mientras sigue en marcha
+    bool waitQuiet(const PROCESS_INFORMATION& pi, DWORD timeoutMs, const TaskProgress* task = nullptr,
+                   const std::function<void()>& tick = {})
     {
         const ULONGLONG deadline = GetTickCount64() + timeoutMs;
         while (GetTickCount64() < deadline)
         {
             if (WaitForSingleObject(pi.hProcess, 100) != WAIT_TIMEOUT) return true;
-            if (showsDialog(pi.dwProcessId)) break;
+            if (taskCancelled(task) || showsDialog(pi.dwProcessId)) break;
+            if (tick) tick();
         }
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 2000);
@@ -138,7 +143,7 @@ namespace
     }
 
     void runHidden(const std::filesystem::path& exe, const std::filesystem::path& config,
-                   const std::filesystem::path& workDir, DWORD timeoutMs)
+                   const std::filesystem::path& workDir, DWORD timeoutMs, const TaskProgress* task)
     {
         std::string commandLine = "\"" + exe.string() + "\" \"" + forwardSlashes(config) + "\"";
         SECURITY_ATTRIBUTES sa{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
@@ -153,7 +158,7 @@ namespace
         PROCESS_INFORMATION pi{};
         if (startQuiet(commandLine, workDir.string().c_str(), si, pi))
         {
-            waitQuiet(pi, timeoutMs);
+            waitQuiet(pi, timeoutMs, task);
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
         }
@@ -363,6 +368,42 @@ namespace
         return names;
     }
 
+    // Funciones del mapa (dentro del codigo detectado) y cuantas tienen cuerpo en los .c generados
+    RecompilerEngine::Stats countFunctions(const RomAnalyzer& analyzer, const std::filesystem::path& outDir)
+    {
+        std::set<std::string> defined, expected;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(outDir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs_", 0) != 0) continue;
+            std::istringstream in(readFile(entry.path()));
+            std::string line;
+            while (std::getline(in, line))
+                if (line.rfind("RECOMP_FUNC void ", 0) == 0) defined.insert(line.substr(17, line.find('(') - 17));
+        }
+        const auto ranges = analyzer.codeRanges();
+        for (const TomlEntry& e : parseSymbols(outDir / "symbols.toml"))
+        {
+            if (e.name.rfind("func_", 0) != 0) continue;
+            bool inCode = ranges.empty();
+            for (const auto& r : ranges) inCode = inCode || (e.vram >= r.first && e.vram < r.second);
+            if (inCode) expected.insert(e.name);
+        }
+        RecompilerEngine::Stats stats;
+        stats.functions = expected.size();
+        for (const std::string& name : expected) stats.compiled += defined.count(name);
+        return stats;
+    }
+
+    // Borra la salida a medias de una recompilacion cancelada
+    bool discardCancelled(const std::filesystem::path& outDir, std::vector<std::string>& logs)
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(outDir, ec);
+        logs.push_back("Recompilacion cancelada.");
+        return false;
+    }
+
     // ROM que lee N64Recomp: con bloques comprimidos, la imagen ampliada
     std::filesystem::path recompRomPath(const RomAnalyzer& analyzer, const std::filesystem::path& outDir)
     {
@@ -453,7 +494,7 @@ namespace
     // Genera funcs_large.c con las funciones que la pasada principal omitio: por tamano o porque su final se dedujo
     // antes de tiempo (un retorno temprano) y les quedan saltos fuera
     void recoverOversizedFunctions(const RomAnalyzer& analyzer, const std::filesystem::path& outDir,
-                                   const std::filesystem::path& appDir, std::vector<std::string>& logs)
+                                   const std::filesystem::path& appDir, std::vector<std::string>& logs, TaskProgress* task)
     {
         std::set<std::string> defined;
         std::error_code ec;
@@ -516,8 +557,17 @@ namespace
                 .write(reinterpret_cast<const char*>(aliasRom.data()), static_cast<std::streamsize>(aliasRom.size()));
         }
 
+        size_t index = 0;
         for (const TomlEntry& e : pending)
         {
+            if (taskCancelled(task)) break;
+            if (task)
+            {
+                task->describe("Recuperando funciones grandes o cortadas (" + std::to_string(index + 1) + " de " +
+                               std::to_string(pending.size()) + ")");
+                task->advance(static_cast<double>(index) / static_cast<double>(pending.size()));
+            }
+            ++index;
             // Primero tal cual; si falla y es codigo en 0x70000000, otra vez en su direccion KSEG0 equivalente
             const int attempts = pagedData && e.vram >= 0x70000000u && e.vram < 0x70800000u ? 2 : 1;
             std::string body;
@@ -535,7 +585,7 @@ namespace
                 TomlEntry longer = e;
                 for (int stretch = 0; stretch < 2 && body.empty(); ++stretch)
                 {
-                    runHidden(exe, dir / "config.toml", dir, 200000);
+                    runHidden(exe, dir / "config.toml", dir, 200000, task);
                     for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
                         if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
                     if (!body.empty() || attempt) break;
@@ -552,6 +602,7 @@ namespace
         }
         std::filesystem::remove_all(workRoot, ec);
         std::filesystem::remove(aliasFile, ec);
+        if (taskCancelled(task)) return;
 
         if (!recovered.empty())
         {
@@ -583,7 +634,9 @@ std::string RecompilerEngine::s_lastOutputDir{};
 bool RecompilerEngine::recompileRom(
     const RomAnalyzer& analyzer,
     const std::string& outputDir,
-    std::vector<std::string>& logs)
+    std::vector<std::string>& logs,
+    TaskProgress* task,
+    Stats* stats)
 {
     std::error_code ec;
     std::filesystem::path absOutDir = std::filesystem::weakly_canonical(outputDir, ec);
@@ -595,6 +648,7 @@ bool RecompilerEngine::recompileRom(
     std::string absOutDirStr = absOutDir.string();
     std::replace(absOutDirStr.begin(), absOutDirStr.end(), '\\', '/');
 
+    taskStep(task, "Preparando la ROM", 0.0f, 0.02f);
     std::filesystem::remove_all(absOutDir, ec);
     ec.clear();
     std::filesystem::create_directories(absOutDir, ec);
@@ -625,8 +679,10 @@ bool RecompilerEngine::recompileRom(
 
     logs.insert(logs.end(), analyzer.getDetectionLog().begin(), analyzer.getDetectionLog().end());
 
-    if (!analyzer.exportToml((absOutDir / "symbols.toml").string()))
+    taskStep(task, "Generando el mapa de símbolos", 0.02f, 0.15f);
+    if (!analyzer.exportToml((absOutDir / "symbols.toml").string(), task))
     {
+        if (taskCancelled(task)) return discardCancelled(absOutDir, logs);
         logs.push_back("ERROR: No se pudo exportar symbols.toml");
         return false;
     }
@@ -722,6 +778,25 @@ bool RecompilerEngine::recompileRom(
         PROCESS_INFORMATION processInfo;
         ZeroMemory(&processInfo, sizeof(processInfo));
 
+        if (taskCancelled(task))
+        {
+            if (hLogFile != INVALID_HANDLE_VALUE) CloseHandle(hLogFile);
+            return discardCancelled(absOutDir, logs);
+        }
+        // N64Recomp va escribiendo funcs_N.c con 50 funciones cada uno: los que ya existen miden su avance
+        taskStep(task, "Traduciendo MIPS a C", 0.15f, 0.5f);
+        const size_t expectedFiles = parseSymbols(absOutDir / "symbols.toml").size() / 50 + 1;
+        ULONGLONG nextCount = 0;
+        const auto countOutput = [&]() {
+            if (!task || GetTickCount64() < nextCount) return;
+            nextCount = GetTickCount64() + 400;
+            size_t files = 0;
+            std::error_code countEc;
+            for (std::filesystem::directory_iterator it(absOutDir, countEc), end; !countEc && it != end; it.increment(countEc))
+                files += it->path().extension() == ".c";
+            task->advance(static_cast<double>(files) / static_cast<double>(expectedFiles));
+        };
+
         if (!startQuiet(commandLine, nullptr, startupInfo, processInfo))
         {
             logs.push_back("ERROR: No se pudo ejecutar N64Recomp.exe (WinError: " + std::to_string(GetLastError()) + ").");
@@ -729,7 +804,7 @@ bool RecompilerEngine::recompileRom(
             return false;
         }
 
-        if (!waitQuiet(processInfo, 300000))
+        if (!waitQuiet(processInfo, 300000, task, countOutput) && !taskCancelled(task))
             logs.push_back("ADVERTENCIA: N64Recomp no termino (fallo o mas de 5 minutos); proceso detenido.");
 
         DWORD exitCode = 0;
@@ -753,6 +828,8 @@ bool RecompilerEngine::recompileRom(
         if (exitCode != 0)
             logs.push_back("N64Recomp termino con codigo: " + std::to_string(exitCode));
     }
+
+    if (taskCancelled(task)) return discardCancelled(absOutDir, logs);
 
     for (const auto& entry : std::filesystem::directory_iterator(absOutDir, ec))
     {
@@ -790,8 +867,11 @@ bool RecompilerEngine::recompileRom(
     {
         char modulePath[MAX_PATH] = { 0 };
         GetModuleFileNameA(nullptr, modulePath, MAX_PATH);
-        recoverOversizedFunctions(analyzer, absOutDir, std::filesystem::path(modulePath).parent_path(), logs);
+        taskStep(task, "Recuperando funciones grandes o cortadas", 0.5f, 0.98f);
+        recoverOversizedFunctions(analyzer, absOutDir, std::filesystem::path(modulePath).parent_path(), logs, task);
     }
+    if (taskCancelled(task)) return discardCancelled(absOutDir, logs);
+    taskStep(task, "Comprobando el resultado", 0.98f, 1.0f);
 
     int cFileCount = 0;
     for (const auto& entry : std::filesystem::directory_iterator(absOutDir, ec))
@@ -802,6 +882,7 @@ bool RecompilerEngine::recompileRom(
 
     if (cFileCount > 0)
     {
+        if (stats) *stats = countFunctions(analyzer, absOutDir);
         s_lastOutputDir = absOutDir.string();
         logs.push_back("Archivos C validos listos: " + std::to_string(cFileCount));
         return true;

@@ -4,6 +4,7 @@
 #include <vector>
 
 class RomAnalyzer;
+class TaskProgress;
 
 // RecompilerEngine wraps the bundled N64Recomp tool. It prepares an output
 // directory (normalised ROM + symbols.toml + config.toml) and then launches
@@ -21,6 +22,13 @@ public:
         std::string error;
     };
 
+    // Cuantas funciones del mapa de simbolos han quedado traducidas a C
+    struct Stats
+    {
+        size_t functions = 0;
+        size_t compiled = 0;
+    };
+
     // Creates outputDir, writes normalized.z64 from analyzer.getRomData(),
     // exports symbols.toml via analyzer.exportToml(), writes config.toml and
     // finally runs third_party/N64Recomp/build/Release/N64Recomp.exe passing
@@ -28,7 +36,9 @@ public:
     static bool recompileRom(
         const RomAnalyzer& analyzer,
         const std::string& outputDir,
-        std::vector<std::string>& logs);
+        std::vector<std::string>& logs,
+        TaskProgress* task = nullptr,   // avance (0..1) y cancelacion; al cancelar se borra outputDir
+        Stats* stats = nullptr);
 
     // Directorio de salida de la ultima recompilacion exitosa. Es un miembro
     // static porque representa una caché de proceso compartida por la UI.

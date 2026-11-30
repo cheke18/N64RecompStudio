@@ -1,6 +1,7 @@
 ﻿#define NOMINMAX
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <d3d11.h>
 
 #include <string>
@@ -13,6 +14,8 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <algorithm>
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -23,6 +26,9 @@
 #include "AndroidExporter.h"
 #include "StudioLogo.h"
 #include "RomPatcher.h"
+#include "GameSummary.h"
+#include "TaskRunner.h"
+#include "ToolchainCheck.h"
 #include "resource.h"
 
 using StringList = std::vector<std::string>;
@@ -50,9 +56,10 @@ static UINT g_ResizeWidth = 0;
 static UINT g_ResizeHeight = 0;
 static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
 
-static RomAnalyzer g_analyzer;
-static bool g_romLoaded = false;
-static std::string g_romPath;
+static std::shared_ptr<RomAnalyzer> g_analyzer;  // ROM cargada (o su copia parcheada); nullptr = ninguna
+static std::string g_romPath;     // ROM original elegida
+static std::string g_loadedPath;  // archivo analizado: la original o la copia parcheada
+static std::string g_originalId;  // Game ID de la original: nombra su carpeta de mods
 static std::string g_recompDir;
 static std::string g_androidProjectDir;
 
@@ -61,12 +68,14 @@ static char g_keyAliasBuf[128] = "key0";
 static char g_storePassBuf[128] = "";
 static char g_keyPassBuf[128] = "";
 
-// Parches de mods/<GAMEID>/ para la ROM cargada, cuales estan marcados y cuales se aplicaron a su copia
-static std::vector<ModPatch> g_modPatches;
-static std::vector<char> g_modSelected;
-static std::vector<std::string> g_appliedPatches;
+// Lo que muestra la vista principal. Solo lo toca el hilo de la interfaz: las tareas devuelven sus resultados
+static StudioState g_view;
+static TaskRunner g_task;       // analisis, parches, recompilacion, exportacion y APK: una cada vez
+static TaskRunner g_toolTask;   // comprobacion de herramientas
+static std::vector<ToolStatus> g_tools;
+static bool g_closeRequested = false;
+static bool g_showLogTab = false;
 
-static std::atomic<bool> g_isBusy { false };
 static HWND g_mainHwnd = nullptr;
 static StudioLogo g_logo;
 static std::mutex g_logsMutex;
@@ -301,6 +310,15 @@ switch (msg)
         if ((wParam & 0xfff0) == SC_KEYMENU)
             return 0;
         break;
+    case WM_CLOSE:
+        // Con una tarea en marcha se cancela y la ventana se cierra cuando termine de detenerse
+        if (g_task.busy())
+        {
+            g_closeRequested = true;
+            g_task.cancel();
+            return 0;
+        }
+        break;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -333,11 +351,8 @@ static const ImVec4 N64_CONSOLE = rgb(0x2B2D31);  // fondo
 static const ImVec4 N64_PANEL = rgb(0x34373D);    // paneles
 static const ImVec4 N64_YELLOW = rgb(0xF2B91E);   // titulos de seccion (botones C)
 
-// Blue: elegir y exportar. Green: analizar y recompilar. Red: compilar el APK (o el EXE)
-enum class N64Button { Blue, Green, Red };
-
-// Pareja de PopStyleColor(3)
-static void pushN64Button(N64Button kind)
+// Pareja de PopStyleColor(3). Colores segun la accion: ver GameSummary.h
+void pushN64Button(N64Button kind)
 {
     static const unsigned shades[3][3] = {  // normal, encima, pulsado
         { 0x1F55C0, 0x2B69DE, 0x17418F },
@@ -418,119 +433,589 @@ static void drawStartPanel()
     ImGui::TextDisabled("%s", hint);
 }
 
-static void scanMods()
+// ---- Tareas en segundo plano ------------------------------------------------------------------
+// Cada accion prepara los datos en el hilo de la interfaz, trabaja en otro hilo y publica el resultado de vuelta
+static void setNotice(Notice::Kind kind, const std::string& title, const std::string& detail = {})
 {
-    const std::filesystem::path root = findModsRoot(getExeDir());
-    const std::string gameId = sanitizeId(g_analyzer.getHeader().gameId);
-    g_modPatches = scanModPatches(root, gameId);
-    g_modSelected.assign(g_modPatches.size(), 0);
-    if (!g_modPatches.empty())
-        appendLog("Mods: " + std::to_string(g_modPatches.size()) + " parches en mods/" + gameId + "/ (Traducciones y Hacks).", LogCategory::RomLoad);
+    g_view.notice = { kind, title, detail };
 }
 
-// Carga la ROM elegida (o su copia parcheada) y deja el resto del proceso como recien cargada
-static bool analyzeRom(const std::string& path)
+// Primer error de un registro, sin el prefijo
+static std::string firstError(const StringList& logs)
 {
-    g_romLoaded = g_analyzer.loadRom(path);
+    for (const std::string& line : logs)
+    {
+        if (line.rfind("ERROR", 0) != 0) continue;
+        const size_t at = line.find(": ");
+        return at == std::string::npos ? line : line.substr(at + 2);
+    }
+    return "Revisa el registro técnico.";
+}
+
+// Explica en llano por que fallo Gradle
+static std::string explainBuildError(const StringList& logs)
+{
+    static const char* const causes[][2] = {
+        { "SDK location not found", "Gradle no encuentra el Android SDK: revisa sdk.dir en templates/android_ndk/local.properties." },
+        { "NDK not configured", "Falta el NDK de Android que pide el proyecto." },
+        { "did not have a source.properties", "La instalación del NDK está incompleta: reinstálalo desde el SDK Manager." },
+        { "keystore password was incorrect", "La contraseña del keystore no es correcta." },
+        { "Keystore was tampered with", "La contraseña del keystore no es correcta." },
+        { "No key with alias", "El alias de la clave no existe en ese keystore." },
+        { "Cannot recover key", "La contraseña de la clave no es correcta." },
+        { "There is not enough space", "No queda espacio en disco." },
+        { "No space left on device", "No queda espacio en disco." },
+        { "Could not resolve", "Gradle no pudo descargar una dependencia: comprueba la conexión a internet." },
+        { "ld: error:", "Falló el enlazado del código nativo. Vuelve a exportar el proyecto antes de compilar." },
+        { "ninja: build stopped", "Falló la compilación del código nativo." },
+        { "JAVA_HOME", "Hay un problema con Java: revisa la variable de entorno JAVA_HOME." },
+    };
+    for (const auto& cause : causes)
+        for (const std::string& line : logs)
+            if (line.find(cause[0]) != std::string::npos) return cause[1];
+    return firstError(logs);
+}
+
+// `stage` < 0: la tarea no pertenece a ninguna etapa
+static void startTask(const std::string& title, int stage, TaskRunner::Work work)
+{
+    if (stage >= 0) g_view.stages[stage] = StageState::Running;
+    g_view.notice = {};
+    g_task.start(title, std::move(work), [stage](const std::string& reason) {
+        if (stage >= 0) g_view.stages[stage] = StageState::Failed;
+        appendLog("ERROR: " + reason, LogCategory::ErrorMsg);
+        setNotice(Notice::Error, "La tarea se detuvo por un error inesperado.", reason);
+    });
+}
+
+// Estado final de una etapa que produce archivos (recompilar, exportar, APK)
+static bool finishStage(StageId stage, bool ok, bool cancelled, const std::string& what, const std::string& reason)
+{
+    g_view.stages[stage] = ok ? StageState::Done : cancelled ? StageState::Cancelled : StageState::Failed;
+    if (ok) return true;
+    if (cancelled) setNotice(Notice::Info, "Tarea cancelada.", what + " se ha detenido antes de terminar.");
+    else
+    {
+        appendLog("ERROR: " + what + " no se completó.", LogCategory::ErrorMsg);
+        setNotice(Notice::Error, what + " no se completó.", reason);
+    }
+    return false;
+}
+
+static void resetStagesAfter(int stage)
+{
+    for (int i = stage + 1; i < StageCount; ++i) g_view.stages[i] = StageState::Pending;
+}
+
+struct Analysis
+{
+    std::shared_ptr<RomAnalyzer> analyzer;
+    std::vector<ModPatch> patches;
+    std::vector<ModEntry> mods;
+    std::filesystem::path logo;
+};
+
+// En el hilo de trabajo. false: no se reconoce la ROM o se ha cancelado
+static bool analyzeInBackground(const std::string& path, TaskProgress& progress, Analysis& out)
+{
+    auto analyzer = std::make_shared<RomAnalyzer>();
+    analyzer->setTask(&progress);
+    const bool ok = analyzer->loadRom(path);
+    analyzer->setTask(nullptr);
+    if (!ok) return false;
+    const RomHeader& header = analyzer->getHeader();
+    const std::string id = sanitizeId(header.gameId);
+    const std::filesystem::path root = findModsRoot(getExeDir());
+    out.patches = scanModPatches(root, id);
+    out.mods = scanModEntries(root, id, header.crc1, header.crc2);
+    out.logo = findGameLogoFile(getExeDir(), id);
+    out.analyzer = analyzer;
+    return true;
+}
+
+// Deja la ROM analizada como la cargada; lo hecho con la anterior (codigo C, proyecto) ya no vale. Con `applied`
+// (copia parcheada) se conserva la lista de mods de la original
+static void publishAnalysis(const Analysis& result, const std::string& path, const std::vector<std::string>& applied)
+{
+    g_analyzer = result.analyzer;
+    g_loadedPath = path;
     g_recompDir.clear();
     g_androidProjectDir.clear();
-    if (g_romLoaded)
+
+    if (applied.empty())
     {
-        appendLog("Cabecera leida: " + g_analyzer.getHeader().title, LogCategory::RomLoad);
-        appendLog("Escaneo automatico completado: " + std::to_string(g_analyzer.getTotalFunctions()) + " funciones MIPS.", LogCategory::RomLoad);
+        std::vector<char> selected(result.patches.size(), 0);
+        for (size_t i = 0; i < result.patches.size(); ++i)
+            for (size_t j = 0; j < g_view.patches.size(); ++j)
+                if (g_view.patches[j].path == result.patches[i].path) selected[i] = g_view.selected[j];
+        g_view.patches = result.patches;
+        g_view.selected = std::move(selected);
+        g_view.mods = result.mods;
+        g_originalId = sanitizeId(result.analyzer->getHeader().gameId);
     }
-    return g_romLoaded;
+    g_view.loaded = true;
+    g_view.header = result.analyzer->getHeader();
+    g_view.detected = result.analyzer->getTotalFunctions();
+    g_view.recompiled = {};
+    g_view.applied = applied;
+    g_view.apkPath.clear();
+    g_view.stages[StageRom] = StageState::Done;
+    g_view.stages[StageMods] = applied.empty() ? StageState::Pending : StageState::Done;
+    resetStagesAfter(StageMods);
+    if (g_view.gameLogo) { g_view.gameLogo->Release(); g_view.gameLogo = nullptr; }
+    if (!result.logo.empty()) g_view.gameLogo = loadImageTexture(g_pd3dDevice, result.logo.c_str(), 256);
+
+    appendLog("Cabecera leida: " + g_view.header.title, LogCategory::RomLoad);
+    appendLog("Escaneo automatico completado: " + std::to_string(g_view.detected) + " funciones MIPS.", LogCategory::RomLoad);
+    appendLogsBatch(result.analyzer->getDetectionLog(), LogCategory::RomLoad);
+    if (!g_view.patches.empty())
+        appendLog("Mods: " + std::to_string(g_view.patches.size()) + " parches en mods/" + g_originalId + "/ (Traducciones y Hacks).", LogCategory::RomLoad);
+}
+
+// Analiza la ROM original (`applied` vacio) o vuelve a analizar el archivo ya cargado
+static void startRomAnalysis(const std::string& path, const std::vector<std::string>& applied = {})
+{
+    startLogSection(LogCategory::RomLoad, "CARGA Y ANALISIS DE ROM");
+    appendLog("Archivo: " + path, LogCategory::RomLoad);
+    const StageState previous = g_view.stages[StageRom];
+    startTask("Analizando la ROM", StageRom, [path, applied, previous](TaskProgress& progress) -> TaskRunner::Done {
+        auto result = std::make_shared<Analysis>();
+        const bool ok = analyzeInBackground(path, progress, *result);
+        const bool cancelled = !ok && progress.cancelled();
+        return [=]() {
+            if (ok)
+            {
+                if (applied.empty()) g_romPath = path;
+                publishAnalysis(*result, path, applied);
+                setNotice(Notice::Success, "ROM analizada: " + std::to_string(g_view.detected) + " funciones detectadas.",
+                          "Siguiente paso: marca los mods que quieras (opcional) y recompila a código C.");
+                return;
+            }
+            g_view.stages[StageRom] = g_view.loaded ? previous : cancelled ? StageState::Cancelled : StageState::Failed;
+            const std::string kept = g_view.loaded ? "Sigue cargada la ROM anterior." : "";
+            if (cancelled) setNotice(Notice::Info, "Análisis cancelado.", kept);
+            else
+            {
+                appendLog("ERROR: No se pudo cargar o reconocer la ROM.", LogCategory::ErrorMsg);
+                setNotice(Notice::Error, "No se reconoce el archivo como una ROM de Nintendo 64.", kept);
+            }
+        };
+    });
 }
 
 // Aplica los parches marcados, en el orden de la lista, a una copia de la ROM y la analiza. La original no se toca
-static void applySelectedPatches()
+static void startApplyPatches()
 {
+    std::vector<ModPatch> chosen;
+    for (size_t i = 0; i < g_view.patches.size(); ++i)
+        if (g_view.selected[i]) chosen.push_back(g_view.patches[i]);
+    if (chosen.empty()) return;
     startLogSection(LogCategory::RomLoad, "APLICAR MODS A UNA COPIA DE LA ROM");
-    std::ifstream in(g_romPath, std::ios::binary);
-    std::vector<uint8_t> rom((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (rom.size() < 0x1000) { appendLog("ERROR: no se pudo leer la ROM original.", LogCategory::ErrorMsg); return; }
-    RomAnalyzer converter;
-    converter.normalizeToBigEndian(rom);
-    std::vector<std::string> applied;
-    for (size_t i = 0; i < g_modPatches.size(); ++i)
-    {
-        if (!g_modSelected[i]) continue;
-        const ModPatch& mod = g_modPatches[i];
-        const std::string name = mod.mod + " / " + mod.file;
-        std::ifstream patchFile(mod.path, std::ios::binary);
-        const std::vector<uint8_t> patch((std::istreambuf_iterator<char>(patchFile)), std::istreambuf_iterator<char>());
-        std::vector<uint8_t> out;
-        std::string notes, error;
-        if (patch.empty() || !applyRomPatch(rom, patch, out, notes, error))
-        {
-            appendLog("ERROR en " + name + ": " + (patch.empty() ? "no se pudo leer el parche" : error), LogCategory::ErrorMsg);
-            appendLog("No se ha cambiado nada: sigue cargada la ROM anterior.", LogCategory::ErrorMsg);
-            return;
-        }
-        rom.swap(out);
-        applied.push_back(name);
-        appendLog("Aplicado: " + name + (notes.empty() ? "" : " (" + notes + ")"), LogCategory::RomLoad);
-    }
-    if (applied.empty()) return;
+    const std::string original = g_romPath;
     const std::filesystem::path folder = std::filesystem::path(getExeDir()) / "mod_rom";
-    std::error_code ec;
-    std::filesystem::create_directories(folder, ec);
-    const std::filesystem::path copy = folder / (sanitizeId(g_analyzer.getHeader().gameId) + "_mods.z64");
-    std::ofstream out(copy, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
-    out.close();
-    if (!out) { appendLog("ERROR: no se pudo escribir la copia parcheada en " + copy.string(), LogCategory::ErrorMsg); return; }
-    appendLog("Copia temporal: " + copy.string(), LogCategory::RomLoad);
-    if (analyzeRom(copy.string())) g_appliedPatches = applied;
+    const std::filesystem::path copy = folder / (g_originalId + "_mods.z64");
+    const std::filesystem::path draft = folder / (g_originalId + "_mods.tmp.z64");
+    startTask("Aplicando parches", StageMods, [=](TaskProgress& progress) -> TaskRunner::Done {
+        auto result = std::make_shared<Analysis>();
+        std::vector<std::string> applied;
+        std::string problem;
+        std::error_code ec;
+        progress.range(0.0f, 0.1f);
+        std::ifstream in(original, std::ios::binary);
+        std::vector<uint8_t> rom((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (rom.size() < 0x1000) problem = "No se pudo leer la ROM original.";
+        else RomAnalyzer().normalizeToBigEndian(rom);
+        for (size_t i = 0; i < chosen.size() && problem.empty() && !progress.cancelled(); ++i)
+        {
+            const ModPatch& mod = chosen[i];
+            const std::string name = mod.mod + " / " + mod.file;
+            progress.step("Aplicando " + mod.file, static_cast<float>(i) / chosen.size(), static_cast<float>(i + 1) / chosen.size());
+            std::ifstream patchFile(mod.path, std::ios::binary);
+            const std::vector<uint8_t> patch((std::istreambuf_iterator<char>(patchFile)), std::istreambuf_iterator<char>());
+            std::vector<uint8_t> out;
+            std::string notes, error;
+            if (patch.empty() || !applyRomPatch(rom, patch, out, notes, error))
+                problem = name + ": " + (patch.empty() ? "no se pudo leer el parche" : error);
+            else
+            {
+                rom.swap(out);
+                applied.push_back(name);
+                appendLog("Aplicado: " + name + (notes.empty() ? "" : " (" + notes + ")"), LogCategory::RomLoad);
+            }
+        }
+        if (problem.empty() && !progress.cancelled())
+        {
+            std::filesystem::create_directories(folder, ec);
+            std::ofstream out(draft, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
+            out.close();
+            if (!out) problem = "No se pudo escribir la copia parcheada en " + folder.string();
+        }
+        bool ok = false;
+        if (problem.empty() && !progress.cancelled())
+        {
+            progress.range(0.1f, 1.0f);
+            if (analyzeInBackground(draft.string(), progress, *result))
+            {
+                std::filesystem::rename(draft, copy, ec);
+                if (ec) problem = "No se pudo guardar la copia parcheada: " + ec.message();
+                else ok = true;
+            }
+            else if (!progress.cancelled()) problem = "La ROM parcheada no se reconoce.";
+        }
+        if (!ok) std::filesystem::remove(draft, ec);
+        const bool cancelled = !ok && progress.cancelled();
+        return [=]() {
+            if (ok)
+            {
+                appendLog("Copia temporal: " + copy.string(), LogCategory::RomLoad);
+                publishAnalysis(*result, copy.string(), applied);
+                setNotice(Notice::Success, std::to_string(applied.size()) + " parche(s) aplicados a una copia de la ROM.",
+                          "La ROM original no se ha modificado. Siguiente paso: recompilar a código C.");
+                return;
+            }
+            g_view.stages[StageMods] = g_view.applied.empty() ? (cancelled ? StageState::Cancelled : StageState::Failed) : StageState::Done;
+            if (cancelled) setNotice(Notice::Info, "Aplicación de parches cancelada.", "Sigue cargada la ROM anterior.");
+            else
+            {
+                appendLog("ERROR: " + problem, LogCategory::ErrorMsg);
+                appendLog("No se ha cambiado nada: sigue cargada la ROM anterior.", LogCategory::ErrorMsg);
+                setNotice(Notice::Error, "No se pudieron aplicar los parches. Sigue cargada la ROM anterior.", problem);
+            }
+        };
+    });
+}
+
+static void startExportSymbols(const std::string& path)
+{
+    startLogSection(LogCategory::RomLoad, "EXPORTACION DE SIMBOLOS .TOML");
+    const std::shared_ptr<RomAnalyzer> analyzer = g_analyzer;
+    startTask("Exportando símbolos", -1, [analyzer, path](TaskProgress& progress) -> TaskRunner::Done {
+        progress.step("Generando el mapa de símbolos", 0.0f, 1.0f);
+        const bool ok = analyzer->exportToml(path, &progress);
+        const bool cancelled = !ok && progress.cancelled();
+        return [=]() {
+            if (ok)
+            {
+                appendLog("Mapa de simbolos exportado a: " + path, LogCategory::RomLoad);
+                setNotice(Notice::Success, "Mapa de símbolos exportado.", path);
+            }
+            else if (cancelled) setNotice(Notice::Info, "Exportación de símbolos cancelada.");
+            else
+            {
+                appendLog("ERROR: No se pudo exportar el archivo .toml", LogCategory::ErrorMsg);
+                setNotice(Notice::Error, "No se pudo exportar el mapa de símbolos.", path);
+            }
+        };
+    });
+}
+
+static void startRecompile()
+{
+    startLogSection(LogCategory::RecompileC, "RECOMPILACION A CODIGO C");
+    const std::string outDir = (std::filesystem::path(getExeDir()) / "recomp_out" / sanitizeId(g_view.header.gameId)).string();
+    appendLog("Iniciando recompilacion en: " + outDir, LogCategory::RecompileC);
+    const std::shared_ptr<RomAnalyzer> analyzer = g_analyzer;
+    g_recompDir.clear();
+    g_androidProjectDir.clear();
+    g_view.recompiled = {};
+    resetStagesAfter(StageRecompile);
+    startTask("Recompilando a C", StageRecompile, [analyzer, outDir](TaskProgress& progress) -> TaskRunner::Done {
+        auto logs = std::make_shared<StringList>();
+        RecompilerEngine::Stats stats;
+        const bool ok = RecompilerEngine::recompileRom(*analyzer, outDir, *logs, &progress, &stats);
+        const bool cancelled = !ok && progress.cancelled();
+        return [=]() {
+            appendLogsBatch(*logs, LogCategory::RecompileC);
+            if (!finishStage(StageRecompile, ok, cancelled, "La recompilación a C", firstError(*logs))) return;
+            g_recompDir = outDir;
+            g_view.recompiled = stats;
+            appendLog("Recompilacion completada exitosamente.", LogCategory::RecompileC);
+            const size_t missing = stats.functions - stats.compiled;
+            setNotice(Notice::Success, "Código C generado: " + std::to_string(stats.compiled) + " funciones compiladas.",
+                      (missing ? std::to_string(missing) + " sin traducir a C (en el APK se interpretan o quedan vacías). " : std::string()) +
+                      "Siguiente paso: exportar el proyecto Android.");
+        };
+    });
+}
+
+static void startExportAndroid()
+{
+    startLogSection(LogCategory::ExportAndroid, "EXPORTACION DE PROYECTO ANDROID NDK");
+    const std::filesystem::path exeDir = getExeDir();
+    std::filesystem::path tpl = exeDir / "templates" / "android_ndk";
+    if (!std::filesystem::exists(tpl)) tpl = exeDir / "templates" / "android";
+    const std::string tplDir = tpl.string(), source = g_recompDir;
+    const std::string out = (exeDir / "android_projects" / sanitizeId(g_view.header.gameId)).string();
+    const RomHeader header = g_view.header;
+    g_androidProjectDir.clear();
+    resetStagesAfter(StageExport);
+    startTask("Exportando el proyecto Android", StageExport, [=](TaskProgress& progress) -> TaskRunner::Done {
+        auto logs = std::make_shared<StringList>();
+        const bool ok = exportAndroidProject(tplDir, source, out, header, *logs, &progress);
+        const bool cancelled = !ok && progress.cancelled();
+        return [=]() {
+            appendLogsBatch(*logs, LogCategory::ExportAndroid);
+            if (!finishStage(StageExport, ok, cancelled, "La exportación del proyecto Android", firstError(*logs))) return;
+            g_androidProjectDir = out;
+            setNotice(Notice::Success, "Proyecto Android listo.", out);
+        };
+    });
+}
+
+static void startBuildApk()
+{
+    startLogSection(LogCategory::BuildApk, "COMPILACION DE APK (GRADLE)");
+    const std::string project = g_androidProjectDir;
+    const std::string apk = (std::filesystem::path(getExeDir()) / "apk_out" / (sanitizeId(g_view.header.gameId) + ".apk")).string();
+    const std::string keystore = g_keystoreBuf, alias = g_keyAliasBuf, storePass = g_storePassBuf, keyPass = g_keyPassBuf;
+    g_view.apkPath.clear();
+    startTask("Compilando el APK", StageApk, [=](TaskProgress& progress) -> TaskRunner::Done {
+        auto logs = std::make_shared<StringList>();
+        const bool ok = buildAndroidApk(project, apk, keystore, alias, storePass, keyPass, *logs, &progress);
+        const bool cancelled = !ok && progress.cancelled();
+        return [=]() {
+            appendLogsBatch(*logs, LogCategory::BuildApk);
+            if (!finishStage(StageApk, ok, cancelled, "La compilación del APK", explainBuildError(*logs))) return;
+            g_view.apkPath = apk;
+            std::error_code ec;
+            const double megabytes = static_cast<double>(std::filesystem::file_size(apk, ec)) / (1024.0 * 1024.0);
+            char size[32] = "";
+            if (!ec) std::snprintf(size, sizeof(size), " (%.1f MB)", megabytes);
+            setNotice(Notice::Success, "APK compilado" + std::string(size) + ".", apk);
+        };
+    });
+}
+
+static void startToolCheck()
+{
+    const std::filesystem::path appDir = getExeDir();
+    g_toolTask.start("Comprobando herramientas", [appDir](TaskProgress&) -> TaskRunner::Done {
+        auto tools = std::make_shared<std::vector<ToolStatus>>(checkToolchain(appDir));
+        return [tools]() {
+            g_tools = *tools;
+            for (const ToolStatus& t : g_tools)
+                if (!t.ok) appendLog("Herramienta no disponible: " + t.name + ". " + t.detail + ". " + t.help);
+        };
+    }, [](const std::string& reason) { appendLog("ERROR al comprobar las herramientas: " + reason, LogCategory::ErrorMsg); });
+}
+
+// ---- Paneles ----------------------------------------------------------------------------------
+static bool colorButton(N64Button kind, const char* label, float height)
+{
+    pushN64Button(kind);
+    const bool pressed = ImGui::Button(label, ImVec2(-1, height));
+    ImGui::PopStyleColor(3);
+    return pressed;
+}
+
+// Panel izquierdo: los pasos en orden, la firma, las opciones avanzadas y las herramientas
+static void drawActionsPanel(HWND hwnd)
+{
+    const bool busy = g_task.busy();
+    ImGui::BeginDisabled(busy);
+    ImGui::TextColored(N64_YELLOW, "PASOS");
+    ImGui::Separator();
+    if (colorButton(N64Button::Blue, "1. Seleccionar ROM (.z64 / .n64 / .v64)", 34))
+    {
+        const std::string path = openFileDialog(
+            hwnd, "N64 ROMs (*.z64;*.n64;*.v64)|*.z64;*.n64;*.v64|Todos los archivos (*.*)|*.*|",
+            "Seleccionar ROM de Nintendo 64");
+        if (!path.empty()) startRomAnalysis(path);
+    }
+    if (g_romPath.empty()) ImGui::TextDisabled("Ninguna ROM seleccionada");
     else
     {
-        appendLog("ERROR: la ROM parcheada no se reconoce; se vuelve a la original.", LogCategory::ErrorMsg);
-        g_appliedPatches.clear();
-        analyzeRom(g_romPath);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
+        ImGui::TextWrapped("%s", std::filesystem::path(g_romPath).filename().string().c_str());
+        ImGui::PopStyleColor();
+        ImGui::SetItemTooltip("%s", g_romPath.c_str());
+    }
+    ImGui::Spacing();
+    ImGui::TextWrapped("2. Mods (opcional): márcalos en la pestaña Resumen.");
+    ImGui::Spacing();
+    ImGui::BeginDisabled(!g_view.loaded);
+    if (colorButton(N64Button::Green, "3. Recompilar ROM a Código C", 34)) startRecompile();
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(g_recompDir.empty());
+    if (colorButton(N64Button::Blue, "4. Exportar Proyecto Android NDK", 34)) startExportAndroid();
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(g_androidProjectDir.empty());
+    if (colorButton(N64Button::Red, "5. Compilar APK", 34)) startBuildApk();
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Firma del APK (opcional)"))
+    {
+        ImGui::TextWrapped("Sin keystore y contraseña el APK se firma en modo Debug.");
+        ImGui::Text("Ruta del keystore (.jks):");
+        pushN64Button(N64Button::Blue);
+        const bool browseKeystore = ImGui::Button("Explorar");
+        ImGui::PopStyleColor(3);
+        if (browseKeystore)
+        {
+            const std::string ks = openFileDialog(hwnd, "Keystore (*.jks;*.keystore)|*.jks;*.keystore|Todos (*.*)|*.*|", "Seleccionar Keystore");
+            if (!ks.empty()) strncpy_s(g_keystoreBuf, ks.c_str(), sizeof(g_keystoreBuf) - 1);
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##KeystorePath", g_keystoreBuf, sizeof(g_keystoreBuf));
+        ImGui::Text("Alias de clave:");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##KeyAlias", g_keyAliasBuf, sizeof(g_keyAliasBuf));
+        ImGui::Text("Contraseña del keystore:");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##StorePass", g_storePassBuf, sizeof(g_storePassBuf), ImGuiInputTextFlags_Password);
+        ImGui::Text("Contraseña de la clave:");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##KeyPass", g_keyPassBuf, sizeof(g_keyPassBuf), ImGuiInputTextFlags_Password);
+    }
+    if (ImGui::CollapsingHeader("Opciones avanzadas"))
+    {
+        ImGui::BeginDisabled(!g_view.loaded);
+        if (colorButton(N64Button::Green, "Re-escanear Funciones MIPS", 28)) startRomAnalysis(g_loadedPath, g_view.applied);
+        if (colorButton(N64Button::Blue, "Exportar Mapa de Símbolos (.TOML)", 28))
+        {
+            const std::string defName = sanitizeId(g_view.header.gameId) + "_symbols.toml";
+            const std::string savePath = saveFileDialog(hwnd, "TOML (.toml)\0*.toml\0", "toml", defName.c_str());
+            if (!savePath.empty()) startExportSymbols(savePath);
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    ImGui::TextColored(N64_YELLOW, "HERRAMIENTAS");
+    ImGui::Separator();
+    drawToolList(g_tools, g_toolTask.busy());
+    ImGui::BeginDisabled(g_toolTask.busy());
+    if (ImGui::Button("Volver a comprobar", ImVec2(-1, 0))) startToolCheck();
+    ImGui::EndDisabled();
+}
+
+static void drawFunctionsTable()
+{
+    if (!g_analyzer)
+    {
+        ImGui::TextDisabled("Carga una ROM para ver sus funciones.");
+        return;
+    }
+    ImGui::TextColored(N64_YELLOW, "FUNCIONES MIPS DETECTADAS (%llu)",
+                       static_cast<unsigned long long>(g_analyzer->getTotalFunctions()));
+    ImGui::Separator();
+    if (ImGui::BeginTable("FuncsTable", 3,
+        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable))
+    {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Direccion VRAM", ImGuiTableColumnFlags_WidthFixed, 140.0f);
+        ImGui::TableSetupColumn("Nombre de Funcion", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Tamano (Bytes)", ImGuiTableColumnFlags_WidthFixed, 130.0f);
+        ImGui::TableHeadersRow();
+        const auto& funcs = g_analyzer->getFunctions();
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(funcs.size()));
+        while (clipper.Step())
+        {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
+            {
+                const auto& f = funcs[row];
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextColored(ImVec4(0.30f, 0.80f, 1.0f, 1.0f), "0x%08X", f.vramAddress);
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextUnformatted(f.name.c_str());
+                ImGui::TableSetColumnIndex(2);
+                ImGui::Text("%u", f.size);
+            }
+        }
+        ImGui::EndTable();
     }
 }
 
-static void workerRecompile(std::string outDir)
+// El registro completo, con los mensajes tecnicos de cada etapa
+static void drawConsole(HWND hwnd)
 {
-    StringList localLogs;
-    bool ok = RecompilerEngine::recompileRom(g_analyzer, outDir, localLogs);
-    appendLogsBatch(localLogs, LogCategory::RecompileC);
-    if (ok)
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(N64_YELLOW, "CONSOLA DE SALIDA");
+    ImGui::SameLine();
+    if (ImGui::Button("Copiar Ultima Etapa")) copyLogsToClipboard(hwnd, true);
+    ImGui::SameLine();
+    if (ImGui::Button("Copiar Todo")) copyLogsToClipboard(hwnd, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Limpiar"))
     {
-        g_recompDir = outDir;
-        appendLog("Recompilacion completada exitosamente.", LogCategory::RecompileC);
+        std::lock_guard<std::mutex> lock(g_logsMutex);
+        g_logs.clear();
+        g_lastSectionStart = 0;
     }
-    else
+    ImGui::Separator();
+    ImGui::BeginChild("ConsoleScrollRegion", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
     {
-        appendLog("ERROR: Fallo la recompilacion a codigo C.", LogCategory::ErrorMsg);
+        std::lock_guard<std::mutex> lock(g_logsMutex);
+        if (g_logs.empty()) ImGui::TextDisabled("Listo.");
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(g_logs.size()));
+        while (clipper.Step())
+        {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+            {
+                const LogEntry& entry = g_logs[i];
+                ImGui::TextColored(getCategoryColor(entry.cat, entry.text), "%s", entry.text.c_str());
+            }
+        }
+        if (g_scrollToBottom)
+        {
+            ImGui::SetScrollHereY(1.0f);
+            g_scrollToBottom = false;
+        }
     }
-    g_isBusy = false;
+    ImGui::EndChild();
 }
 
-static void workerExportAndroid(std::string tplDir, std::string recompSrc, std::string androidOut, RomHeader hdr)
+// Panel derecho: resumen del juego, tabla de funciones y registro tecnico
+static void drawViews(HWND hwnd)
 {
-    StringList localLogs;
-    bool ok = exportAndroidProject(tplDir, recompSrc, androidOut, hdr, localLogs);
-    appendLogsBatch(localLogs, LogCategory::ExportAndroid);
-    if (ok)
+    if (!ImGui::BeginTabBar("Views")) return;
+    if (ImGui::BeginTabItem("  Resumen  "))
     {
-        g_androidProjectDir = androidOut;
+        ImGui::BeginChild("SummaryView", ImVec2(0, 0));
+        if (!g_view.loaded)
+        {
+            if (drawNotice(g_view.notice)) g_showLogTab = true;
+            drawStartPanel();
+        }
+        else
+        {
+            switch (drawSummary(g_view, g_task.busy()))
+            {
+                case SummaryAction::ApplyPatches: startApplyPatches(); break;
+                case SummaryAction::RestoreRom: startRomAnalysis(g_romPath); break;
+                case SummaryAction::ShowLog: g_showLogTab = true; break;
+                case SummaryAction::OpenApkFolder:
+                    ShellExecuteA(hwnd, "open", std::filesystem::path(g_view.apkPath).parent_path().string().c_str(),
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+                    break;
+                case SummaryAction::None: break;
+            }
+        }
+        ImGui::EndChild();
+        ImGui::EndTabItem();
     }
-    g_isBusy = false;
+    if (ImGui::BeginTabItem("  Funciones MIPS  "))
+    {
+        drawFunctionsTable();
+        ImGui::EndTabItem();
+    }
+    const ImGuiTabItemFlags logFlags = g_showLogTab ? ImGuiTabItemFlags_SetSelected : 0;
+    g_showLogTab = false;
+    if (ImGui::BeginTabItem("  Registro técnico  ", nullptr, logFlags))
+    {
+        drawConsole(hwnd);
+        ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
 }
 
-static void workerBuildApk(std::string projDir, std::string outApk, std::string ksPath,
-std::string alias, std::string storePass, std::string keyPass)
-{
-    StringList localLogs;
-    bool ok = buildAndroidApk(projDir, outApk, ksPath, alias, storePass, keyPass, localLogs);
-    appendLogsBatch(localLogs, LogCategory::BuildApk);
-    if (!ok)
-    {
-        appendLog("ERROR al compilar el APK.", LogCategory::ErrorMsg);
-    }
-    g_isBusy = false;
-}
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int)
 {
 WNDCLASSEXW wc = {
@@ -570,6 +1055,7 @@ ImGui_ImplWin32_Init(hwnd);
 ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 if (!loadStudioLogo(g_pd3dDevice, g_logo))
     appendLog("Aviso: no se pudo cargar el logo incrustado.");
+startToolCheck();
 bool done = false;
 while (!done)
 {
@@ -583,6 +1069,16 @@ while (!done)
     }
     if (done)
         break;
+    // Fuera del fotograma: las continuaciones pueden sustituir la textura del logo del juego
+    g_task.poll();
+    g_toolTask.poll();
+    if (g_closeRequested && !g_task.busy())
+        break;
+    if (IsIconic(hwnd))
+    {
+        Sleep(100);  // minimizada no hay nada que dibujar y Present no frena el bucle
+        continue;
+    }
     if (g_ResizeWidth != 0 && g_ResizeHeight != 0)
     {
         CleanupRenderTarget();
@@ -614,307 +1110,19 @@ while (!done)
     ImGui::SetCursorPosY(titleTop);
     ImGui::TextDisabled("| MIPS Static Recompiler & Port Builder");
     ImGui::Separator();
-    static float leftWidth = 480.0f;
-        static float consoleHeight = 260.0f;
-        float availW = ImGui::GetContentRegionAvail().x;
-        if (leftWidth < 280.0f) leftWidth = 280.0f;
-        if (leftWidth > availW - 320.0f) leftWidth = std::max(280.0f, availW - 320.0f);
-    bool busy = g_isBusy.load();
-    // PANEL IZQUIERDO
-    ImGui::BeginChild("LeftPanel", ImVec2(leftWidth, 0), true);
-    ImGui::BeginDisabled(busy);
-    pushN64Button(N64Button::Blue);
-    if (ImGui::Button("Seleccionar ROM (.z64 / .n64 / .v64)", ImVec2(-1, 32)))
+    if (drawPipeline(g_view, g_task))
     {
-        std::string path = openFileDialog(
-        hwnd,
-        "N64 ROMs (*.z64;*.n64;*.v64)|*.z64;*.n64;*.v64|Todos los archivos (*.*)|*.*|",
-        "Seleccionar ROM de Nintendo 64");
-        if (!path.empty())
-        {
-            startLogSection(LogCategory::RomLoad, "CARGA Y ANALISIS DE ROM");
-            g_romPath = path;
-            g_lastSectionStart = g_logs.size(); appendLog("=== [ETAPA 1: CARGA ROM] ==="); appendLog("Archivo seleccionado: " + g_romPath, LogCategory::RomLoad);
-            g_appliedPatches.clear();
-            if (analyzeRom(g_romPath)) scanMods();
-            else
-            {
-                g_modPatches.clear();
-                g_modSelected.clear();
-                appendLog("ERROR: No se pudo cargar o reconocer la ROM.", LogCategory::ErrorMsg);
-            }
-        }
+        g_task.cancel();
+        appendLog("Cancelacion solicitada.");
     }
-    ImGui::PopStyleColor(3);
-    ImGui::TextWrapped("Ruta: %s", g_romPath.empty() ? "(Ninguna)" : g_romPath.c_str());
-    ImGui::Spacing();
-    ImGui::TextColored(N64_YELLOW, "INFORMACION DEL CARTUCHO");
-    ImGui::Separator();
-    if (g_romLoaded)
-    {
-        const auto&h = g_analyzer.getHeader();
-        ImGui::Text("Titulo:   %s", h.title.c_str());
-        ImGui::Text("Game ID:  %s", h.gameId.c_str());
-        ImGui::Text("Formato:  %s", h.format.c_str());
-        ImGui::Text("Tamano:   %.2f MB (%llu bytes)", (double)h.size / (1024.0 * 1024.0), (unsigned long long)h.size);
-        ImGui::Text("CRC1:     0x%08X", h.crc1);
-        ImGui::Text("CRC2:     0x%08X", h.crc2);
-    }
-    else
-    {
-        ImGui::TextDisabled("Carga una ROM para ver sus metadatos.");
-    }
-    if (g_romLoaded)
-    {
-        ImGui::Spacing();
-        ImGui::TextColored(N64_YELLOW, "MODS (TRADUCCIONES Y HACKS)");
-        ImGui::Separator();
-        if (g_modPatches.empty())
-            ImGui::TextWrapped("No hay parches para %s en mods/<GAMEID>/Traducciones ni Hacks.", sanitizeId(g_analyzer.getHeader().gameId).c_str());
-        else
-        {
-            const float rows = static_cast<float>((std::min)(g_modPatches.size(), static_cast<size_t>(6)));
-            ImGui::BeginChild("ModList", ImVec2(0, rows * ImGui::GetFrameHeightWithSpacing() + 18.0f), true, ImGuiWindowFlags_HorizontalScrollbar);
-            for (size_t i = 0; i < g_modPatches.size(); ++i)
-            {
-                const ModPatch& mod = g_modPatches[i];
-                std::string label = std::string(mod.type == "Traducciones" ? "[Trad] " : "[Hack] ") + mod.mod + " / " + mod.file;
-                if (!mod.language.empty()) label += " (" + mod.language + ")";
-                label += "##mod" + std::to_string(i);
-                bool selected = g_modSelected[i] != 0;
-                if (ImGui::Checkbox(label.c_str(), &selected)) g_modSelected[i] = selected ? 1 : 0;
-            }
-            ImGui::EndChild();
-            const bool any = std::find(g_modSelected.begin(), g_modSelected.end(), 1) != g_modSelected.end();
-            ImGui::BeginDisabled(!any);
-            pushN64Button(N64Button::Green);
-            const bool apply = ImGui::Button("Aplicar parches marcados y analizar", ImVec2(-1, 30));
-            ImGui::PopStyleColor(3);
-            ImGui::EndDisabled();
-            if (apply) applySelectedPatches();
-            if (!g_appliedPatches.empty())
-            {
-                ImGui::TextWrapped("Se esta usando una copia parcheada (%d):", static_cast<int>(g_appliedPatches.size()));
-                for (const std::string& name : g_appliedPatches) ImGui::BulletText("%s", name.c_str());
-                pushN64Button(N64Button::Blue);
-                const bool restore = ImGui::Button("Volver a la ROM original", ImVec2(-1, 28));
-                ImGui::PopStyleColor(3);
-                if (restore)
-                {
-                    startLogSection(LogCategory::RomLoad, "ROM ORIGINAL");
-                    g_appliedPatches.clear();
-                    analyzeRom(g_romPath);
-                }
-            }
-        }
-    }
-    ImGui::Spacing();
-    ImGui::TextColored(N64_YELLOW, "ANALISIS Y RECOMPILACION");
-    ImGui::Separator();
-    ImGui::BeginDisabled(!g_romLoaded);
-    pushN64Button(N64Button::Green);
-    const bool rescan = ImGui::Button("Re-escanear Funciones MIPS", ImVec2(-1, 28));
-    ImGui::PopStyleColor(3);
-    if (rescan)
-    {
-        startLogSection(LogCategory::RomLoad, "RE-ESCANEO DE FUNCIONES MIPS");
-        const auto&data = g_analyzer.getRomData();
-        if (g_analyzer.scanFunctions(data.data(), data.size()))
-        {
-            appendLog("Re-escaneo completado: " +
-            std::to_string(g_analyzer.getTotalFunctions()) + " funciones.", LogCategory::RomLoad);
-        }
-    }
-    pushN64Button(N64Button::Blue);
-    const bool exportSymbols = ImGui::Button("Exportar Mapa de Simbolos (.TOML)", ImVec2(-1, 28));
-    ImGui::PopStyleColor(3);
-    if (exportSymbols)
-    {
-        std::string defName = sanitizeId(g_analyzer.getHeader().gameId) + "_symbols.toml";
-        std::string savePath = saveFileDialog(hwnd, "TOML (.toml)\0.toml\0", "toml", defName.c_str());
-        if (!savePath.empty())
-        {
-            startLogSection(LogCategory::RomLoad, "EXPORTACION DE SIMBOLOS .TOML");
-            if (g_analyzer.exportToml(savePath))
-                appendLog("Mapa de simbolos exportado a: " + savePath, LogCategory::RomLoad);
-            else
-                appendLog("ERROR: No se pudo exportar el archivo .toml", LogCategory::ErrorMsg);
-        }
-    }
-    pushN64Button(N64Button::Green);
-    if (ImGui::Button("Recompilar ROM a Codigo C", ImVec2(-1, 30)))
-    {
-        startLogSection(LogCategory::RecompileC, "RECOMPILACION A CODIGO C");
-        std::string gameFolder = sanitizeId(g_analyzer.getHeader().gameId);
-        std::string outDir = (std::filesystem::path(getExeDir()) / "recomp_out" / gameFolder).string();
-        g_isBusy = true;
-        g_lastSectionStart = g_logs.size(); appendLog("=== [ETAPA 2: RECOMPILAR A C] ==="); appendLog("Iniciando recompilacion en: " + outDir, LogCategory::RecompileC);
-        std::thread(workerRecompile, outDir).detach();
-    }
-    ImGui::PopStyleColor(3);
-    ImGui::BeginDisabled(g_recompDir.empty());
-    pushN64Button(N64Button::Blue);
-    if (ImGui::Button("Exportar Proyecto Android NDK", ImVec2(-1, 30)))
-    {
-        startLogSection(LogCategory::ExportAndroid, "EXPORTACION DE PROYECTO ANDROID NDK");
-        g_lastSectionStart = g_logs.size(); appendLog("=== [ETAPA 3: EXPORTAR ANDROID] ==="); std::string exeDir = getExeDir();
-        std::filesystem::path tplCandidate = std::filesystem::path(exeDir) / "templates" / "android_ndk";
-        if (!std::filesystem::exists(tplCandidate))
-            tplCandidate = std::filesystem::path(exeDir) / "templates" / "android";
-        std::string tplDir = tplCandidate.string();
-        std::string gameFolder = sanitizeId(g_analyzer.getHeader().gameId);
-        std::string androidOut = (std::filesystem::path(exeDir) / "android_projects" / gameFolder).string();
-        g_isBusy = true;
-        std::thread(workerExportAndroid, tplDir, g_recompDir, androidOut, g_analyzer.getHeader()).detach();
-    }
-    ImGui::PopStyleColor(3);
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    ImGui::Spacing();
-    ImGui::TextColored(N64_YELLOW, "FIRMA DE APK (RELEASE)");
-    ImGui::Separator();
-    ImGui::TextWrapped("Exporta un proyecto Android y luego usa este boton para compilar el APK (si dejas keystore/password vacios compila en Debug).");
-    ImGui::Text("Ruta del keystore (.jks):");
-    pushN64Button(N64Button::Blue);
-    const bool browseKeystore = ImGui::Button("Explorar");
-    ImGui::PopStyleColor(3);
-    if (browseKeystore)
-    {
-        std::string ks = openFileDialog(hwnd, "Keystore (*.jks;*.keystore)|*.jks;*.keystore|Todos (*.*)|*.*|", "Seleccionar Keystore");
-        if (!ks.empty())
-            strncpy_s(g_keystoreBuf, ks.c_str(), sizeof(g_keystoreBuf) - 1);
-    }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputText("##KeystorePath", g_keystoreBuf, sizeof(g_keystoreBuf));
-    ImGui::Text("Alias de clave:");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputText("##KeyAlias", g_keyAliasBuf, sizeof(g_keyAliasBuf));
-    ImGui::Text("Password del keystore:");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputText("##StorePass", g_storePassBuf, sizeof(g_storePassBuf), ImGuiInputTextFlags_Password);
-    ImGui::Text("Password de la clave:");
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputText("##KeyPass", g_keyPassBuf, sizeof(g_keyPassBuf), ImGuiInputTextFlags_Password);
-    ImGui::Spacing();
-    if (!g_androidProjectDir.empty())
-        ImGui::TextWrapped("El proyecto Android esta listo en: %s", g_androidProjectDir.c_str());
-    ImGui::BeginDisabled(g_androidProjectDir.empty());
-    pushN64Button(N64Button::Red);
-    if (ImGui::Button("Compilar APK (Release / Debug)", ImVec2(-1, 32)))
-    {
-        startLogSection(LogCategory::BuildApk, "COMPILACION DE APK (GRADLE)");
-        std::string gameFolder = sanitizeId(g_analyzer.getHeader().gameId);
-        g_lastSectionStart = g_logs.size(); appendLog("=== [ETAPA 4: COMPILAR APK] ==="); std::string outApk = (std::filesystem::path(getExeDir()) / "apk_out" / (gameFolder + ".apk")).string();
-        g_isBusy = true;
-        std::thread(
-        workerBuildApk,
-        g_androidProjectDir,
-        outApk,
-        std::string(g_keystoreBuf),
-        std::string(g_keyAliasBuf),
-        std::string(g_storePassBuf),
-        std::string(g_keyPassBuf)
-        ).detach();
-    }
-    ImGui::PopStyleColor(3);
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
+    if (drawToolWarning(g_tools, g_toolTask.busy())) startToolCheck();
+    // El ancho del panel izquierdo se puede arrastrar por su borde
+    ImGui::BeginChild("LeftPanel", ImVec2(360.0f, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeX);
+    drawActionsPanel(hwnd);
     ImGui::EndChild();
     ImGui::SameLine();
-    // PANEL DERECHO
-    ImGui::BeginChild("RightPanel", ImVec2(0, 0), false);
-    float availH = ImGui::GetContentRegionAvail().y;
-if (consoleHeight < 120.0f) consoleHeight = 120.0f;
-if (consoleHeight > availH - 140.0f) consoleHeight = std::max(120.0f, availH - 140.0f);
-float tableHeight = availH - consoleHeight - 8.0f;
-    if (tableHeight < 150.0f) tableHeight = 150.0f;
-    ImGui::BeginChild("FunctionsChild", ImVec2(0, tableHeight), true);
-    if (!g_romLoaded)
-        drawStartPanel();
-    else
-    {
-    ImGui::TextColored(N64_YELLOW,
-    "FUNCIONES MIPS DETECTADAS (%llu)",
-    static_cast<unsigned long long>(g_analyzer.getTotalFunctions()));
-    ImGui::Separator();
-    if (ImGui::BeginTable("FuncsTable", 3,
-    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable))
-    {
-        ImGui::TableSetupColumn("Direccion VRAM", ImGuiTableColumnFlags_WidthFixed, 140.0f);
-        ImGui::TableSetupColumn("Nombre de Funcion", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Tamano (Bytes)", ImGuiTableColumnFlags_WidthFixed, 130.0f);
-        ImGui::TableHeadersRow();
-        const auto&funcs = g_analyzer.getFunctions();
-        ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(funcs.size()));
-        while (clipper.Step())
-        {
-            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++)
-            {
-                const auto&f = funcs[row];
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::TextColored(ImVec4(0.30f, 0.80f, 1.0f, 1.0f), "0x%08X", f.vramAddress);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(f.name.c_str());
-                ImGui::TableSetColumnIndex(2);
-                ImGui::Text("%u", f.size);
-            }
-        }
-        ImGui::EndTable();
-    }
-    }
-    ImGui::EndChild();
-    ImGui::BeginChild("ConsoleChild", ImVec2(0, 0), true);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(N64_YELLOW, "CONSOLA DE SALIDA");
-    ImGui::SameLine();
-    if (ImGui::Button("Copiar Ultima Etapa"))
-    {
-        copyLogsToClipboard(hwnd, true);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Copiar Todo"))
-    {
-        copyLogsToClipboard(hwnd, false);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Limpiar"))
-    {
-        std::lock_guard<std::mutex> lock (g_logsMutex) ;
-        g_logs.clear();
-        g_lastSectionStart = 0;
-    }
-    if (busy)
-    {
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.20f, 1.0f), "  [Procesando...]");
-    }
-    ImGui::Separator();
-    ImGui::BeginChild("ConsoleScrollRegion", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
-    {
-        std::lock_guard<std::mutex> lock (g_logsMutex) ;
-        if (g_logs.empty())
-        {
-            ImGui::TextDisabled("Listo.");
-        }
-        else
-        {
-            for (const auto&entry : g_logs)
-{
-                ImVec4 col = getCategoryColor(entry.cat, entry.text);
-                ImGui::TextColored(col, "%s", entry.text.c_str());
-            }
-        }
-        if (g_scrollToBottom)
-        {
-            ImGui::SetScrollHereY(1.0f);
-            g_scrollToBottom = false;
-        }
-    }
-    ImGui::EndChild();
-    ImGui::EndChild();
+    ImGui::BeginChild("RightPanel", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    drawViews(hwnd);
     ImGui::EndChild();
     ImGui::End();
     ImGui::Render();
@@ -924,6 +1132,7 @@ float tableHeight = availH - consoleHeight - 8.0f;
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     g_pSwapChain->Present(1, 0);
 }
+if (g_view.gameLogo) { g_view.gameLogo->Release(); g_view.gameLogo = nullptr; }
 releaseStudioLogo(g_logo);
 ImGui_ImplDX11_Shutdown();
 ImGui_ImplWin32_Shutdown();

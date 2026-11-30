@@ -14,3 +14,6 @@ struct StudioLogo
 // Devuelve false si no se pudo decodificar; la interfaz funciona igual sin logo
 bool loadStudioLogo(ID3D11Device* device, StudioLogo& logo);
 void releaseStudioLogo(StudioLogo& logo);
+
+// Una imagen cuadrada de disco (logo de un juego) reducida a `height` pixeles; nullptr si no se puede leer
+ID3D11ShaderResourceView* loadImageTexture(ID3D11Device* device, const wchar_t* path, unsigned height);

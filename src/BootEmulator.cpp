@@ -1,4 +1,5 @@
 #include "BootEmulator.h"
+#include "TaskProgress.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,12 +24,17 @@ namespace
             for (auto& due : due_) due = ~0ull;
         }
 
-        BootSnapshot run(uint32_t loadAddress, int cic, uint64_t maxInstructions, uint64_t stallLimit)
+        BootSnapshot run(uint32_t loadAddress, int cic, uint64_t maxInstructions, uint64_t stallLimit, TaskProgress* task)
         {
             boot(loadAddress, cic);
             uint64_t lastNew = 0;
             while (count_ < maxInstructions && !halted_)
             {
+                if (task && (count_ & 0x3FFFFFu) == 0)
+                {
+                    if (task->cancelled()) break;
+                    task->advance(static_cast<double>(count_) / static_cast<double>(maxInstructions));
+                }
                 if (count_ >= nextEvent_) processEvents();
                 if (irq_ && !delay_) { takeException(0, 0x180u); }
                 uint32_t insn = 0;
@@ -731,9 +737,9 @@ namespace
 }
 
 BootSnapshot runBootEmulation(const uint8_t* rom, size_t size, uint32_t loadAddress, int cic, uint64_t maxInstructions,
-                              uint64_t stallLimit)
+                              uint64_t stallLimit, TaskProgress* task)
 {
     if (!rom || size < 0x2000) return {};
     Machine machine(rom, size);
-    return machine.run(loadAddress, cic, maxInstructions, stallLimit);
+    return machine.run(loadAddress, cic, maxInstructions, stallLimit, task);
 }

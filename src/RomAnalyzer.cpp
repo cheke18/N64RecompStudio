@@ -1,5 +1,6 @@
 #include "RomAnalyzer.h"
 #include "BootEmulator.h"
+#include "TaskProgress.h"
 #include "../templates/android_ndk/app/src/main/cpp/n64_boot.h"
 
 #include <mutex>
@@ -1075,7 +1076,7 @@ namespace
         return functions;
     }
 
-    std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[7])
+    std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[7], TaskProgress* task)
     {
         std::vector<CompressedCode> found;
         std::vector<uint32_t> weak;  // direccion poco votada de cada bloque sin direccion segura
@@ -1084,6 +1085,11 @@ namespace
         size_t pagedEnd = 0;  // los bloques 0x1173 no van alineados y una cadena de paginas es un solo bloque
         for (size_t off = 0x1000; off + 18 <= rom.n; off += 2)
         {
+            if ((off & 0xFFFEu) == 0)
+            {
+                if (taskCancelled(task)) break;
+                taskAdvance(task, static_cast<double>(off) / static_cast<double>(rom.n));
+            }
             int kind = -1;
             size_t next = 0;
             if (rom.d[off] == 0x11 && rom.d[off + 1] == 0x73)
@@ -1160,6 +1166,8 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const 
     for (const CodeSection& s : sections_) block = (std::max)(block, s.block);
     for (const CompressedCode& c : compressed_)
     {
+        if (taskCancelled(task_)) break;
+        taskAdvance(task_, static_cast<double>(&c - compressed_.data()) / static_cast<double>(compressed_.size()));
         if (!c.vram || added.size() >= kMaxBlocks || std::binary_search(skip.begin(), skip.end(), c.rom)) continue;
         std::vector<uint8_t> out;
         if (!decompressBlock(rom, c.rom, out)) continue;
@@ -1250,8 +1258,8 @@ std::string RomAnalyzer::addBootSnapshotSections(const uint8_t* data, size_t siz
     for (const CodeSection& s : sections_)
         if (s.recompile && !s.overlay) known += s.textEnd - s.vram;
     if (known >= 0x18000u || size < 0x2000) return {};
-    const BootSnapshot snap = runBootEmulation(data, size, header_.loadAddress, header_.cic);
-    if (snap.executed.empty()) return {};
+    const BootSnapshot snap = runBootEmulation(data, size, header_.loadAddress, header_.cic, 900000000ull, 200000000ull, task_);
+    if (taskCancelled(task_) || snap.executed.empty()) return {};
     const Bytes ram{ snap.ram.data(), snap.ram.size() };
     const Bytes rom{ data, size };
     const size_t boot = header_.loadAddress & 0x7FFFFFu;
@@ -1336,14 +1344,21 @@ std::string RomAnalyzer::addBootSnapshotSections(const uint8_t* data, size_t siz
 void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
 {
     const Bytes rom{ data, size };
+    taskStep(task_, "Buscando el código principal", 0.02f, 0.08f);
     sections_ = detectCodeSections(rom, header_.loadAddress, header_.cic);
     uint32_t counts[7] = {};
-    compressed_ = findCompressedCode(rom, counts);
+    taskStep(task_, "Buscando bloques comprimidos", 0.08f, 0.38f);
+    compressed_ = findCompressedCode(rom, counts, task_);
+    if (taskCancelled(task_)) return;
+    taskStep(task_, "Buscando overlays reubicables", 0.38f, 0.42f);
     std::vector<RelocOverlay> overlays = findRelocatableOverlays(rom);
     std::vector<uint32_t> overlayRoms;
     for (const RelocOverlay& o : overlays) overlayRoms.push_back(o.section.packedRom);
     std::sort(overlayRoms.begin(), overlayRoms.end());
+    if (taskCancelled(task_)) return;
+    taskStep(task_, "Descomprimiendo bloques con código", 0.42f, 0.52f);
     addCompressedSections(data, size, overlayRoms);
+    if (taskCancelled(task_)) return;
     // Juegos con codigo paginado en 0x7F000000: lo demas se ejecuta a traves de la TLB en 0x70000000 (las llamadas
     // entre ambos solo cuadran asi). Los programas de la parte baja de la RAM pasan a esa direccion
     // Solo con una seccion paginada claramente real (muchos destinos coincidentes o un bloque descomprimido grande)
@@ -1373,7 +1388,9 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     }
 
     addPagedData(data, size);
+    taskStep(task_, "Arrancando el juego en el emulador interno", 0.52f, 0.93f);
     const std::string emulated = addBootSnapshotSections(data, size);
+    if (taskCancelled(task_)) return;
 
     detectionLog_.clear();
     auto hex = [](uint32_t v) { std::ostringstream s; s << "0x" << std::hex << std::uppercase << v; return s.str(); };
@@ -1421,6 +1438,8 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
     };
 
     detectSections(data, size);
+    if (taskCancelled(task_)) return false;
+    taskStep(task_, "Detectando funciones MIPS", 0.93f, 1.0f);
     uint32_t baseVram = mainVram();
     size_t scanLimit = (std::min)(size, static_cast<size_t>(0x401000));
     uint32_t maxVram = baseVram + static_cast<uint32_t>((scanLimit - 0x1000) & ~3ull);
@@ -1585,10 +1604,11 @@ bool RomAnalyzer::loadRom(const std::string& filePath)
     if (!file.read(reinterpret_cast<char*>(romData_.data()), fileSize)) return false;
 
     filePath_ = filePath;
+    taskStep(task_, "Leyendo la cabecera de la ROM", 0.0f, 0.02f);
     if (!detectFormat(romData_.data(), romData_.size())) return false;
     if (!readHeader(romData_.data(), romData_.size())) return false;
     scanFunctions(romData_.data(), romData_.size());
-    return true;
+    return !taskCancelled(task_);
 }
 
 namespace
@@ -1884,7 +1904,7 @@ std::vector<std::pair<uint32_t, uint32_t>> RomAnalyzer::codeRanges() const
     return ranges;
 }
 
-bool RomAnalyzer::exportToml(const std::string& outputPath) const
+bool RomAnalyzer::exportToml(const std::string& outputPath, TaskProgress* task) const
 {
     if (functions_.empty()) return false;
     std::ofstream out(outputPath, std::ios::trunc);
@@ -1958,6 +1978,8 @@ bool RomAnalyzer::exportToml(const std::string& outputPath) const
 
     for (size_t i = 1; i < sections_.size(); ++i)
     {
+        if (taskCancelled(task)) return false;
+        taskAdvance(task, 0.2 + 0.8 * static_cast<double>(i) / static_cast<double>(sections_.size()));
         const CodeSection& s = sections_[i];
         if (!s.recompile || static_cast<size_t>(s.rom) + s.size > image.size()) continue;
         if (s.overlay)

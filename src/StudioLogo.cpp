@@ -98,6 +98,24 @@ bool loadStudioLogo(ID3D11Device* device, StudioLogo& logo)
     return ok;
 }
 
+ID3D11ShaderResourceView* loadImageTexture(ID3D11Device* device, const wchar_t* path, unsigned height)
+{
+    if (!device) return nullptr;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ID3D11ShaderResourceView* view = nullptr;
+    {
+        ComPtr<IWICImagingFactory> factory;
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) &&
+            SUCCEEDED(decoder->GetFrame(0, &frame)))
+            view = createTexture(device, factory.p, frame.p, Area{ 0, 0, 1000, 1000 }, height);
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    return view;
+}
+
 void releaseStudioLogo(StudioLogo& logo)
 {
     if (logo.full) { logo.full->Release(); logo.full = nullptr; }

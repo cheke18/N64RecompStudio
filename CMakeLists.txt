@@ -22,6 +22,9 @@ add_library(studio_core STATIC
     src/RecompilerEngine.cpp
     src/AndroidExporter.cpp
     src/RomPatcher.cpp
+    src/ToolchainCheck.cpp
+    # El lector de trucos del runtime: el programa lista exactamente lo que ofrecera el APK
+    templates/android_ndk/app/src/main/cpp/gameshark.cpp
 )
 
 target_include_directories(studio_core PUBLIC
@@ -30,6 +33,7 @@ target_include_directories(studio_core PUBLIC
 
 add_executable(N64RecompStudio
     src/main.cpp
+    src/GameSummary.cpp
     src/StudioLogo.cpp
     src/app.rc
     ${IMGUI_SOURCES}
@@ -61,6 +65,12 @@ target_link_libraries(N64RecompStudio PRIVATE
     dxgi
     d3dcompiler
 )
+
+# Los textos de la interfaz (incluidos los pasos de las tareas del motor) van en UTF-8, que es lo que espera ImGui
+if(MSVC)
+    target_compile_options(studio_core PRIVATE /utf-8)
+    target_compile_options(N64RecompStudio PRIVATE /utf-8)
+endif()
 
 add_custom_command(TARGET N64RecompStudio POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
