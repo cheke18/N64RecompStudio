@@ -15,4 +15,5 @@ struct ToolStatus
 
 // `appDir` es la carpeta del ejecutable: las rutas del SDK se leen de templates/android_ndk, las mismas que usaran
 // los proyectos exportados. Recorre carpetas: conviene llamarla desde un hilo secundario
-std::vector<ToolStatus> checkToolchain(const std::filesystem::path& appDir);
+// `quest`: ademas comprueba third_party/openxr (el destino Meta Quest)
+std::vector<ToolStatus> checkToolchain(const std::filesystem::path& appDir, bool quest = false);

@@ -68,7 +68,7 @@ namespace
     }
 }
 
-std::vector<ToolStatus> checkToolchain(const fs::path& appDir)
+std::vector<ToolStatus> checkToolchain(const fs::path& appDir, bool quest)
 {
     std::vector<ToolStatus> result;
     const fs::path templateDir = appDir / "templates" / "android_ndk";
@@ -168,6 +168,12 @@ std::vector<ToolStatus> checkToolchain(const fs::path& appDir)
             break;
         }
         result.push_back(status);
+    }
+    if (quest)
+    {
+        const fs::path openxr = findOpenXrDir(appDir.string());
+        result.push_back({ "OpenXR (Quest)", !openxr.empty(), openxr.empty() ? "No se encuentra third_party/openxr" : openxr.string(),
+                           openxr.empty() ? "Ejecuta python scripts/preparar_openxr.py (descarga el cargador oficial de Khronos, unos 4 MB)." : "" });
     }
     return result;
 }

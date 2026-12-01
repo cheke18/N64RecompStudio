@@ -1,7 +1,7 @@
 // N64RecompCli: las mismas etapas que el Studio sin ventana, para compilar el catalogo por lotes.
 // Analiza una ROM, la recompila a C y exporta su proyecto Android. El APK lo compila quien llama (Gradle).
 //
-//   N64RecompCli --rom <archivo> --plantilla <templates/android_ndk> --recomp <carpeta> --proyecto <carpeta>
+//   N64RecompCli --rom <archivo> --plantilla <templates/android_ndk> --recomp <carpeta> --proyecto <carpeta> [--destino android|quest]
 //
 // Las carpetas de salida se BORRAN antes de escribir en ellas. La ultima linea, `RESULTADO clave=valor...`,
 // resume el resultado; sale con 0 si el proyecto quedo exportado.
@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; i += 2) args[argv[i]] = argv[i + 1];
     const std::string rom = args["--rom"], templateDir = args["--plantilla"], recomp = args["--recomp"], project = args["--proyecto"];
     if (rom.empty() || templateDir.empty() || recomp.empty() || project.empty()) {
-        std::puts("uso: N64RecompCli --rom <archivo> --plantilla <carpeta> --recomp <carpeta> --proyecto <carpeta>");
+        std::puts("uso: N64RecompCli --rom <archivo> --plantilla <carpeta> --recomp <carpeta> --proyecto <carpeta> [--destino android|quest]");
         return 2;
     }
     // Una carpeta de salida equivocada se perderia entera: no se admite la raiz de una unidad ni la de la plantilla
@@ -73,7 +73,8 @@ int main(int argc, char** argv) {
 
     ExportCoverage cover;
     std::vector<std::string> exportLogs;
-    const bool exported = exportAndroidProject(templateDir, recomp, project, header, exportLogs, nullptr, &cover);
+    const ExportTarget target = args["--destino"] == "quest" ? ExportTarget::Quest : ExportTarget::Android;
+    const bool exported = exportAndroidProject(templateDir, recomp, project, header, exportLogs, nullptr, &cover, target);
     print("export", exportLogs);
     if (!exported) {
         std::puts("RESULTADO ok=0 etapa=exportacion");

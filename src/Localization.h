@@ -11,7 +11,9 @@ enum class Language { Spanish, English };
 Language currentLanguage();
 void setLanguage(Language language);
 
-// studio_config.ini: linea `idioma=es` o `idioma=en`. Al guardar se conservan las demas lineas
+// studio_config.ini: lineas `clave=valor` (`idioma=es` o `en`, `destino=android` o `quest`). Al guardar se conservan las demas
+std::string readConfig(const std::filesystem::path& config, const std::string& key);
+bool writeConfig(const std::filesystem::path& config, const std::string& key, const std::string& value);
 void loadLanguage(const std::filesystem::path& config);
 bool saveLanguage(const std::filesystem::path& config);
 

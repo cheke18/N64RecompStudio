@@ -24,6 +24,14 @@ std::string findGradleBat();
 // assets/game_logos/<gameId>.png buscando desde `startDir` hacia arriba (vacio si no hay)
 std::filesystem::path findGameLogoFile(const std::string& startDir, const std::string& gameId);
 
+// Para quien se exporta: un telefono / tablet o un visor Meta Quest 2 / 3 (OpenXR). El segundo usa el mismo motor y
+// superpone templates/quest_openxr a la plantilla de Android
+enum class ExportTarget { Android, Quest };
+
+// third_party/openxr (cabeceras y cargador de Khronos, ver scripts/preparar_openxr.py) buscando desde `startDir`
+// hacia arriba; vacio si falta algo
+std::filesystem::path findOpenXrDir(const std::string& startDir);
+
 // Exporta un proyecto Android (Gradle + NDK) a partir de una plantilla y de
 // los resultados de la recompilacion (funciones .c, ROM normalizada, etc.).
 //
@@ -36,7 +44,8 @@ bool exportAndroidProject(
     const RomHeader& header,
     std::vector<std::string>& logs,
     TaskProgress* task = nullptr,   // avance (0..1) y cancelacion
-    ExportCoverage* coverage = nullptr);
+    ExportCoverage* coverage = nullptr,
+    ExportTarget target = ExportTarget::Android);
 
 // Compila el APK de release del proyecto Android dentro de androidProjectDir
 // ejecutando `cmd.exe /c gradlew.bat assembleRelease` con captura de salida.

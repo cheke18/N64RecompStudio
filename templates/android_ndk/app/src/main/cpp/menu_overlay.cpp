@@ -28,11 +28,14 @@ constexpr float kSwipeToOpen = 90.f;
 constexpr int kVisibleOpacity = 20;  // por debajo no se recuerda como opacidad a restaurar
 // Version de los controles de fabrica: al cambiarla, los ajustes guardados toman la opacidad nueva
 constexpr int kPadDefaults = 2;
+// Meta Quest: pagina "Pantalla VR" (se llega desde la fila de la relacion de aspecto)
 
 constexpr int kCheatRows = 8;  // trucos por pagina
 // Hasta CHEATS, la pagina principal; desde CH_BACK, la pagina "Mods / Trucos"
 enum Item { NONE = -1, CLOSE, OPACITY, TOGGLE_PAD, SLOT1, SLOT2, SLOT3, SAVE, LOAD, ASPECT, FRAME_RATE, VOLUME, RESUME, RESET, CHEATS,
-            CH_BACK, CH_ROW0, CH_PREV = CH_ROW0 + kCheatRows, CH_NEXT, CH_ALL_OFF, ITEM_COUNT };
+            CH_BACK, CH_ROW0, CH_PREV = CH_ROW0 + kCheatRows, CH_NEXT, CH_ALL_OFF,
+            VR_BACK, VR_DIST, VR_SIZE, VR_CURVE, VR_MODE, VR_SENS, ITEM_COUNT };
+bool isSlider(int item) { return item == OPACITY || item == VOLUME || (item >= VR_DIST && item <= VR_CURVE) || item == VR_SENS; }
 struct Box { float x, y, w, h; };
 Box kBoxes[ITEM_COUNT] = {  // la fila del volumen sube si el juego no tiene la de FPS
     { 776, 30, 76, 76 },                                                // cerrar
@@ -49,6 +52,9 @@ Box kBoxes[ITEM_COUNT] = {  // la fila del volumen sube si el juego no tiene la 
     { 48, 512, 804, 76 }, { 48, 596, 804, 76 }, { 48, 680, 804, 76 }, { 48, 764, 804, 76 },
     { 48, 850, 394, 68 }, { 458, 850, 394, 68 },                        // anterior, siguiente
     { 48, 926, 804, 60 },                                               // desactivar todos
+    { 776, 30, 76, 76 },                                                // VR: volver
+    { 48, 196, 804, 76 }, { 48, 356, 804, 76 }, { 48, 516, 804, 76 },  // VR: distancia, tamano, curvatura
+    { 48, 676, 804, 76 }, { 48, 836, 804, 76 },                         // VR: modo de apuntado, sensibilidad
 };
 
 // ---- Piezas del atlas (rectangulo en menu_atlas.jpg, 864 x 1152) ---------------------------
@@ -64,7 +70,7 @@ const PieceDef kPieces[PIECE_COUNT] = {
 // ---- Estado ----------------------------------------------------------------------------------
 android_app* g_app = nullptr;
 MenuSettings g_set;
-int g_lastOpacity = kDefaultPadOpacity;
+int g_lastOpacity = kShownPadOpacity;
 int g_gameFps = 60;
 bool g_fpsAdjustable = false;
 std::string g_status, g_slotInfo[kMenuSlots];
@@ -72,6 +78,7 @@ bool g_open = false, g_dirty = true, g_settingsUnsaved = false, g_padFocus = fal
 float g_progress = 0.f;  // 0 cerrado, 1 abierto
 uint64_t g_lastDrawNs = 0, g_resetArmedUntil = 0;
 bool g_cheatPage = false;  // pagina "Mods / Trucos" abierta
+bool g_vrPage = false;     // pagina "Pantalla VR" abierta
 int g_page = 0;
 std::string g_cheatFolder;
 int g_focus = RESUME, g_pressed = NONE;
@@ -91,6 +98,7 @@ void saveSettings() {
     if (!g_settingsUnsaved || g_cfgPath.empty()) return;
     if (FILE* f = std::fopen(g_cfgPath.c_str(), "w")) {
         std::fprintf(f, "%d %d %d %d %d %d\n", g_set.padOpacity, g_set.volume, g_set.fullScreen ? 1 : 0, g_set.slot, g_set.fpsLimit, kPadDefaults);
+        std::fprintf(f, "vr %d %d %d %d %d\n", g_set.vrDistance, g_set.vrSize, g_set.vrCurve, g_set.aimMode, g_set.aimSensitivity);
         std::fclose(f);
         g_settingsUnsaved = false;
     }
@@ -107,6 +115,12 @@ void loadSettings() {
         g_set.padOpacity = std::clamp(opacity, 0, 100); g_set.volume = std::clamp(volume, 0, 100);
         g_set.fullScreen = full != 0; g_set.slot = std::clamp(slot, 0, kMenuSlots - 1);
         if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
+        int distance = g_set.vrDistance, size = g_set.vrSize, curve = g_set.vrCurve, mode = g_set.aimMode, sensitivity = g_set.aimSensitivity;
+        if (std::fscanf(f, " vr %d %d %d %d %d", &distance, &size, &curve, &mode, &sensitivity) == 5) {
+            g_set.vrDistance = std::clamp(distance, 0, 100); g_set.vrSize = std::clamp(size, 0, 100);
+            g_set.vrCurve = std::clamp(curve, 0, 100); g_set.aimMode = std::clamp(mode, 0, 2);
+            g_set.aimSensitivity = std::clamp(sensitivity, 0, 100);
+        }
     }
     std::fclose(f);
 }
@@ -306,6 +320,7 @@ int cheatPages() { return std::max(1, (gameshark::count() + kCheatRows - 1) / kC
 
 // true si el elemento existe en la pagina visible
 bool visible(int item) {
+    if (g_vrPage) return item >= VR_BACK && item <= VR_SENS;
     if (!g_cheatPage) return item <= CHEATS && (item != FRAME_RATE || g_fpsAdjustable) && (item != CHEATS || gameshark::count() > 0);
     if (item >= CH_ROW0 && item < CH_ROW0 + kCheatRows) return g_page * kCheatRows + item - CH_ROW0 < gameshark::count();
     if (item == CH_PREV || item == CH_NEXT) return cheatPages() > 1;
@@ -353,9 +368,50 @@ void composeCheats(Painter& p) {
     focusOutline(p);
 }
 
+#ifdef N64_QUEST
+// Medidas de la pantalla flotante, como las lee quest_main.cpp (metros)
+float vrMetres(int value, float lo, float hi) { return lo + (hi - lo) * value / 100.f; }
+std::string metresText(int value, float lo, float hi) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "%.1f m", vrMetres(value, lo, hi));
+    return text;
+}
+const char* aimModeName() {
+    return g_set.aimMode == 0 ? "Sensor del pulgar" : g_set.aimMode == 1 ? "Mantener el gatillo" : "Desactivado";
+}
+
+void composeVr(Painter& p) {
+    p.icon(I_SCREEN, 70.f, 68.f, 46.f);
+    p.text("Pantalla VR", 116.f, 85.f, 50.f, kWhite, j.alignLeft, true);
+    button(p, VR_BACK, "");
+    p.icon(I_BACK, kBoxes[VR_BACK].x + 38.f, kBoxes[VR_BACK].y + 38.f, 36.f);
+    p.text("Pantalla flotante", 48.f, 171.f, 32.f, kGrey, j.alignLeft, true);
+    p.text("Distancia", 48.f, 303.f, 30.f, kWhite, j.alignLeft);
+    p.text(metresText(g_set.vrDistance, 1.f, 5.f), 852.f, 303.f, 30.f, kWhite, j.alignRight);
+    slider(p, VR_DIST, g_set.vrDistance);
+    p.text("Tamaño", 48.f, 463.f, 30.f, kWhite, j.alignLeft);
+    p.text(metresText(g_set.vrSize, 1.f, 6.f), 852.f, 463.f, 30.f, kWhite, j.alignRight);
+    slider(p, VR_SIZE, g_set.vrSize);
+    p.text("Curvatura", 48.f, 623.f, 30.f, kWhite, j.alignLeft);
+    p.text(g_set.vrCurve == 0 ? "plana" : std::to_string(g_set.vrCurve) + " %", 852.f, 623.f, 30.f, kWhite, j.alignRight);
+    slider(p, VR_CURVE, g_set.vrCurve);
+    p.text("Apuntado por orientación (mando derecho)", 48.f, 657.f, 28.f, kGrey, j.alignLeft, true);
+    button(p, VR_MODE, aimModeName(), g_set.aimMode != 2, PIECE_COUNT, 32.f);
+    p.text("Sensibilidad", 48.f, 810.f, 30.f, kWhite, j.alignLeft);
+    p.text(std::to_string(g_set.aimSensitivity) + " %", 852.f, 810.f, 30.f, kWhite, j.alignRight);
+    slider(p, VR_SENS, g_set.aimSensitivity);
+    p.text("El apuntado mueve el stick al girar el mando", 450.f, 960.f, 24.f, kDim, j.alignCenter);
+    p.text("Botón Menú del mando izquierdo: abrir y cerrar", 450.f, 992.f, 24.f, kDim, j.alignCenter);
+    focusOutline(p);
+}
+#endif
+
 void composePanel(Painter& p, float height) {
     p.sliced(PANEL, { 0.f, 0.f, kPanelW, height }, 20, 34.f, 232);  // translucido: el juego se adivina detras
     if (g_cheatPage) { composeCheats(p); return; }
+#ifdef N64_QUEST
+    if (g_vrPage) { composeVr(p); return; }
+#endif
 
     p.icon(I_PAUSE, 70.f, 68.f, 46.f);
     p.text("Pausa", 116.f, 85.f, 50.f, kWhite, j.alignLeft, true);
@@ -382,8 +438,13 @@ void composePanel(Painter& p, float height) {
 
     p.icon(I_SCREEN, 72.f, 622.f, 42.f);
     p.text("Pantalla y audio", 112.f, 633.f, 32.f, kGrey, j.alignLeft, true);
+#ifdef N64_QUEST
+    p.text("Pantalla VR y apuntado", 48.f, 699.f, 32.f, kWhite, j.alignLeft);  // en VR la pantalla ya es 4:3
+    button(p, ASPECT, "Abrir");
+#else
     p.text("Relación de aspecto", 48.f, 699.f, 32.f, kWhite, j.alignLeft);
     button(p, ASPECT, g_set.fullScreen ? "Completa" : "4:3");
+#endif
     if (g_fpsAdjustable) {  // solo los juegos que pueden ir a 60
         p.text("Límite de FPS", 48.f, 783.f, 32.f, kWhite, j.alignLeft);
         button(p, FRAME_RATE, std::to_string(shownFps()) + " FPS");
@@ -453,7 +514,7 @@ void quad(GLuint texture, float x, float y, float w, float h, int screenW, int s
 MenuAction open() {
     if (g_open) return MenuAction::None;
     g_open = true; g_dirty = true; g_pressed = NONE; g_pointer = -1; g_focus = RESUME; g_padFocus = false;
-    g_status.clear(); g_resetArmedUntil = 0; g_lastDrawNs = nowNs(); g_cheatPage = false;
+    g_status.clear(); g_resetArmedUntil = 0; g_lastDrawNs = nowNs(); g_cheatPage = false; g_vrPage = false;
     return MenuAction::Opened;
 }
 
@@ -468,7 +529,8 @@ MenuAction changed() { g_settingsUnsaved = true; g_dirty = true; return MenuActi
 
 MenuAction setSlider(int item, int value) {
     value = std::clamp(value, 0, 100);
-    int& target = item == OPACITY ? g_set.padOpacity : g_set.volume;
+    int& target = item == OPACITY ? g_set.padOpacity : item == VOLUME ? g_set.volume : item == VR_DIST ? g_set.vrDistance
+                : item == VR_SIZE ? g_set.vrSize : item == VR_CURVE ? g_set.vrCurve : g_set.aimSensitivity;
     if (value == target) return MenuAction::None;
     target = value;
     return changed();
@@ -487,6 +549,8 @@ MenuAction activate(int item) {
         case CLOSE: case RESUME: return close();
         case CHEATS: g_cheatPage = true; g_page = 0; g_focus = gameshark::count() ? CH_ROW0 : CH_BACK; return MenuAction::None;
         case CH_BACK: g_cheatPage = false; g_focus = CHEATS; return MenuAction::None;
+        case VR_BACK: g_vrPage = false; g_focus = ASPECT; return MenuAction::None;
+        case VR_MODE: g_set.aimMode = (g_set.aimMode + 1) % 3; return changed();
         case CH_PREV: g_page = (g_page + cheatPages() - 1) % cheatPages(); return MenuAction::None;
         case CH_NEXT: g_page = (g_page + 1) % cheatPages(); return MenuAction::None;
         case CH_ALL_OFF:
@@ -499,7 +563,11 @@ MenuAction activate(int item) {
         case SLOT1: case SLOT2: case SLOT3: g_set.slot = item - SLOT1; g_status.clear(); return changed();
         case SAVE: return MenuAction::SaveState;
         case LOAD: return MenuAction::LoadState;
+#ifdef N64_QUEST
+        case ASPECT: g_vrPage = true; g_focus = VR_DIST; return MenuAction::None;
+#else
         case ASPECT: g_set.fullScreen = !g_set.fullScreen; return changed();
+#endif
         case FRAME_RATE: {
             if (!g_fpsAdjustable) return MenuAction::None;
             const int next = shownFps() == 60 ? 30 : 60;
@@ -570,7 +638,7 @@ bool menu_pointer_down(int pointerId, float x, float y, int width, int height, M
     const float px = x / s, py = y / s;
     g_pressOutside = px > kPanelW;
     g_pressed = g_pressOutside ? NONE : itemAt(px, py);
-    if (g_pressed == OPACITY || g_pressed == VOLUME) { g_resetArmedUntil = 0; action = setSlider(g_pressed, sliderValue(g_pressed, px)); }
+    if (isSlider(g_pressed)) { g_resetArmedUntil = 0; action = setSlider(g_pressed, sliderValue(g_pressed, px)); }
     return true;
 }
 
@@ -583,7 +651,7 @@ bool menu_pointer_move(int pointerId, float x, float y, int width, int height, M
         return true;
     }
     if (!g_open) return false;
-    if (pointerId == g_pointer && (g_pressed == OPACITY || g_pressed == VOLUME)) action = setSlider(g_pressed, sliderValue(g_pressed, x / s));
+    if (pointerId == g_pointer && isSlider(g_pressed)) action = setSlider(g_pressed, sliderValue(g_pressed, x / s));
     return true;
 }
 
@@ -604,7 +672,7 @@ bool menu_pointer_up(int pointerId, float x, float y, int width, int height, Men
     g_pressed = NONE; g_dirty = true;
     const float px = x / s, py = y / s;
     if (g_pressOutside) { if (px > kPanelW) action = close(); }
-    else if (pressed == OPACITY || pressed == VOLUME) {
+    else if (isSlider(pressed)) {
         if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
         saveSettings();
     }
@@ -619,12 +687,27 @@ MenuAction menu_toggle() { return !j.ready ? MenuAction::None : g_open ? close()
 MenuAction menu_key(MenuKey key) {
     if (!g_open) return MenuAction::None;
     if (key == MenuKey::Back) {
+        if (g_vrPage) { g_dirty = true; return activate(VR_BACK); }
         if (!g_cheatPage) return close();
         g_dirty = true;
         return activate(CH_BACK);
     }
     g_dirty = true;
     if (!g_padFocus) { g_padFocus = true; if (key != MenuKey::Select) return MenuAction::None; }
+    if (g_vrPage) {  // filas: volver, tres deslizadores, modo, sensibilidad
+        static const int kVr[] = { VR_BACK, VR_DIST, VR_SIZE, VR_CURVE, VR_MODE, VR_SENS };
+        size_t at = 1;
+        for (size_t i = 0; i < 6; ++i) if (kVr[i] == g_focus) at = i;
+        MenuAction result = MenuAction::None;
+        if (key == MenuKey::Up) g_focus = kVr[(at + 5) % 6];
+        else if (key == MenuKey::Down) g_focus = kVr[(at + 1) % 6];
+        else if ((key == MenuKey::Left || key == MenuKey::Right) && isSlider(g_focus)) {
+            const int now = g_focus == VR_DIST ? g_set.vrDistance : g_focus == VR_SIZE ? g_set.vrSize : g_focus == VR_CURVE ? g_set.vrCurve : g_set.aimSensitivity;
+            result = setSlider(g_focus, now + (key == MenuKey::Left ? -10 : 10));
+        } else if (key == MenuKey::Select || key == MenuKey::Left || key == MenuKey::Right) result = activate(g_focus);
+        saveSettings();
+        return result;
+    }
     if (g_cheatPage) {  // filas: volver, cada truco, anterior / siguiente, desactivar todos
         std::vector<int> order{ CH_BACK };
         for (int row = 0; row < kCheatRows; ++row) if (visible(CH_ROW0 + row)) order.push_back(CH_ROW0 + row);

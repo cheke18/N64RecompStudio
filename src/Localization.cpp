@@ -37,6 +37,18 @@ const Entry kEnglish[] = {
     { "Todos los archivos", "All files" },
     { "Todos", "All" },
     { "Selecciona una ROM de Nintendo 64 para empezar", "Select a Nintendo 64 ROM to start" },
+    { "Destino del port:", "Port target:" },
+    { "Android (Teléfono / Tablet)", "Android (Phone / Tablet)" },
+    { "Meta Quest 2 / 3 (OpenXR)", "Meta Quest 2 / 3 (OpenXR)" },
+    { "4. Exportar Proyecto Meta Quest (OpenXR)", "4. Export Meta Quest project (OpenXR)" },
+    { "Proyecto Meta Quest listo.", "Meta Quest project ready." },
+    { "Falta third_party/openxr (OpenXR de Khronos): ejecuta python scripts/preparar_openxr.py", "third_party/openxr (Khronos OpenXR) is missing: run python scripts/preparar_openxr.py" },
+    { "Falta la plantilla de Meta Quest: {}", "The Meta Quest template is missing: {}" },
+    { "No se pudo copiar las cabeceras de OpenXR: {}", "Could not copy the OpenXR headers: {}" },
+    { "No se pudo copiar el cargador de OpenXR: {}", "Could not copy the OpenXR loader: {}" },
+    { "OpenXR (Quest)", "OpenXR (Quest)" },
+    { "No se encuentra third_party/openxr", "third_party/openxr not found" },
+    { "Ejecuta python scripts/preparar_openxr.py (descarga el cargador oficial de Khronos, unos 4 MB).", "Run python scripts/preparar_openxr.py (downloads the official Khronos loader, about 4 MB)." },
     // ---- Pestanas, tabla y registro ----
     { "  Resumen  ", "  Summary  " },
     { "  Funciones MIPS  ", "  MIPS functions  " },
@@ -388,31 +400,39 @@ void setLanguage(Language language) {
     g_cache.clear();
 }
 
-void loadLanguage(const std::filesystem::path& config) {
+std::string readConfig(const std::filesystem::path& config, const std::string& key) {
     std::ifstream in(config);
-    std::string line;
+    std::string line, value;
     while (std::getline(in, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        if (line == "idioma=en") setLanguage(Language::English);
-        else if (line == "idioma=es") setLanguage(Language::Spanish);
+        if (line.rfind(key + "=", 0) == 0) value = line.substr(key.size() + 1);
     }
+    return value;
 }
 
-bool saveLanguage(const std::filesystem::path& config) {
+bool writeConfig(const std::filesystem::path& config, const std::string& key, const std::string& value) {
     std::vector<std::string> lines;
     {
         std::ifstream in(config);
         std::string line;
         while (std::getline(in, line))
-            if (line.rfind("idioma=", 0) != 0) lines.push_back(line);
+            if (line.rfind(key + "=", 0) != 0) lines.push_back(line);
     }
     if (lines.empty()) lines.push_back("[studio]");
-    lines.push_back(g_language == Language::English ? "idioma=en" : "idioma=es");
+    lines.push_back(key + "=" + value);
     std::ofstream out(config, std::ios::trunc);
     for (const std::string& line : lines) out << line << '\n';
     out.flush();
     return static_cast<bool>(out);
 }
+
+void loadLanguage(const std::filesystem::path& config) {
+    const std::string value = readConfig(config, "idioma");
+    if (value == "en") setLanguage(Language::English);
+    else if (value == "es") setLanguage(Language::Spanish);
+}
+
+bool saveLanguage(const std::filesystem::path& config) { return writeConfig(config, "idioma", g_language == Language::English ? "en" : "es"); }
 
 const char* T(const std::string& spanish) {
     const auto cached = g_cache.find(spanish);

@@ -63,6 +63,8 @@ static std::string g_loadedPath;  // archivo analizado: la original o la copia p
 static std::string g_originalId;  // Game ID de la original: nombra su carpeta de mods
 static std::string g_recompDir;
 static std::string g_androidProjectDir;
+static ExportTarget g_target = ExportTarget::Android;          // lo que elige el selector de destino
+static ExportTarget g_exportedTarget = ExportTarget::Android;  // para quien se exporto el proyecto actual
 
 static char g_keystoreBuf[512] = "E:/Programs/N64AndroidEmulator/keystore/keystore.jks";
 static char g_keyAliasBuf[128] = "key0";
@@ -760,26 +762,28 @@ static void startRecompile()
 
 static void startExportAndroid()
 {
-    startLogSection(LogCategory::ExportAndroid, "EXPORTACION DE PROYECTO ANDROID NDK");
+    const ExportTarget target = g_target;
+    startLogSection(LogCategory::ExportAndroid, target == ExportTarget::Quest ? "EXPORTACION DE PROYECTO META QUEST (OPENXR)" : "EXPORTACION DE PROYECTO ANDROID NDK");
     const std::filesystem::path exeDir = getExeDir();
     std::filesystem::path tpl = exeDir / "templates" / "android_ndk";
     if (!std::filesystem::exists(tpl)) tpl = exeDir / "templates" / "android";
     const std::string tplDir = tpl.string(), source = g_recompDir;
-    const std::string out = (exeDir / "android_projects" / sanitizeId(g_view.header.gameId)).string();
+    const std::string out = (exeDir / "android_projects" / (sanitizeId(g_view.header.gameId) + (target == ExportTarget::Quest ? "_Quest" : ""))).string();
     const RomHeader header = g_view.header;
     g_androidProjectDir.clear();
     resetStagesAfter(StageExport);
     startTask("Exportando el proyecto Android", StageExport, [=](TaskProgress& progress) -> TaskRunner::Done {
         auto logs = std::make_shared<StringList>();
         auto cover = std::make_shared<ExportCoverage>();
-        const bool ok = exportAndroidProject(tplDir, source, out, header, *logs, &progress, cover.get());
+        const bool ok = exportAndroidProject(tplDir, source, out, header, *logs, &progress, cover.get(), target);
         const bool cancelled = !ok && progress.cancelled();
         return [=]() {
             appendLogsBatch(*logs, LogCategory::ExportAndroid);
             if (!finishStage(StageExport, ok, cancelled, "La exportación del proyecto Android", firstError(*logs))) return;
             g_androidProjectDir = out;
+            g_exportedTarget = target;
             g_view.coverage = *cover;
-            setNotice(Notice::Success, "Proyecto Android listo.", out);
+            setNotice(Notice::Success, target == ExportTarget::Quest ? "Proyecto Meta Quest listo." : "Proyecto Android listo.", out);
         };
     });
 }
@@ -788,7 +792,7 @@ static void startBuildApk()
 {
     startLogSection(LogCategory::BuildApk, "COMPILACION DE APK (GRADLE)");
     const std::string project = g_androidProjectDir;
-    const std::string apk = (std::filesystem::path(getExeDir()) / "apk_out" / (sanitizeId(g_view.header.gameId) + ".apk")).string();
+    const std::string apk = (std::filesystem::path(getExeDir()) / "apk_out" / (sanitizeId(g_view.header.gameId) + (g_exportedTarget == ExportTarget::Quest ? "_Quest" : "") + ".apk")).string();
     const std::string keystore = g_keystoreBuf, alias = g_keyAliasBuf, storePass = g_storePassBuf, keyPass = g_keyPassBuf;
     g_view.apkPath.clear();
     startTask("Compilando el APK", StageApk, [=](TaskProgress& progress) -> TaskRunner::Done {
@@ -811,8 +815,9 @@ static void startBuildApk()
 static void startToolCheck()
 {
     const std::filesystem::path appDir = getExeDir();
-    g_toolTask.start("Comprobando herramientas", [appDir](TaskProgress&) -> TaskRunner::Done {
-        auto tools = std::make_shared<std::vector<ToolStatus>>(checkToolchain(appDir));
+    const bool quest = g_target == ExportTarget::Quest;
+    g_toolTask.start("Comprobando herramientas", [appDir, quest](TaskProgress&) -> TaskRunner::Done {
+        auto tools = std::make_shared<std::vector<ToolStatus>>(checkToolchain(appDir, quest));
         return [tools]() {
             g_tools = *tools;
             for (const ToolStatus& t : g_tools)
@@ -858,7 +863,36 @@ static void drawActionsPanel(HWND hwnd)
     if (colorButton(N64Button::Green, L("3. Recompilar ROM a Código C").c_str(), 34)) startRecompile();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(g_recompDir.empty());
-    if (colorButton(N64Button::Blue, L("4. Exportar Proyecto Android NDK").c_str(), 34)) startExportAndroid();
+    {   // para quien se exporta: telefono / tablet o visor Meta Quest
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", T("Destino del port:"));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        const std::string names[2] = { T("Android (Teléfono / Tablet)"), T("Meta Quest 2 / 3 (OpenXR)") };
+        if (ImGui::BeginCombo("##destino", names[g_target == ExportTarget::Quest ? 1 : 0].c_str()))
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                const ExportTarget option = i ? ExportTarget::Quest : ExportTarget::Android;
+                if (ImGui::Selectable(names[i].c_str(), option == g_target) && option != g_target)
+                {
+                    g_target = option;
+                    if (!writeConfig(std::filesystem::path(getExeDir()) / "studio_config.ini", "destino", i ? "quest" : "android"))
+                        appendLog("ERROR: No se pudo guardar studio_config.ini", LogCategory::ErrorMsg);
+                    // El proyecto exportado y el APK eran de otro destino: hay que volver a exportar
+                    g_androidProjectDir.clear();
+                    g_view.apkPath.clear();
+                    g_view.coverage = {};
+                    resetStagesAfter(StageRecompile);
+                    startToolCheck();
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(g_recompDir.empty());
+    if (colorButton(N64Button::Blue, (g_target == ExportTarget::Quest ? L("4. Exportar Proyecto Meta Quest (OpenXR)") : L("4. Exportar Proyecto Android NDK")).c_str(), 34)) startExportAndroid();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(g_androidProjectDir.empty());
     if (colorButton(N64Button::Red, L("5. Compilar APK").c_str(), 34)) startBuildApk();
@@ -1097,6 +1131,7 @@ io.ConfigErrorRecoveryEnableAssert = false;
 io.ConfigErrorRecoveryEnableTooltip = false;
 applyN64Theme();
 loadLanguage(std::filesystem::path(getExeDir()) / "studio_config.ini");
+g_target = readConfig(std::filesystem::path(getExeDir()) / "studio_config.ini", "destino") == "quest" ? ExportTarget::Quest : ExportTarget::Android;
 ImGui_ImplWin32_Init(hwnd);
 ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 if (!loadStudioLogo(g_pd3dDevice, g_logo))

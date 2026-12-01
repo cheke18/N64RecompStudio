@@ -7,7 +7,13 @@
 enum class MenuAction { None, Opened, Closed, SettingsChanged, SaveState, LoadState, Reset, CheatsChanged };
 enum class MenuKey { Up, Down, Left, Right, Select, Back };
 
-constexpr int kDefaultPadOpacity = 35;  // opacidad de fabrica de los controles tactiles
+// Opacidad de fabrica de los controles tactiles. En Meta Quest no hay pantalla tactil: ocultos de fabrica
+#ifdef N64_QUEST
+constexpr int kDefaultPadOpacity = 0;
+#else
+constexpr int kDefaultPadOpacity = 35;
+#endif
+constexpr int kShownPadOpacity = 35;  // la que vuelve al pulsar "Mostrar"
 
 struct MenuSettings {
     int padOpacity = kDefaultPadOpacity;  // controles tactiles, 0..100 (0 = ocultos y sin responder)
@@ -15,6 +21,12 @@ struct MenuSettings {
     bool fullScreen = false;  // false = 4:3
     int slot = 0;             // ranura de estado elegida, 0..2
     int fpsLimit = 0;         // 30 o 60; 0 = el propio del juego
+    // Meta Quest (se guardan con el resto, por juego): la pantalla flotante y el apuntado por orientacion
+    int vrDistance = 35;      // 0..100 -> 1,0 a 5,0 m
+    int vrSize = 40;          // 0..100 -> 1,0 a 6,0 m de ancho
+    int vrCurve = 70;         // 0..100: 0 plana, 100 envuelve al espectador
+    int aimMode = 0;          // 0 sensor del pulgar derecho, 1 mantener el gatillo derecho, 2 desactivado
+    int aimSensitivity = 50;  // 0..100
 };
 constexpr int kMenuSlots = 3;
 

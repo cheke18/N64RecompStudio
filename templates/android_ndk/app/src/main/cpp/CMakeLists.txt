@@ -58,5 +58,17 @@ target_link_libraries(n64recomp_port
     aaudio
 )
 
+# Destino Meta Quest (OpenXR): lo activa la presencia de quest_main.cpp, que solo trae la plantilla templates/quest_openxr.
+# Las cabeceras y el cargador de OpenXR los copia el exportador desde third_party/openxr (scripts/preparar_openxr.py)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/quest_main.cpp")
+    target_sources(n64recomp_port PRIVATE quest_main.cpp)
+    target_compile_definitions(n64recomp_port PRIVATE N64_QUEST=1)
+    target_include_directories(n64recomp_port PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/openxr/include)
+    add_library(openxr_loader SHARED IMPORTED)
+    set_target_properties(openxr_loader PROPERTIES
+        IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libopenxr_loader.so")
+    target_link_libraries(n64recomp_port openxr_loader)
+endif()
+
 
 

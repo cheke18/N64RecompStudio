@@ -2,6 +2,9 @@
 #include "audio_hle.h"
 #include "n64_boot.h"
 #include "menu_overlay.h"
+#ifdef N64_QUEST
+#include "quest.h"  // destino Meta Quest (templates/quest_openxr)
+#endif
 #include "savestate.h"
 #include "guest_sched.h"
 #include "gameshark.h"
@@ -107,13 +110,17 @@ struct PadState {
 };
 static PadState g_pad1;     // controles tactiles
 static PadState g_gamepad;  // mando fisico (Bluetooth / USB)
+static PadState g_xrPad;    // mandos Quest Touch (solo el destino Meta Quest los escribe)
 
 // Lo que lee el juego en el puerto 1: botones de ambos mandos y el stick que este mas inclinado
 static void readController(uint16_t& buttons, int8_t& x, int8_t& y) {
-    buttons = (uint16_t)(g_pad1.buttons.load() | g_pad1.latched.exchange(0) | g_gamepad.buttons.load() | g_gamepad.latched.exchange(0));
+    buttons = (uint16_t)(g_pad1.buttons.load() | g_pad1.latched.exchange(0) | g_gamepad.buttons.load() | g_gamepad.latched.exchange(0) |
+                         g_xrPad.buttons.load() | g_xrPad.latched.exchange(0));
     x = g_pad1.stickX.load(); y = g_pad1.stickY.load();
-    const int gx = g_gamepad.stickX.load(), gy = g_gamepad.stickY.load();
-    if (gx * gx + gy * gy > x * x + y * y) { x = (int8_t)gx; y = (int8_t)gy; }
+    for (const PadState* other : { &g_gamepad, &g_xrPad }) {
+        const int gx = other->stickX.load(), gy = other->stickY.load();
+        if (gx * gx + gy * gy > x * x + y * y) { x = (int8_t)gx; y = (int8_t)gy; }
+    }
 }
 
 static thread_local sigjmp_buf t_jmpBuf;
@@ -1681,6 +1688,7 @@ struct EglState {
 // Android puede crear una actividad nueva antes de destruir la anterior: cada hilo de interfaz tiene su propio
 // EGL y solo el mas reciente dibuja, atiende la entrada y decide la pausa
 static thread_local EglState g_egl;
+static bool g_xrRendering = false;  // Meta Quest: renderFrame dibuja en el framebuffer enlazado por OpenXR, sin ventana
 static std::atomic<uint32_t> g_uiOwner{ 0 };
 static thread_local uint32_t tl_uiGeneration = 0;
 static bool ownsUi() { return tl_uiGeneration == g_uiOwner.load(); }
@@ -1714,7 +1722,12 @@ static bool initEgl(ANativeWindow* win, EglState& e) {
     if (e.display != EGL_NO_DISPLAY) destroyEgl(e);
     e.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(e.display, nullptr, nullptr);
-    const EGLint at[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_NONE };
+#ifdef N64_QUEST
+    const EGLint surfaceTypes = EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
+#else
+    const EGLint surfaceTypes = EGL_WINDOW_BIT;
+#endif
+    const EGLint at[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, surfaceTypes, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_NONE };
     EGLConfig cfg; EGLint n = 0; eglChooseConfig(e.display, at, &cfg, 1, &n);
     e.surface = eglCreateWindowSurface(e.display, cfg, win, nullptr);
     const EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
@@ -1903,10 +1916,12 @@ static void drawPad(EglState& e) {
 
 static struct android_app* g_androidApp = nullptr;
 static void renderFrame(EglState& e, uint32_t frameIdx) {
-    if (e.display == EGL_NO_DISPLAY || e.surface == EGL_NO_SURFACE) return;
+    if (e.display == EGL_NO_DISPLAY || (e.surface == EGL_NO_SURFACE && !g_xrRendering)) return;
     // La ventana puede cambiar de tamano tras crearse la superficie (rotacion al volver de segundo plano)
-    eglQuerySurface(e.display, e.surface, EGL_WIDTH, &e.width);
-    eglQuerySurface(e.display, e.surface, EGL_HEIGHT, &e.height);
+    if (!g_xrRendering) {
+        eglQuerySurface(e.display, e.surface, EGL_WIDTH, &e.width);
+        eglQuerySurface(e.display, e.surface, EGL_HEIGHT, &e.height);
+    }
     if (e.width <= 0 || e.height <= 0) return;
     const uint64_t t0 = perfNowNs();
     uint32_t fbW = 320, fbH = 240;
@@ -1999,7 +2014,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     menu_draw(e.width, e.height);
     glDisable(GL_BLEND);
     const uint64_t t3 = perfNowNs();
-    const bool swapped = eglSwapBuffers(e.display, e.surface) == EGL_TRUE;
+    const bool swapped = g_xrRendering || eglSwapBuffers(e.display, e.surface) == EGL_TRUE;
     const uint64_t t4 = perfNowNs();
     if (!swapped && eglGetError() == EGL_CONTEXT_LOST) {  // reinicio del controlador grafico: se recrea todo
         LOGE("EGL: contexto perdido, se recrea");
@@ -2045,7 +2060,7 @@ static bool g_activityResumed = true, g_hasFocus = true;  // ciclo de vida de la
 static uint16_t g_keyBits = 0, g_axisBits = 0;  // mando fisico: botones por teclas y por ejes (hilo de render)
 
 static void releaseControllers() {
-    for (PadState* pad : { &g_pad1, &g_gamepad }) {
+    for (PadState* pad : { &g_pad1, &g_gamepad, &g_xrPad }) {
         pad->buttons = 0; pad->latched = 0; pad->stickX = 0; pad->stickY = 0; pad->normX = 0.f; pad->normY = 0.f;
     }
     g_keyBits = g_axisBits = 0;
@@ -2584,6 +2599,33 @@ static void handleCmd(struct android_app* app, int32_t cmd) {
     }
 }
 
+#ifdef N64_QUEST
+// ---- Meta Quest: lo que usa quest_main.cpp ----------------------------------------------------
+constexpr int kXrPointer = 100;  // identificador de "dedo" del rayo ante el menu
+
+extern "C" void n64_xr_pad(uint16_t buttons, int8_t stickX, int8_t stickY) {
+    g_xrPad.latched.fetch_or((uint16_t)(buttons & ~g_xrPad.buttons.load()));
+    g_xrPad.buttons = buttons; g_xrPad.stickX = stickX; g_xrPad.stickY = stickY;
+}
+extern "C" void n64_xr_menu_toggle(void) { applyMenu(menu_toggle()); }
+extern "C" void n64_xr_menu_back(void) { applyMenu(menu_key(MenuKey::Back)); }
+extern "C" void n64_xr_menu_pointer(int phase, float x, float y, int width, int height) {
+    MenuAction action = MenuAction::None;
+    if (phase == 0) menu_pointer_down(kXrPointer, x, y, width, height, action);
+    else if (phase == 1) menu_pointer_move(kXrPointer, x, y, width, height, action);
+    else menu_pointer_up(kXrPointer, x, y, width, height, action);
+    applyMenu(action);
+}
+// Dibuja el cuadro completo (juego y menu) en el framebuffer que OpenXR ha dejado enlazado
+static void renderXr(int width, int height) {
+    static uint32_t s_frame = 0;
+    g_egl.width = width; g_egl.height = height;
+    g_xrRendering = true;
+    renderFrame(g_egl, s_frame++);
+    g_xrRendering = false;
+}
+#endif
+
 extern "C" void android_main(struct android_app* state) {
     state->onAppCmd = handleCmd; state->onInputEvent = handleInput;
     // Android puede destruir la actividad y crear otra en el mismo proceso. Los hilos del juego no se pueden
@@ -2617,6 +2659,9 @@ extern "C" void android_main(struct android_app* state) {
     applySettings();
     uint32_t f = 0, frameSeq = 0;
     uint64_t lastDraw = 0;
+#ifdef N64_QUEST
+    bool xrTried = false;
+#endif
     while (state && !state->destroyRequested) {
         int ev = 0; struct android_poll_source* src = nullptr;
         // En segundo plano se bloquea hasta el siguiente evento de Android: ni dibuja ni consulta
@@ -2638,6 +2683,19 @@ extern "C" void android_main(struct android_app* state) {
             LOGI("GFX_PTRS: 68=0x%08X 6C=0x%08X | start=[%08X %08X] end=[%08X %08X]", p68, p6c, g0, g1, e0, e1);
         }
         }
+#ifdef N64_QUEST
+        // Con el contexto EGL listo se intenta OpenXR; si no hay visor ni runtime, la app sigue como en Android
+        if (!xrTried && g_egl.display != EGL_NO_DISPLAY && g_egl.context != EGL_NO_CONTEXT) {
+            xrTried = true;
+            if (!quest_init(state, g_egl.display, g_egl.config, g_egl.context)) LOGE("OpenXR no esta disponible: se dibuja en la ventana de Android");
+        }
+        if (quest_active()) {  // xrWaitFrame marca el ritmo; los cuadros de la consola se toman en renderFrame
+            stateTick();
+            quest_frame(renderXr);
+            logPerf();
+            continue;
+        }
+#endif
         // Dibujar en cuanto el juego entrega un cuadro o cambia el mando; sin novedades, a 20 Hz.
         // La espera corta mantiene atendida la entrada tactil.
         const uint64_t idle0 = perfNowNs();
@@ -2660,6 +2718,9 @@ extern "C" void android_main(struct android_app* state) {
         menu_pointer_cancel();
         g_androidApp = nullptr;
     }
+#ifdef N64_QUEST
+    quest_shutdown();
+#endif
     destroyEgl(g_egl);
     eglReleaseThread();  // este hilo termina
 }

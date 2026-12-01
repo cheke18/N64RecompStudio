@@ -1117,6 +1117,20 @@ return bestMatch;
 
 std::string findGradleBat() { return findCachedGradleBat(); }
 
+std::filesystem::path findOpenXrDir(const std::string& startDir)
+{
+    std::error_code ec;
+    for (std::filesystem::path dir = std::filesystem::absolute(startDir, ec); !dir.empty(); dir = dir.parent_path())
+    {
+        const std::filesystem::path candidate = dir / "third_party" / "openxr";
+        if (std::filesystem::is_regular_file(candidate / "include" / "openxr" / "openxr.h", ec) &&
+            std::filesystem::is_regular_file(candidate / "lib" / "arm64-v8a" / "libopenxr_loader.so", ec))
+            return candidate;
+        if (dir == dir.root_path()) break;
+    }
+    return {};
+}
+
 std::filesystem::path findGameLogoFile(const std::string& startDir, const std::string& gameId)
 {
     return findGameLogo(startDir, gameId);
@@ -1129,7 +1143,8 @@ const std::string& androidOutDir,
 const RomHeader& header,
 std::vector<std::string>& logs,
 TaskProgress* task,
-ExportCoverage* coverage)
+ExportCoverage* coverage,
+ExportTarget target)
 {
 logs.clear();
     // Punto de control entre pasos: informa del siguiente o abandona si se ha cancelado
@@ -1167,6 +1182,35 @@ return false;
 if (!copyDirectoryRecursive(templateDir, androidOutDir, logs))
 return false;
 logs.push_back("Copiando plantilla a: " + androidOutDir);
+if (target == ExportTarget::Quest)
+{
+    // Meta Quest: la plantilla de Android mas lo que cambia (manifiesto, bucle OpenXR) y el cargador de OpenXR
+    const std::filesystem::path questTemplate = std::filesystem::path(templateDir).parent_path() / "quest_openxr";
+    const std::filesystem::path openxr = findOpenXrDir(templateDir);
+    if (!std::filesystem::is_directory(questTemplate, ec))
+    {
+        logs.push_back("ERROR: Falta la plantilla de Meta Quest: " + questTemplate.string());
+        return false;
+    }
+    if (openxr.empty())
+    {
+        logs.push_back("ERROR: Falta third_party/openxr (OpenXR de Khronos): ejecuta python scripts/preparar_openxr.py");
+        return false;
+    }
+    if (!copyDirectoryRecursive(questTemplate.string(), androidOutDir, logs)) return false;
+    const std::filesystem::path out(androidOutDir);
+    std::filesystem::create_directories(out / "app" / "src" / "main" / "cpp" / "openxr", ec);
+    std::filesystem::create_directories(out / "app" / "src" / "main" / "jniLibs" / "arm64-v8a", ec);
+    std::filesystem::copy(openxr / "include", out / "app" / "src" / "main" / "cpp" / "openxr" / "include",
+                          std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) { logs.push_back("ERROR: No se pudo copiar las cabeceras de OpenXR: " + ec.message()); return false; }
+    std::filesystem::copy_file(openxr / "lib" / "arm64-v8a" / "libopenxr_loader.so",
+                               out / "app" / "src" / "main" / "jniLibs" / "arm64-v8a" / "libopenxr_loader.so",
+                               std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) { logs.push_back("ERROR: No se pudo copiar el cargador de OpenXR: " + ec.message()); return false; }
+    std::filesystem::copy_file(openxr / "LICENSE", out / "OpenXR-LICENSE.txt", std::filesystem::copy_options::overwrite_existing, ec);
+    logs.push_back("Destino Meta Quest (OpenXR): plantilla " + questTemplate.string() + " y cargador de " + openxr.string());
+}
 if (!next("Analizando las rutinas del sistema", 0.1f, 0.15f)) return false;
 int copiedCount = 0;
     std::set<std::string> osBlocks;  // bloques comprimidos que contienen libultra
@@ -1899,7 +1943,7 @@ if (cleanTitle.empty())
 cleanTitle = "N64RecompPort";
 logs.push_back("Sanitizando gameId: '" + header.gameId + "' -> '" + safeGameId + "'");
 logs.push_back("Titulo del juego: '" + cleanTitle + "'");
-if (!updateGradleFiles(androidOutDir, safeGameId, logs))
+if (!updateGradleFiles(androidOutDir, target == ExportTarget::Quest ? safeGameId + ".quest" : safeGameId, logs))
 return false;
 logs.push_back("Actualizando settings.gradle y app/build.gradle");
 if (!updateManifestLabel(androidOutDir, cleanTitle, logs))
