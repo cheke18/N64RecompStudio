@@ -8,6 +8,16 @@
 
 class TaskProgress;
 
+// Como queda cubierta en el APK cada funcion que el juego puede llamar
+struct ExportCoverage {
+    size_t translated = 0;   // recompiladas a C
+    size_t runtime = 0;      // sustituidas por una funcion del runtime
+    size_t interpreted = 0;  // sin traducir: las ejecuta el interprete
+    size_t hardware = 0;     // cache, coprocesador del sistema o perifericos: sin efecto en Android
+    size_t empty = 0;        // sin cubrir
+    size_t total() const { return translated + runtime + interpreted + hardware + empty; }
+};
+
 // gradle.bat de la cache de Gradle del usuario (vacio si no hay: se usaria gradlew.bat del proyecto)
 std::string findGradleBat();
 
@@ -25,7 +35,8 @@ bool exportAndroidProject(
     const std::string& androidOutDir,
     const RomHeader& header,
     std::vector<std::string>& logs,
-    TaskProgress* task = nullptr);  // avance (0..1) y cancelacion
+    TaskProgress* task = nullptr,   // avance (0..1) y cancelacion
+    ExportCoverage* coverage = nullptr);
 
 // Compila el APK de release del proyecto Android dentro de androidProjectDir
 // ejecutando `cmd.exe /c gradlew.bat assembleRelease` con captura de salida.

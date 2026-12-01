@@ -34,6 +34,7 @@ target_include_directories(studio_core PUBLIC
 add_executable(N64RecompStudio
     src/main.cpp
     src/GameSummary.cpp
+    src/Localization.cpp
     src/StudioLogo.cpp
     src/app.rc
     ${IMGUI_SOURCES}
@@ -66,10 +67,15 @@ target_link_libraries(N64RecompStudio PRIVATE
     d3dcompiler
 )
 
+# Las mismas etapas sin ventana, para compilar el catalogo por lotes (scripts/compilar_catalogo.py)
+add_executable(N64RecompCli src/cli.cpp)
+target_link_libraries(N64RecompCli PRIVATE studio_core shell32)
+
 # Los textos de la interfaz (incluidos los pasos de las tareas del motor) van en UTF-8, que es lo que espera ImGui
 if(MSVC)
     target_compile_options(studio_core PRIVATE /utf-8)
     target_compile_options(N64RecompStudio PRIVATE /utf-8)
+    target_compile_options(N64RecompCli PRIVATE /utf-8)
 endif()
 
 add_custom_command(TARGET N64RecompStudio POST_BUILD

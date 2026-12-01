@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "GameSummary.h"
+#include "Localization.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -35,7 +36,8 @@ namespace
     std::string withThousands(size_t value)
     {
         std::string text = std::to_string(value);
-        for (int at = static_cast<int>(text.size()) - 3; at > 0; at -= 3) text.insert(static_cast<size_t>(at), ".");
+        const char* separator = currentLanguage() == Language::English ? "," : ".";
+        for (int at = static_cast<int>(text.size()) - 3; at > 0; at -= 3) text.insert(static_cast<size_t>(at), separator);
         return text;
     }
 
@@ -84,7 +86,7 @@ namespace
         const char* id = state.header.gameId.c_str();
         const ImVec2 size = ImGui::CalcTextSize(id);
         draw->AddText(ImVec2(at.x + (side - size.x) * 0.5f, at.y + side * 0.5f - size.y), ImGui::GetColorU32(kYellow), id);
-        const char* hint = "sin logo";
+        const char* hint = T("sin logo");
         const ImVec2 hintSize = ImGui::CalcTextSize(hint);
         draw->AddText(ImVec2(at.x + (side - hintSize.x) * 0.5f, at.y + side * 0.5f + 4.0f),
                       ImGui::GetColorU32(ImGuiCol_TextDisabled), hint);
@@ -100,9 +102,9 @@ namespace
         if (ImGui::Checkbox(label.c_str(), &marked)) state.selected[index] = marked ? 1 : 0;
         ImGui::SetItemTooltip("%s", patch.file.c_str());
         ImGui::Indent();
-        for (const std::string& twin : patch.twins) wrapped(dim, "Incluye " + twin + " (mismo resultado)");
-        if (!patch.warning.empty()) wrapped(kOrange, patch.warning);
-        if (!patch.problem.empty()) wrapped(dim, patch.problem);
+        for (const std::string& twin : patch.twins) wrapped(dim, T("Incluye " + twin + " (mismo resultado)"));
+        if (!patch.warning.empty()) wrapped(kOrange, T(patch.warning));
+        if (!patch.problem.empty()) wrapped(dim, T(patch.problem));
         ImGui::Unindent();
     }
 
@@ -111,14 +113,14 @@ namespace
     {
         ImGui::BeginChild(title, ImVec2(width, height), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         const auto count = std::count_if(state.mods.begin(), state.mods.end(), [&](const ModEntry& m) { return m.type == type; });
-        ImGui::TextColored(kYellow, "%s (%d)", title, static_cast<int>(count));
+        ImGui::TextColored(kYellow, "%s (%d)", T(title), static_cast<int>(count));
         ImGui::Separator();
         // La columna admite desplazamiento lateral por los nombres de archivo largos: los textos se ajustan a lo que se ve
         ImGui::PushTextWrapPos(ImGui::GetWindowWidth() - 24.0f);
         if (!count)
         {
             wrapped(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled],
-                    "No hay ninguno en mods/" + state.header.gameId + "/" + type + ".");
+                    T("No hay ninguno en mods/" + state.header.gameId + "/" + type + "."));
         }
         const bool cheats = std::strcmp(type, "Trucos") == 0;
         for (size_t m = 0; m < state.mods.size(); ++m)
@@ -127,13 +129,13 @@ namespace
             if (mod.type != type) continue;
             ImGui::PushID(static_cast<int>(m));
             wrapped(kBlue, mod.name);
-            if (!mod.language.empty()) ImGui::TextDisabled("Idioma: %s", mod.language.c_str());
+            if (!mod.language.empty()) ImGui::TextDisabled("%s", T("Idioma: " + mod.language));
             if (cheats)
             {
                 const std::string summary = std::to_string(mod.cheats.size()) + (mod.cheats.size() == 1 ? " truco" : " trucos") +
                     (mod.unsupportedCheats ? " (" + std::to_string(mod.unsupportedCheats) + " no admitidos)" : std::string());
-                if (mod.cheats.empty()) ImGui::TextDisabled("%s", summary.c_str());
-                else if (ImGui::TreeNode("list", "%s", summary.c_str()))
+                if (mod.cheats.empty()) ImGui::TextDisabled("%s", T(summary));
+                else if (ImGui::TreeNode("list", "%s", T(summary)))
                 {
                     for (const std::string& name : mod.cheats) ImGui::BulletText("%s", name.c_str());
                     ImGui::TreePop();
@@ -147,9 +149,9 @@ namespace
                     if (state.patches[i].type == type && state.patches[i].mod == mod.name)
                         (state.patches[i].problem.empty() ? usable : unusable).push_back(i);
                 for (const size_t i : usable) drawPatch(state, i);
-                if (usable.empty() && unusable.empty()) ImGui::TextDisabled("Sin parche .bps / .ips / .xdelta");
-                else if (usable.empty()) wrapped(kOrange, "Ninguno de sus parches sirve para esta ROM.");
-                if (!unusable.empty() && ImGui::TreeNode("other", "No sirven para esta ROM (%d)", static_cast<int>(unusable.size())))
+                if (usable.empty() && unusable.empty()) ImGui::TextDisabled("%s", T("Sin parche .bps / .ips / .xdelta"));
+                else if (usable.empty()) wrapped(kOrange, T("Ninguno de sus parches sirve para esta ROM."));
+                if (!unusable.empty() && ImGui::TreeNode("other", "%s", T("No sirven para esta ROM (" + std::to_string(unusable.size()) + ")")))
                 {
                     for (const size_t i : unusable) drawPatch(state, i);
                     ImGui::TreePop();
@@ -184,8 +186,8 @@ bool drawPipeline(const StudioState& state, const TaskRunner& task)
         draw->AddRectFilled(at, ImVec2(at.x + 6.0f, end.y), ImGui::GetColorU32(tints[s]));
         draw->AddRect(at, end, ImGui::GetColorU32(state.stages[i] == StageState::Running ? kYellow : color(0x151619)), 0.0f, 0, 2.0f);
         char title[64];
-        std::snprintf(title, sizeof(title), "%d. %s", i + 1, names[i]);
-        const char* status = i == StageMods && state.stages[i] == StageState::Pending ? "Opcional" : stateNames[s];
+        std::snprintf(title, sizeof(title), "%d. %s", i + 1, T(names[i]));
+        const char* status = T(i == StageMods && state.stages[i] == StageState::Pending ? "Opcional" : stateNames[s]);
         draw->PushClipRect(at, end, true);
         draw->AddText(ImVec2(at.x + 14.0f, at.y + 5.0f), ImGui::GetColorU32(ImGuiCol_Text), title);
         draw->AddText(ImVec2(at.x + 14.0f, at.y + 7.0f + ImGui::GetTextLineHeight()), ImGui::GetColorU32(tints[s]), status);
@@ -201,12 +203,12 @@ bool drawPipeline(const StudioState& state, const TaskRunner& task)
     if (task.busy())
     {
         fraction = task.progress().fraction();
-        const std::string step = task.cancelling() ? std::string("Cancelando...") : task.progress().text();
+        const std::string step = T(task.cancelling() ? std::string("Cancelando...") : task.progress().text());
         const int seconds = task.seconds();
-        std::snprintf(label, sizeof(label), "%s - %s  |  %d %%  |  %d:%02d", task.title().c_str(), step.c_str(),
+        std::snprintf(label, sizeof(label), "%s - %s  |  %d %%  |  %d:%02d", T(task.title()), step.c_str(),
                       static_cast<int>(fraction * 100.0f), seconds / 60, seconds % 60);
     }
-    else std::snprintf(label, sizeof(label), "Sin tareas en curso");
+    else std::snprintf(label, sizeof(label), "%s", T("Sin tareas en curso"));
 
     ImGui::PushStyleColor(ImGuiCol_PlotHistogram, color(0x1D8139));
     ImGui::ProgressBar(fraction, ImVec2(barWidth, barHeight), "");
@@ -221,7 +223,7 @@ bool drawPipeline(const StudioState& state, const TaskRunner& task)
     ImGui::SameLine();
     ImGui::BeginDisabled(!task.busy() || task.cancelling());
     pushN64Button(N64Button::Red);
-    cancel = ImGui::Button("Cancelar", ImVec2(buttonWidth, barHeight));
+    cancel = ImGui::Button(L("Cancelar").c_str(), ImVec2(buttonWidth, barHeight));
     ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
     return cancel;
@@ -235,10 +237,10 @@ bool drawNotice(const Notice& notice)
     ImGui::PushStyleColor(ImGuiCol_Border, tint);
     ImGui::BeginChild("Notice", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
     ImGui::PopStyleColor();
-    wrapped(tint, notice.title);
-    if (!notice.detail.empty()) ImGui::TextWrapped("%s", notice.detail.c_str());
+    wrapped(tint, T(notice.title));
+    if (!notice.detail.empty()) ImGui::TextWrapped("%s", T(notice.detail));
     bool showLog = false;
-    if (notice.kind == Notice::Error || notice.kind == Notice::Warning) showLog = ImGui::Button("Ver registro técnico");
+    if (notice.kind == Notice::Error || notice.kind == Notice::Warning) showLog = ImGui::Button(L("Ver registro técnico").c_str());
     ImGui::EndChild();
     return showLog;
 }
@@ -250,7 +252,7 @@ SummaryAction drawSummary(StudioState& state, bool busy)
     if (!state.apkPath.empty() && state.stages[StageApk] == StageState::Done)
     {
         pushN64Button(N64Button::Blue);
-        if (ImGui::Button("Abrir la carpeta del APK")) action = SummaryAction::OpenApkFolder;
+        if (ImGui::Button(L("Abrir la carpeta del APK").c_str())) action = SummaryAction::OpenApkFolder;
         ImGui::PopStyleColor(3);
     }
 
@@ -261,7 +263,7 @@ SummaryAction drawSummary(StudioState& state, bool busy)
     ImGui::BeginGroup();
     bigText(h.title.c_str(), 2.0f, kYellow);
     char line[256];
-    std::snprintf(line, sizeof(line), "%s  |  %s  |  %.0f MB", regionName(h.gameId), h.format.c_str(),
+    std::snprintf(line, sizeof(line), "%s  |  %s  |  %.0f MB", T(regionName(h.gameId)), h.format.c_str(),
                   static_cast<double>(h.size) / (1024.0 * 1024.0));
     ImGui::TextDisabled("%s", line);
     ImGui::Spacing();
@@ -271,9 +273,9 @@ SummaryAction drawSummary(StudioState& state, bool busy)
     std::snprintf(crc, sizeof(crc), "CRC %08X", h.crc1);
     metric("m_id", "Game ID", h.gameId, crc, tile);
     ImGui::SameLine();
-    metric("m_cic", "Chip CIC", h.cic ? std::to_string(h.cic) : std::string("?"), h.cic ? "detectado" : "no reconocido", tile);
+    metric("m_cic", T("Chip CIC"), h.cic ? std::to_string(h.cic) : std::string("?"), T(h.cic ? "detectado" : "no reconocido"), tile);
     ImGui::SameLine();
-    metric("m_found", "Funciones detectadas", withThousands(state.detected), "en el análisis", tile);
+    metric("m_found", T("Funciones detectadas"), withThousands(state.detected), T("en el análisis"), tile);
     ImGui::SameLine();
     std::string value = "-", note = "sin recompilar";
     if (state.recompiled.functions)
@@ -286,15 +288,22 @@ SummaryAction drawSummary(StudioState& state, bool busy)
                            100.0 * static_cast<double>(state.recompiled.compiled) / static_cast<double>(state.recompiled.functions));
         note = text;
     }
-    metric("m_done", "Funciones compiladas", value, note, tile);
+    if (state.coverage.total())  // ya exportado: lo que el APK cubre de lo que el juego puede llamar
+    {
+        char percent[32];
+        std::snprintf(percent, sizeof(percent), "%.2f", 100.0 * static_cast<double>(state.coverage.total() - state.coverage.empty) /
+                                                          static_cast<double>(state.coverage.total()));
+        note = std::string(percent) + " % en el APK";
+    }
+    metric("m_done", T("Funciones compiladas"), value, T(note), tile);
     ImGui::EndGroup();
 
     ImGui::Spacing();
-    ImGui::TextColored(kYellow, "MODS DISPONIBLES EN mods/%s/", h.gameId.c_str());
+    ImGui::TextColored(kYellow, "%s", T("MODS DISPONIBLES EN mods/" + h.gameId + "/"));
     if (!state.applied.empty())
     {
         ImGui::SameLine();
-        ImGui::TextColored(kGreen, "  Usando una copia con %d parche(s) aplicados", static_cast<int>(state.applied.size()));
+        ImGui::TextColored(kGreen, "%s", T("  Usando una copia con " + std::to_string(state.applied.size()) + " parche(s) aplicados"));
         if (ImGui::IsItemHovered())
         {
             ImGui::BeginTooltip();
@@ -318,18 +327,18 @@ SummaryAction drawSummary(StudioState& state, bool busy)
     const int marked = static_cast<int>(std::count(state.selected.begin(), state.selected.end(), 1));
     ImGui::BeginDisabled(!marked);
     pushN64Button(N64Button::Green);
-    const std::string apply = "Aplicar parches marcados (" + std::to_string(marked) + ") y analizar";
+    const std::string apply = std::string(T("Aplicar parches marcados (" + std::to_string(marked) + ") y analizar")) + "###apply";
     if (ImGui::Button(apply.c_str(), ImVec2(column * 1.5f, 0))) action = SummaryAction::ApplyPatches;
     ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(state.applied.empty());
     pushN64Button(N64Button::Blue);
-    if (ImGui::Button("Volver a la ROM original", ImVec2(column, 0))) action = SummaryAction::RestoreRom;
+    if (ImGui::Button(L("Volver a la ROM original").c_str(), ImVec2(column, 0))) action = SummaryAction::RestoreRom;
     ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
     ImGui::EndDisabled();
-    ImGui::TextDisabled("Los parches se aplican a una copia temporal. Los trucos van dentro del APK y se activan desde el menú del juego.");
+    ImGui::TextDisabled("%s", T("Los parches se aplican a una copia temporal. Los trucos van dentro del APK y se activan desde el menú del juego."));
     return action;
 }
 
@@ -340,15 +349,15 @@ bool drawToolWarning(const std::vector<ToolStatus>& tools, bool checking)
     ImGui::PushStyleColor(ImGuiCol_Border, kOrange);
     ImGui::BeginChild("ToolWarning", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
     ImGui::PopStyleColor();
-    ImGui::TextColored(kOrange, "Faltan herramientas: puedes analizar ROMs, pero alguna etapa fallará hasta instalarlas.");
+    ImGui::TextColored(kOrange, "%s", T("Faltan herramientas: puedes analizar ROMs, pero alguna etapa fallará hasta instalarlas."));
     for (const ToolStatus& t : tools)
     {
         if (t.ok) continue;
         ImGui::Bullet();
-        ImGui::TextWrapped("%s: %s. %s", t.name.c_str(), t.detail.c_str(), t.help.c_str());
+        ImGui::TextWrapped("%s: %s. %s", T(t.name), T(t.detail), T(t.help));
     }
     ImGui::BeginDisabled(checking);
-    const bool again = ImGui::Button("Volver a comprobar");
+    const bool again = ImGui::Button(L("Volver a comprobar").c_str());
     ImGui::EndDisabled();
     ImGui::EndChild();
     return again;
@@ -358,14 +367,14 @@ void drawToolList(const std::vector<ToolStatus>& tools, bool checking)
 {
     if (tools.empty())
     {
-        ImGui::TextDisabled(checking ? "Comprobando..." : "Sin comprobar");
+        ImGui::TextDisabled("%s", T(checking ? "Comprobando..." : "Sin comprobar"));
         return;
     }
     for (const ToolStatus& t : tools)
     {
-        ImGui::TextColored(t.ok ? kGreen : kRed, "%s", t.ok ? "[ OK ]" : "[FALTA]");
+        ImGui::TextColored(t.ok ? kGreen : kRed, "%s", T(t.ok ? "[ OK ]" : "[FALTA]"));
         ImGui::SameLine();
-        ImGui::TextUnformatted(t.name.c_str());
-        ImGui::SetItemTooltip("%s", t.detail.c_str());
+        ImGui::TextUnformatted(T(t.name));
+        ImGui::SetItemTooltip("%s", T(t.detail));
     }
 }

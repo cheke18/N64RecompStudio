@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "AndroidExporter.h"
 #include "RecompilerEngine.h"
 #include "RomAnalyzer.h"
 #include "RomPatcher.h"
@@ -34,6 +35,7 @@ struct StudioState
     bool loaded = false;
     RomHeader header{};
     size_t detected = 0;                  // funciones halladas por el analisis
+    ExportCoverage coverage;              // total() == 0: aun sin exportar
     RecompilerEngine::Stats recompiled;   // functions == 0: aun sin recompilar
     ID3D11ShaderResourceView* gameLogo = nullptr;
     std::vector<ModEntry> mods;

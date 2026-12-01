@@ -27,6 +27,7 @@
 #include "StudioLogo.h"
 #include "RomPatcher.h"
 #include "GameSummary.h"
+#include "Localization.h"
 #include "TaskRunner.h"
 #include "ToolchainCheck.h"
 #include "resource.h"
@@ -416,7 +417,7 @@ static void applyN64Theme()
 // Panel de inicio: el logo completo, centrado y ajustado al espacio disponible
 static void drawStartPanel()
 {
-    const char* hint = "Selecciona una ROM de Nintendo 64 para empezar";
+    const char* hint = T("Selecciona una ROM de Nintendo 64 para empezar");
     const ImVec2 area = ImGui::GetContentRegionAvail();
     const float lineHeight = ImGui::GetTextLineHeightWithSpacing();
     float height = std::min(area.y - lineHeight - 4.0f, 560.0f);
@@ -573,6 +574,7 @@ static void publishAnalysis(const Analysis& result, const std::string& path, con
     g_view.header = result.analyzer->getHeader();
     g_view.detected = result.analyzer->getTotalFunctions();
     g_view.recompiled = {};
+    g_view.coverage = {};
     g_view.applied = applied;
     g_view.apkPath.clear();
     g_view.stages[StageRom] = StageState::Done;
@@ -735,6 +737,7 @@ static void startRecompile()
     g_recompDir.clear();
     g_androidProjectDir.clear();
     g_view.recompiled = {};
+    g_view.coverage = {};
     resetStagesAfter(StageRecompile);
     startTask("Recompilando a C", StageRecompile, [analyzer, outDir](TaskProgress& progress) -> TaskRunner::Done {
         auto logs = std::make_shared<StringList>();
@@ -768,12 +771,14 @@ static void startExportAndroid()
     resetStagesAfter(StageExport);
     startTask("Exportando el proyecto Android", StageExport, [=](TaskProgress& progress) -> TaskRunner::Done {
         auto logs = std::make_shared<StringList>();
-        const bool ok = exportAndroidProject(tplDir, source, out, header, *logs, &progress);
+        auto cover = std::make_shared<ExportCoverage>();
+        const bool ok = exportAndroidProject(tplDir, source, out, header, *logs, &progress, cover.get());
         const bool cancelled = !ok && progress.cancelled();
         return [=]() {
             appendLogsBatch(*logs, LogCategory::ExportAndroid);
             if (!finishStage(StageExport, ok, cancelled, "La exportación del proyecto Android", firstError(*logs))) return;
             g_androidProjectDir = out;
+            g_view.coverage = *cover;
             setNotice(Notice::Success, "Proyecto Android listo.", out);
         };
     });
@@ -830,16 +835,15 @@ static void drawActionsPanel(HWND hwnd)
 {
     const bool busy = g_task.busy();
     ImGui::BeginDisabled(busy);
-    ImGui::TextColored(N64_YELLOW, "PASOS");
+    ImGui::TextColored(N64_YELLOW, "%s", T("PASOS"));
     ImGui::Separator();
-    if (colorButton(N64Button::Blue, "1. Seleccionar ROM (.z64 / .n64 / .v64)", 34))
+    if (colorButton(N64Button::Blue, L("1. Seleccionar ROM (.z64 / .n64 / .v64)").c_str(), 34))
     {
-        const std::string path = openFileDialog(
-            hwnd, "N64 ROMs (*.z64;*.n64;*.v64)|*.z64;*.n64;*.v64|Todos los archivos (*.*)|*.*|",
-            "Seleccionar ROM de Nintendo 64");
+        const std::string filter = std::string("N64 ROMs (*.z64;*.n64;*.v64)|*.z64;*.n64;*.v64|") + T("Todos los archivos") + " (*.*)|*.*|";
+        const std::string path = openFileDialog(hwnd, filter.c_str(), T("Seleccionar ROM de Nintendo 64"));
         if (!path.empty()) startRomAnalysis(path);
     }
-    if (g_romPath.empty()) ImGui::TextDisabled("Ninguna ROM seleccionada");
+    if (g_romPath.empty()) ImGui::TextDisabled("%s", T("Ninguna ROM seleccionada"));
     else
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
@@ -848,49 +852,50 @@ static void drawActionsPanel(HWND hwnd)
         ImGui::SetItemTooltip("%s", g_romPath.c_str());
     }
     ImGui::Spacing();
-    ImGui::TextWrapped("2. Mods (opcional): márcalos en la pestaña Resumen.");
+    ImGui::TextWrapped("%s", T("2. Mods (opcional): márcalos en la pestaña Resumen."));
     ImGui::Spacing();
     ImGui::BeginDisabled(!g_view.loaded);
-    if (colorButton(N64Button::Green, "3. Recompilar ROM a Código C", 34)) startRecompile();
+    if (colorButton(N64Button::Green, L("3. Recompilar ROM a Código C").c_str(), 34)) startRecompile();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(g_recompDir.empty());
-    if (colorButton(N64Button::Blue, "4. Exportar Proyecto Android NDK", 34)) startExportAndroid();
+    if (colorButton(N64Button::Blue, L("4. Exportar Proyecto Android NDK").c_str(), 34)) startExportAndroid();
     ImGui::EndDisabled();
     ImGui::BeginDisabled(g_androidProjectDir.empty());
-    if (colorButton(N64Button::Red, "5. Compilar APK", 34)) startBuildApk();
+    if (colorButton(N64Button::Red, L("5. Compilar APK").c_str(), 34)) startBuildApk();
     ImGui::EndDisabled();
 
     ImGui::Spacing();
-    if (ImGui::CollapsingHeader("Firma del APK (opcional)"))
+    if (ImGui::CollapsingHeader(L("Firma del APK (opcional)").c_str()))
     {
-        ImGui::TextWrapped("Sin keystore y contraseña el APK se firma en modo Debug.");
-        ImGui::Text("Ruta del keystore (.jks):");
+        ImGui::TextWrapped("%s", T("Sin keystore y contraseña el APK se firma en modo Debug."));
+        ImGui::Text("%s", T("Ruta del keystore (.jks):"));
         pushN64Button(N64Button::Blue);
-        const bool browseKeystore = ImGui::Button("Explorar");
+        const bool browseKeystore = ImGui::Button(L("Explorar").c_str());
         ImGui::PopStyleColor(3);
         if (browseKeystore)
         {
-            const std::string ks = openFileDialog(hwnd, "Keystore (*.jks;*.keystore)|*.jks;*.keystore|Todos (*.*)|*.*|", "Seleccionar Keystore");
+            const std::string filter = std::string("Keystore (*.jks;*.keystore)|*.jks;*.keystore|") + T("Todos") + " (*.*)|*.*|";
+            const std::string ks = openFileDialog(hwnd, filter.c_str(), T("Seleccionar Keystore"));
             if (!ks.empty()) strncpy_s(g_keystoreBuf, ks.c_str(), sizeof(g_keystoreBuf) - 1);
         }
         ImGui::SameLine();
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##KeystorePath", g_keystoreBuf, sizeof(g_keystoreBuf));
-        ImGui::Text("Alias de clave:");
+        ImGui::Text("%s", T("Alias de clave:"));
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##KeyAlias", g_keyAliasBuf, sizeof(g_keyAliasBuf));
-        ImGui::Text("Contraseña del keystore:");
+        ImGui::Text("%s", T("Contraseña del keystore:"));
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##StorePass", g_storePassBuf, sizeof(g_storePassBuf), ImGuiInputTextFlags_Password);
-        ImGui::Text("Contraseña de la clave:");
+        ImGui::Text("%s", T("Contraseña de la clave:"));
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##KeyPass", g_keyPassBuf, sizeof(g_keyPassBuf), ImGuiInputTextFlags_Password);
     }
-    if (ImGui::CollapsingHeader("Opciones avanzadas"))
+    if (ImGui::CollapsingHeader(L("Opciones avanzadas").c_str()))
     {
         ImGui::BeginDisabled(!g_view.loaded);
-        if (colorButton(N64Button::Green, "Re-escanear Funciones MIPS", 28)) startRomAnalysis(g_loadedPath, g_view.applied);
-        if (colorButton(N64Button::Blue, "Exportar Mapa de Símbolos (.TOML)", 28))
+        if (colorButton(N64Button::Green, L("Re-escanear Funciones MIPS").c_str(), 28)) startRomAnalysis(g_loadedPath, g_view.applied);
+        if (colorButton(N64Button::Blue, L("Exportar Mapa de Símbolos (.TOML)").c_str(), 28))
         {
             const std::string defName = sanitizeId(g_view.header.gameId) + "_symbols.toml";
             const std::string savePath = saveFileDialog(hwnd, "TOML (.toml)\0*.toml\0", "toml", defName.c_str());
@@ -901,11 +906,11 @@ static void drawActionsPanel(HWND hwnd)
     ImGui::EndDisabled();
 
     ImGui::Spacing();
-    ImGui::TextColored(N64_YELLOW, "HERRAMIENTAS");
+    ImGui::TextColored(N64_YELLOW, "%s", T("HERRAMIENTAS"));
     ImGui::Separator();
     drawToolList(g_tools, g_toolTask.busy());
     ImGui::BeginDisabled(g_toolTask.busy());
-    if (ImGui::Button("Volver a comprobar", ImVec2(-1, 0))) startToolCheck();
+    if (ImGui::Button(L("Volver a comprobar").c_str(), ImVec2(-1, 0))) startToolCheck();
     ImGui::EndDisabled();
 }
 
@@ -913,19 +918,18 @@ static void drawFunctionsTable()
 {
     if (!g_analyzer)
     {
-        ImGui::TextDisabled("Carga una ROM para ver sus funciones.");
+        ImGui::TextDisabled("%s", T("Carga una ROM para ver sus funciones."));
         return;
     }
-    ImGui::TextColored(N64_YELLOW, "FUNCIONES MIPS DETECTADAS (%llu)",
-                       static_cast<unsigned long long>(g_analyzer->getTotalFunctions()));
+    ImGui::TextColored(N64_YELLOW, "%s", T("FUNCIONES MIPS DETECTADAS (" + std::to_string(g_analyzer->getTotalFunctions()) + ")"));
     ImGui::Separator();
     if (ImGui::BeginTable("FuncsTable", 3,
         ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable))
     {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Direccion VRAM", ImGuiTableColumnFlags_WidthFixed, 140.0f);
-        ImGui::TableSetupColumn("Nombre de Funcion", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Tamano (Bytes)", ImGuiTableColumnFlags_WidthFixed, 130.0f);
+        ImGui::TableSetupColumn(L("Direccion VRAM").c_str(), ImGuiTableColumnFlags_WidthFixed, 140.0f);
+        ImGui::TableSetupColumn(L("Nombre de Funcion").c_str(), ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn(L("Tamano (Bytes)").c_str(), ImGuiTableColumnFlags_WidthFixed, 130.0f);
         ImGui::TableHeadersRow();
         const auto& funcs = g_analyzer->getFunctions();
         ImGuiListClipper clipper;
@@ -948,17 +952,42 @@ static void drawFunctionsTable()
     }
 }
 
+// Selector de idioma en la esquina superior derecha. La eleccion se guarda en studio_config.ini
+static void drawLanguageSelector(float top)
+{
+    static const char* const names[2] = { "Español", "English" };
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float width = ImGui::CalcTextSize(names[0]).x + ImGui::CalcTextSize(names[1]).x + style.FramePadding.x * 4.0f + style.ItemSpacing.x;
+    ImGui::SameLine(ImGui::GetWindowWidth() - width - style.WindowPadding.x);
+    for (int i = 0; i < 2; ++i)
+    {
+        if (i) ImGui::SameLine();
+        ImGui::SetCursorPosY(top - style.FramePadding.y);  // SameLine vuelve a la altura del titulo
+        const Language language = i ? Language::English : Language::Spanish;
+        const bool active = currentLanguage() == language;
+        if (active) pushN64Button(N64Button::Blue);
+        const bool pressed = ImGui::Button(names[i]);
+        if (active) ImGui::PopStyleColor(3);
+        if (pressed && !active)
+        {
+            setLanguage(language);
+            if (!saveLanguage(std::filesystem::path(getExeDir()) / "studio_config.ini"))
+                appendLog("ERROR: No se pudo guardar studio_config.ini", LogCategory::ErrorMsg);
+        }
+    }
+}
+
 // El registro completo, con los mensajes tecnicos de cada etapa
 static void drawConsole(HWND hwnd)
 {
     ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(N64_YELLOW, "CONSOLA DE SALIDA");
+    ImGui::TextColored(N64_YELLOW, "%s", T("CONSOLA DE SALIDA"));
     ImGui::SameLine();
-    if (ImGui::Button("Copiar Ultima Etapa")) copyLogsToClipboard(hwnd, true);
+    if (ImGui::Button(L("Copiar Ultima Etapa").c_str())) copyLogsToClipboard(hwnd, true);
     ImGui::SameLine();
-    if (ImGui::Button("Copiar Todo")) copyLogsToClipboard(hwnd, false);
+    if (ImGui::Button(L("Copiar Todo").c_str())) copyLogsToClipboard(hwnd, false);
     ImGui::SameLine();
-    if (ImGui::Button("Limpiar"))
+    if (ImGui::Button(L("Limpiar").c_str()))
     {
         std::lock_guard<std::mutex> lock(g_logsMutex);
         g_logs.clear();
@@ -968,7 +997,7 @@ static void drawConsole(HWND hwnd)
     ImGui::BeginChild("ConsoleScrollRegion", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
     {
         std::lock_guard<std::mutex> lock(g_logsMutex);
-        if (g_logs.empty()) ImGui::TextDisabled("Listo.");
+        if (g_logs.empty()) ImGui::TextDisabled("%s", T("Listo."));
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(g_logs.size()));
         while (clipper.Step())
@@ -992,7 +1021,7 @@ static void drawConsole(HWND hwnd)
 static void drawViews(HWND hwnd)
 {
     if (!ImGui::BeginTabBar("Views")) return;
-    if (ImGui::BeginTabItem("  Resumen  "))
+    if (ImGui::BeginTabItem(L("  Resumen  ").c_str()))
     {
         ImGui::BeginChild("SummaryView", ImVec2(0, 0));
         if (!g_view.loaded)
@@ -1017,14 +1046,14 @@ static void drawViews(HWND hwnd)
         ImGui::EndChild();
         ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem("  Funciones MIPS  "))
+    if (ImGui::BeginTabItem(L("  Funciones MIPS  ").c_str()))
     {
         drawFunctionsTable();
         ImGui::EndTabItem();
     }
     const ImGuiTabItemFlags logFlags = g_showLogTab ? ImGuiTabItemFlags_SetSelected : 0;
     g_showLogTab = false;
-    if (ImGui::BeginTabItem("  Registro técnico  ", nullptr, logFlags))
+    if (ImGui::BeginTabItem(L("  Registro técnico  ").c_str(), nullptr, logFlags))
     {
         drawConsole(hwnd);
         ImGui::EndTabItem();
@@ -1067,6 +1096,7 @@ io.ConfigErrorRecovery = true;
 io.ConfigErrorRecoveryEnableAssert = false;
 io.ConfigErrorRecoveryEnableTooltip = false;
 applyN64Theme();
+loadLanguage(std::filesystem::path(getExeDir()) / "studio_config.ini");
 ImGui_ImplWin32_Init(hwnd);
 ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 if (!loadStudioLogo(g_pd3dDevice, g_logo))
@@ -1125,6 +1155,7 @@ while (!done)
     ImGui::SameLine();
     ImGui::SetCursorPosY(titleTop);
     ImGui::TextDisabled("| MIPS Static Recompiler & Port Builder");
+    drawLanguageSelector(titleTop);
     ImGui::Separator();
     if (drawPipeline(g_view, g_task))
     {

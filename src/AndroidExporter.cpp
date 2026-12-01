@@ -597,9 +597,65 @@ namespace
         return nullptr;
     }
 
+    // osViSetEvent de IDO con cualquier marco de pila (el de Banjo-Tooie y otros usa 0x18): guarda sus tres argumentos
+    // en la pila, llama a dos funciones (desactivar y restaurar interrupciones) y los copia a los campos 0x10 (cola),
+    // 0x14 (mensaje) y 0x2 (cada cuantos retrazos) del contexto de video. Se comprueba de donde sale cada valor
+    bool isViSetEvent(const std::string& body)
+    {
+        if (body.size() > 6000 || body.find("n64_on_os_") != std::string::npos) return false;
+        std::vector<std::string> code;
+        std::set<std::string> seen;
+        for (size_t at = body.find("// 0x"); at != std::string::npos; at = body.find("// 0x", at + 5))
+        {
+            if (!seen.insert(body.substr(at + 3, 10)).second) continue;  // las de los huecos de retardo salen repetidas
+            const size_t end = body.find('\n', at);
+            std::string line;
+            bool space = false;
+            for (size_t i = body.find(':', at) + 2; i < end && i < body.size(); ++i)
+            {
+                if (body[i] == ' ' || body[i] == '\r') { space = true; continue; }
+                if (space) line += ' ';
+                space = false;
+                line += body[i];
+            }
+            code.push_back(line);
+            if (code.size() > 45) return false;
+        }
+        static const std::regex enter(R"(addiu \$sp, \$sp, -0x([0-9A-F]+))"), load(R"((?:lw|lh|lhu) \$(\w+), 0x([0-9A-F]+)\(\$sp\))"),
+            store(R"((sw|sh) \$(\w+), 0x([0-9A-F]+)\(\$(\w+)\))");
+        long frame = -1;
+        int calls = 0;
+        std::map<std::string, long> source;  // registro -> posicion de la pila de la que se cargo
+        bool saved[3] = {}, queue = false, message = false, retraces = false;
+        for (const std::string& line : code)
+        {
+            std::smatch m;
+            if (line.rfind("jal ", 0) == 0) ++calls;
+            if (line.rfind("break", 0) == 0 || line.find("$a3") != std::string::npos) return false;
+            if (frame < 0) { if (std::regex_match(line, m, enter)) frame = std::stol(m[1].str(), nullptr, 16); continue; }
+            if (std::regex_match(line, m, load)) { source[m[1].str()] = std::stol(m[2].str(), nullptr, 16); continue; }
+            if (!std::regex_match(line, m, store)) continue;
+            const std::string value = m[2].str(), base = m[4].str();
+            const long offset = std::stol(m[3].str(), nullptr, 16);
+            if (base == "sp")
+            {
+                for (int i = 0; i < 3; ++i)
+                    if (m[1].str() == "sw" && value == "a" + std::to_string(i) && offset == frame + i * 4) saved[i] = true;
+                continue;
+            }
+            const auto from = source.find(value);
+            if (from == source.end()) continue;
+            if (m[1].str() == "sw" && offset == 0x10 && from->second == frame) queue = true;
+            if (m[1].str() == "sw" && offset == 0x14 && from->second == frame + 4) message = true;
+            if (m[1].str() == "sh" && offset == 0x2 && (from->second == frame + 8 || from->second == frame + 10)) retraces = true;
+        }
+        return calls == 2 && saved[0] && saved[1] && saved[2] && queue && message && retraces;
+    }
+
     // Reconoce por su codigo (libultra compilada con IDO) las dos funciones que registran colas de eventos
     const char* libultraEventHook(const std::string& body)
     {
+        if (isViSetEvent(body)) return "n64_on_os_vi_set_event";
         if (body.size() > 6000 || body.find("addiu       $sp, $sp, -0x28") == std::string::npos ||
             body.find("sw          $a2, 0x30($sp)") == std::string::npos || body.find("$a3") != std::string::npos ||
             body.find("break       7") != std::string::npos || body.find("n64_on_os_") != std::string::npos)
@@ -612,6 +668,37 @@ namespace
         if (has(R"(sw\s+\$t\d, 0x10\(\$t\d\))") && has(R"(sw\s+\$t\d, 0x14\(\$t\d\))") && has(R"(sh\s+\$t\d, 0x2\(\$t\d\))"))
             return "n64_on_os_vi_set_event";
         return nullptr;
+    }
+
+    // `static_N_XXXXXXXX`: destino de un `jal` sin funcion propia en el mapa de simbolos. Se recorre su codigo
+    // alcanzable: 1 = codigo corriente del juego (se puede interpretar), 2 = rutina de hardware (coprocesador del
+    // sistema, cache, registros de perifericos o del nucleo; se deja vacia), 0 = no parece una funcion
+    int classifyStatic(const std::vector<uint8_t>& rom, size_t start)
+    {
+        auto word = [&rom](size_t at) -> uint32_t {
+            if (at + 4 > rom.size()) return 0;
+            return (static_cast<uint32_t>(rom[at]) << 24) | (static_cast<uint32_t>(rom[at + 1]) << 16) |
+                   (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
+        };
+        auto isHardware = [](uint32_t insn) {
+            const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u, rd = (insn >> 11) & 31u, high = insn & 0xFFFFu;
+            if (op == 16u || op == 47u) return true;                                                          // COP0, cache
+            if (op == 15u && ((high >= 0xA300u && high <= 0xA8FFu) || (high >= 0xBF00u && high <= 0xBFFFu))) return true;  // MMIO
+            if (op == 2u || op == 3u || op == 17u) return false;
+            return rs == 26u || rs == 27u || rt == 26u || rt == 27u || (op == 0u && (rd == 26u || rd == 27u));  // $k0, $k1
+        };
+        bool hardware = false;
+        for (uint32_t i = 0, farthest = 0; i < 0x800u && start + i * 4ull + 8 <= rom.size(); ++i)
+        {
+            const uint32_t insn = word(start + i * 4ull), op = insn >> 26, rs = (insn >> 21) & 31u;
+            hardware = hardware || isHardware(insn);
+            const bool branch = op == 1u || (op >= 4u && op <= 7u) || (op >= 20u && op <= 23u) || (op == 17u && rs == 8u);
+            const int32_t offset = static_cast<int16_t>(insn & 0xFFFFu);
+            if (branch && offset > 0) farthest = (std::max)(farthest, i + 1u + static_cast<uint32_t>(offset));
+            if ((op == 2u || (op == 0u && (insn & 63u) == 8u)) && farthest <= i + 1u)
+                return hardware || isHardware(word(start + (i + 1u) * 4ull)) ? 2 : 1;
+        }
+        return 0;
     }
 
     std::string sanitizeIdentifier(const std::string& input)
@@ -839,8 +926,19 @@ namespace
         std::string content = ss.str();
         in.close();
 
-        std::string safeLabel = title;
-        std::replace(safeLabel.begin(), safeLabel.end(), '"', '\'');
+        // El titulo viene de la cabecera de la ROM y va a un atributo XML: sin escapar, un "&" (Command&Conquer)
+        // rompe el manifiesto. Fuera tambien los bytes no ASCII (Shift-JIS) y un "@" o "?" inicial, que aapt toma
+        // por una referencia a un recurso
+        std::string safeLabel;
+        for (const char c : title)
+        {
+            if (c < 0x20 || c > 0x7E || (safeLabel.empty() && (c == '@' || c == '?' || c == ' '))) continue;
+            if (c == '&') safeLabel += "&amp;";
+            else if (c == '<') safeLabel += "&lt;";
+            else if (c == '>') safeLabel += "&gt;";
+            else safeLabel += c == '"' ? '\'' : c;
+        }
+        if (safeLabel.empty()) safeLabel = "N64 Port";
 
         size_t labelPos = content.find("android:label=\"");
         if (labelPos != std::string::npos)
@@ -1030,7 +1128,8 @@ const std::string& recompOutputDir,
 const std::string& androidOutDir,
 const RomHeader& header,
 std::vector<std::string>& logs,
-TaskProgress* task)
+TaskProgress* task,
+ExportCoverage* coverage)
 {
 logs.clear();
     // Punto de control entre pasos: informa del siguiente o abandona si se ha cancelado
@@ -1504,6 +1603,8 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         const std::vector<uint8_t> romBytes((std::istreambuf_iterator<char>(romIn)), std::istreambuf_iterator<char>());
         const std::map<std::string, FunctionSignature> stubSignatures = readSignatures(
             std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes);
+        ExportCoverage cover;
+        cover.translated = definedFuncs.size();
         // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones de hardware reconocidas y las entradas de tablas
         // de overlays como las de Banjo-Tooie (`syscall`, o el `j` ya escrito encima), que atiende el interprete
         auto stubBody = [&](const std::string& fname) -> std::string {
@@ -1515,11 +1616,13 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
             {
                 char call[64];
                 std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8su); }", fname.c_str() + 5);
+                ++cover.interpreted;
                 return call;
             }
             if (const char* hook = hardwareHookFor(fname, romSections, romBytes, osBlocks))
             {
                 logs.push_back("Hardware HLE: " + fname + " -> " + hook);
+                ++cover.runtime;
                 return std::string("{ ") + hook + "(rdram, ctx); }";
             }
             // Codigo que el recompilador no supo traducir: se interpreta, salvo las rutinas de hardware (coprocesador
@@ -1529,8 +1632,34 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
             {
                 char call[64];
                 std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8su); }", fname.c_str() + 5);
+                ++cover.interpreted;
                 return call;
             }
+            // Funciones que solo existen como destino de un `jal` (sin entrada en el mapa de simbolos): si son codigo
+            // corriente, al interprete
+            bool hardware = signature != stubSignatures.end() && signature->second.hardware;
+            const bool isStatic = fname.rfind("static_", 0) == 0 && fname.size() >= 17;
+            if (isStatic || (signature == stubSignatures.end() && fname.rfind("func_", 0) == 0 && fname.size() == 13))
+            {
+                const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + (isStatic ? fname.size() - 8 : 5), nullptr, 16));
+                // La seccion de un `static_N_` es la N; la de las demas, la que contiene la direccion
+                size_t index = isStatic ? std::strtoul(fname.c_str() + 7, nullptr, 10) : 0;
+                while (!isStatic && index < romSections.size() && !(vram >= romSections[index].vram && vram - romSections[index].vram < romSections[index].size)) ++index;
+                if (index < romSections.size() && vram >= romSections[index].vram && vram - romSections[index].vram < romSections[index].size)
+                {
+                    const int kind = classifyStatic(romBytes, static_cast<size_t>(romSections[index].rom) + (vram - romSections[index].vram));
+                    if (kind == 1)
+                    {
+                        char call[64];
+                        std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8Xu); }", vram);
+                        ++cover.interpreted;
+                        return call;
+                    }
+                    hardware = kind == 2;
+                }
+            }
+            if (hardware) ++cover.hardware;
+            else ++cover.empty;
             return "{ (void)rdram; ctx->r2 = 0; }";
         };
 
@@ -1559,6 +1688,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                             if (definedFuncs.find(low) != definedFuncs.end()) {
                                 stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { " << low << "(rdram, ctx); }\n";
                                 stubCount++;
+                                ++cover.runtime;
                                 continue;
                             }
                         }
@@ -1592,6 +1722,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                             if (definedFuncs.find(low) != definedFuncs.end()) {
                                 stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) { " << low << "(rdram, ctx); }\n";
                                 stubCount++;
+                                ++cover.runtime;
                                 continue;
                             }
                         }
@@ -1602,6 +1733,16 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
             }
 
             logs.push_back("Stubs generados para funciones omitidas: " + std::to_string(stubCount));
+            {
+                const size_t total = cover.total();
+                char line[320];
+                std::snprintf(line, sizeof(line), "Cobertura de funciones: %zu de %zu (%.2f %%): %zu en C, %zu en el runtime, %zu interpretadas, "
+                              "%zu de hardware sin efecto en Android; %zu sin cubrir", total - cover.empty, total,
+                              total ? 100.0 * static_cast<double>(total - cover.empty) / static_cast<double>(total) : 0.0,
+                              cover.translated, cover.runtime, cover.interpreted, cover.hardware, cover.empty);
+                logs.push_back(line);
+                if (coverage) *coverage = cover;
+            }
     // Generar tabla de despacho de funciones por VRAM (func_table.c)
     if (!next("Generando la tabla de funciones", 0.86f, 0.94f)) return false;
     {
