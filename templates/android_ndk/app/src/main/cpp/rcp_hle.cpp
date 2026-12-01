@@ -119,6 +119,35 @@ static std::vector<GlVertex> g_submittedTris;
 static std::vector<DrawBatch> g_submittedBatches;
 static uint32_t g_submitSeq = 0;
 static std::atomic<uint32_t> g_drawCalls{ 0 };
+// Cuadro sobre un fondo que esta en la RDRAM (Resident Evil 2): el juego copia su escenario prerenderizado al
+// framebuffer con un G_BG_COPY de otro ancho (una copia lineal, que se hace en memoria) y dibuja encima en las
+// tareas siguientes. Esas tareas se juntan y el cuadro se presenta cuando el VI pasa a mostrar ese framebuffer.
+// Hay uno por framebuffer: el juego prepara el fondo del cuadro siguiente mientras aun dibuja el actual.
+// En esos juegos, una tarea que solo borra la pantalla tambien empieza un cuadro (sin fondo): la pantalla de estado de
+// Resident Evil 2 son varias tareas y acaba borrando un bufer que no se muestra; presentando cada una salia lisa
+struct MemoryFrame { uint32_t image = 0, pixels = 0, order = 0, tasks = 0; bool pending = false; std::vector<GlVertex> verts; std::vector<DrawBatch> batches; };
+static MemoryFrame g_memFrames[3];  // protegidos por g_parseMutex
+// Hay alguno sin presentar. El VI se escribe en cada retrazo: sin esto esperaria a la tarea que se esta dibujando
+static std::atomic<bool> g_memPending{ false };
+static bool g_memBackgrounds = false;  // el juego ha usado alguna vez un fondo en la RDRAM
+
+// Empieza el cuadro pendiente de `image`: en su hueco, en uno libre o en el mas antiguo. `pixels` = 0: sin fondo
+static MemoryFrame* claimMemoryFrame(uint32_t image, uint32_t pixels) {
+    MemoryFrame* slot = nullptr;
+    for (MemoryFrame& m : g_memFrames) if (m.image == image) slot = &m;
+    if (!slot)
+        for (MemoryFrame& m : g_memFrames)
+            if (!slot || (slot->pending && (!m.pending || m.order < slot->order))) slot = &m;
+    static uint32_t s_order = 0;
+    slot->image = image; slot->pixels = pixels; slot->order = ++s_order; slot->tasks = 0; slot->pending = true;
+    slot->verts.clear(); slot->batches.clear();
+    g_memPending = true;
+    return slot;
+}
+static uint32_t g_drawImage = 0;   // imagen de color de la ultima primitiva de la tarea
+// El RDP conserva la imagen de color entre tareas: una lista que no la fija sigue dibujando en la anterior
+static uint32_t g_lastColorImg = 0;
+static int g_memTexture = 0;       // ranura (indice + 1) del fondo en g_textures, fuera de la cache
 static GLuint g_rcpProg = 0, g_rcpVao = 0, g_rcpVbo = 0;
 // Contadores de rendimiento; rcp_hle_take_perf los lee y los pone a cero
 static std::atomic<uint32_t> g_perfTasks{ 0 }, g_perfRenders{ 0 }, g_perfGlDraws{ 0 };
@@ -591,6 +620,7 @@ static float shiftScale(int s) { return s == 0 ? 1.f : (s <= 10 ? 1.f / (float)(
 
 static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n) {
     st.scissor = g_scissor;
+    g_drawImage = g_colorImg ? g_colorImg : g_lastColorImg;
     if (f.batches.empty() || !(f.batches.back().st == st))
         f.batches.push_back({ (GLint)f.verts.size(), 0, st });
     f.verts.insert(f.verts.end(), v, v + n);
@@ -721,6 +751,10 @@ static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool co
                 *reinterpret_cast<uint16_t*>(ram + (b ^ 2u)) = *reinterpret_cast<const uint16_t*>(ram + (a ^ 2u));
             }
         }
+        if (frameX == 0.f && frameY == 0.f && columns > 0 && (uint32_t)columns * (uint32_t)frameH >= 64000u) {  // un fondo entero
+            claimMemoryFrame(g_colorImg, (uint32_t)columns * (uint32_t)frameH);
+            g_memBackgrounds = true;
+        }
         return;
     }
     const int rows = (int)((fmt == 2 ? 2048u : 4096u) / stride);
@@ -785,6 +819,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     trimTextureCache();
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_stats = {};
+    g_drawImage = 0;
     g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
     FrameBuild frame; frame.verts.reserve(8192);
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
@@ -891,6 +926,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             g_colorImg = resolveAddr(w1);
             const uint32_t width = (w0 & 0xFFFu) + 1u;
             g_colorWidth = width;
+            if (g_colorImg != g_lastDepthImg) g_lastColorImg = g_colorImg;
             if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) { g_screenW = (float)width; g_screenH = g_screenW * 0.75f; }
         }
         else if (op == 0xFEu) g_lastDepthImg = g_depthImg = resolveAddr(w1);  // G_SETZIMG
@@ -905,7 +941,19 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             pushRect(frame, st, x0, y0, x1, y1, [&](float x, float y) { return screenVertex(x, y, r, g, b, 0.f, 0.f); });
         }
     }
-    if (!frame.verts.empty()) {
+    MemoryFrame* over = nullptr;  // la tarea dibuja sobre un fondo de la RDRAM que aun no se ha presentado
+    for (MemoryFrame& m : g_memFrames) if (m.pending && m.image == g_drawImage && m.verts.size() < 200000u) over = &m;
+    if (over && over->pixels == 0u && ++over->tasks > 8u) { over->pending = false; over = nullptr; }  // el VI no lo muestra
+    if (!over && g_memBackgrounds && frame.verts.size() == 6u) {  // una tarea que solo borra la pantalla entera
+        float left = 1.f, right = -1.f, bottom = 1.f, top = -1.f;
+        for (const GlVertex& v : frame.verts) { left = std::min(left, v.x); right = std::max(right, v.x); bottom = std::min(bottom, v.y); top = std::max(top, v.y); }
+        if (left < -0.97f && right > 0.97f && bottom < -0.97f && top > 0.97f) over = claimMemoryFrame(g_drawImage, 0u);
+    }
+    if (!frame.verts.empty() && over) {
+        for (DrawBatch b : frame.batches) { b.first += (GLint)over->verts.size(); over->batches.push_back(b); }
+        over->verts.insert(over->verts.end(), frame.verts.begin(), frame.verts.end());
+    }
+    else if (!frame.verts.empty()) {
         size_t nTris = frame.verts.size() / 3, nBatches = frame.batches.size();
         {
             std::lock_guard<std::mutex> lk(g_triMutex);
@@ -919,6 +967,55 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                      dc, f2 ? "F3DEX2" : ex ? "F3DEX" : "Fast3D", rawDl, nTris, nBatches, g_stats.vtx, g_stats.litVtx, g_stats.mtx,
                      g_stats.zbTris, g_stats.cullTris, g_stats.texTris, g_stats.rects, g_stats.zClears, g_texCache.size(), newMax ? " [max]" : "");
     }
+}
+
+// El VI empieza a leer de `origin`: si es el framebuffer con el cuadro pendiente, se entrega con el fondo debajo
+extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
+    if (!g_memPending.load()) return;
+    std::lock_guard<std::mutex> parseLock(g_parseMutex);
+    MemoryFrame* shown = nullptr;
+    for (MemoryFrame& m : g_memFrames) if (m.pending && origin >= m.image && origin - m.image < 0x1000u) shown = &m;
+    if (!rdram || !shown) return;
+    shown->pending = false;
+    g_memPending = g_memFrames[0].pending || g_memFrames[1].pending || g_memFrames[2].pending;
+    if (shown->pixels == 0u) {  // sin fondo en la RDRAM: el borrado y lo dibujado despues
+        if (shown->batches.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(g_triMutex);
+            g_submittedTris = std::move(shown->verts); g_submittedBatches = std::move(shown->batches); ++g_submitSeq;
+        }
+        shown->verts.clear(); shown->batches.clear();
+        g_frameCv.notify_one();
+        ++g_drawCalls;
+        return;
+    }
+    const uint32_t width = g_screenWidth.load();
+    const uint32_t height = width ? std::min(shown->pixels / width, 480u) : 0u;
+    if (width < 160u || width > 640u || height < 100u || shown->image + (uint64_t)width * height * 2u > 0x00800000u) return;
+    TexImage img{ (int)width, (int)height, 2, 2, 1, std::vector<uint32_t>((size_t)width * height), 0, ++g_texVersion, g_parseFrame };
+    for (uint32_t at = 0; at < width * height; ++at) {
+        const uint16_t texel = *reinterpret_cast<const uint16_t*>(rdram + ((shown->image + at * 2u) ^ 2u));
+        img.rgba[at] = from5551(texel) | 0xFF000000u;  // el bit de cobertura no es transparencia
+    }
+    std::vector<GlVertex> verts;
+    const GlVertex q00{ -1.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f }, q10{ 1.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 0.f, 1.f, 0.f };
+    const GlVertex q01{ -1.f, -1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 0.f, 1.f, 0.f, 1.f }, q11{ 1.f, -1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f };
+    verts = { q00, q10, q01, q10, q11, q01 };
+    DrawState st{};
+    st.cycle = 2; st.scissor = SCISSOR_FULL;
+    std::vector<DrawBatch> batches{ { 0, 6, st } };
+    for (DrawBatch b : shown->batches) { b.first += 6; batches.push_back(b); }
+    verts.insert(verts.end(), shown->verts.begin(), shown->verts.end());
+    shown->verts.clear(); shown->batches.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_triMutex);
+        if (!g_memTexture) { g_textures.push_back(std::move(img)); g_memTexture = (int)g_textures.size(); }
+        else g_textures[g_memTexture - 1] = std::move(img);
+        batches.front().st.tex = g_memTexture;
+        g_submittedTris = std::move(verts); g_submittedBatches = std::move(batches); ++g_submitSeq;
+    }
+    g_frameCv.notify_one();
+    ++g_drawCalls;
 }
 
 extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {

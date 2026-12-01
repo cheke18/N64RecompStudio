@@ -283,26 +283,48 @@ static bool needsRspEmulation(uint32_t type) {
     return type >= 3u && type < 8u;
 }
 
+// Coste de la emulacion del RSP, para la linea PERF
+static std::atomic<uint64_t> g_rspNs{ 0 };
+static std::atomic<uint32_t> g_rspTasks{ 0 };
 static void emulateRspTask(uint8_t* rdram) {
     uint8_t dmem[0x1000];
     for (uint32_t at = 0; at < 0x1000u; at += 4) {
         const uint32_t w = rcp_hle_read_dmem(at);
         dmem[at] = (uint8_t)(w >> 24); dmem[at + 1] = (uint8_t)(w >> 16); dmem[at + 2] = (uint8_t)(w >> 8); dmem[at + 3] = (uint8_t)w;
     }
+    const uint64_t started = perfNowNs();
     rsp_lle_run_task(rdram, dmem);
+    g_rspNs += perfNowNs() - started; ++g_rspTasks;
     for (uint32_t at = 0; at < 0x1000u; at += 4)
         rcp_hle_write_dmem(at, ((uint32_t)dmem[at] << 24) | ((uint32_t)dmem[at + 1] << 16) | ((uint32_t)dmem[at + 2] << 8) | dmem[at + 3]);
 }
 
-// Ejecuta la tarea cuya cabecera esta en DMEM (0xFC0) y avisa como las interrupciones SP y DP
-static void runRspTask(uint8_t* rdram) {
+static std::mutex g_rspMutex;  // hay un solo RSP: una tarea cada vez
+
+// Ejecuta la tarea cuya cabecera esta en DMEM (0xFC0) y avisa como las interrupciones SP y DP.
+// `rsp` llega tomado y se suelta al acabar la tarea
+static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
     const uint32_t type = rcp_hle_read_dmem(0xFC0u);
     const uint32_t count = ++g_spTasks;
     // La cabecera se anota antes: un microcodigo emulado usa la DMEM y la sobrescribe
     const uint32_t data = rcp_hle_read_dmem(0xFF0u), bytes = rcp_hle_read_dmem(0xFF4u);
-    if (needsRspEmulation(type)) emulateRspTask(rdram);
+    // En la consola el RSP trabaja a la vez que la CPU. Dibujar o emular un microcodigo lleva varios milisegundos:
+    // con el turno retenido, los demas hilos del juego esperaban (Zelda perdia retrazos de su hilo de audio en las
+    // escenas cargadas y el sonido se cortaba)
+    const bool emulated = needsRspEmulation(type);
+    bool detached = false;
+    if (gsched::isGuest() && (emulated || type == 1u)) {
+        std::unique_lock<std::mutex> lk(g_mqMutex);
+        detached = gsched::detach(lk);
+    }
+    if (emulated) emulateRspTask(rdram);
     else if (type == 1u) rcp_hle_submit_task(rdram, 0x00800000u);   // M_GFXTASK
     else if (type == 2u) audio_hle_run_task(rdram, data, bytes);    // M_AUDTASK
+    rsp.unlock();
+    if (detached) {
+        std::unique_lock<std::mutex> lk(g_mqMutex);
+        gsched::attach(lk);
+    }
     if (count <= 12 || count % 600 == 0) LOGI("Tarea RSP #%u: tipo=%u datos=0x%08X bytes=%u", count, type, data, bytes);
     g_miIntr.fetch_or(0x01u);
     postOsEvent(rdram, OS_EVENT_SP);
@@ -330,10 +352,13 @@ static void runRspTask(uint8_t* rdram) {
 extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t a0 = (uint32_t)ctx->r4;  // r4 llega extendido en signo a 64 bits
     const uint32_t taskVaddr = (a0 >= 0x80000400u && a0 < 0x80800000u) ? a0 : g_loadedSpTaskAddr;
-    if (taskVaddr >= 0x80000400u && taskVaddr + 0x40u < 0x80800000u)
-        for (uint32_t i = 0; i < 0x40u; i += 4u)
-            rcp_hle_write_dmem(0x04000FC0u + i, (uint32_t)n64_mem_read32(rdram, (uint64_t)(taskVaddr + i)));
-    runRspTask(rdram);
+    {
+        std::unique_lock<std::mutex> rsp(g_rspMutex);
+        if (taskVaddr >= 0x80000400u && taskVaddr + 0x40u < 0x80800000u)
+            for (uint32_t i = 0; i < 0x40u; i += 4u)
+                rcp_hle_write_dmem(0x04000FC0u + i, (uint32_t)n64_mem_read32(rdram, (uint64_t)(taskVaddr + i)));
+        runRspTask(rdram, rsp);
+    }
     if (!g_nativeEvents.load()) pulseOsEventQueues(rdram, false);
 }
 
@@ -968,8 +993,12 @@ extern "C" void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx) {  // (OST
     ctx->r2 = 0;
 }
 
-// Interrupcion de la interfaz de audio: llega cuando acaba de sonar cada bufer. Resident Evil 2 genera el siguiente
-// al recibirla (otros juegos preguntan cuanto queda y no registran el aviso)
+// Interrupcion de la interfaz de audio. La consola admite dos buferes (el que suena y uno en espera) e interrumpe
+// cuando uno empieza a sonar, porque ya cabe otro: quien lo genera al recibirla (Resident Evil 2) tiene lo que dura el
+// actual para entregarlo. Avisando al terminar, cada bufer llegaba tarde y el audio se cortaba (otros juegos preguntan
+// cuanto queda y no registran el aviso). Un bufer entregado tarde no corre el calendario: el aviso siguiente se
+// adelanta hasta recuperar el retraso, que mientras tanto absorbe el colchon de salida (con buferes de 9 ms, cada
+// tropiezo se perdia para siempre y faltaba un 9 % de las muestras). Tras una parada larga se empieza de nuevo
 static void scheduleAiInterrupt(uint32_t bytes, uint32_t rate) {
     if (!gsched::active() || !bytes || !rate) return;
     OsEvent event;
@@ -978,8 +1007,9 @@ static void scheduleAiInterrupt(uint32_t bytes, uint32_t rate) {
     {
         std::lock_guard<std::mutex> lk(g_timerMutex);
         static uint64_t s_end = 0;  // en tiempo de juego
-        s_end = std::max(s_end, g_gameTimeNs) + (uint64_t)(bytes / 4u) * 1000000000ull / rate;
-        if (g_timers.size() < 64) g_timers.push_back({ 0, event.mq, event.msg, 0, s_end, 0 });
+        const uint64_t starts = g_gameTimeNs > s_end + 100000000ull ? g_gameTimeNs : s_end;
+        s_end = starts + (uint64_t)(bytes / 4u) * 1000000000ull / rate;
+        if (g_timers.size() < 64) g_timers.push_back({ 0, event.mq, event.msg, 0, starts, 0 });
     }
     g_timerCv.notify_all();
 }
@@ -1271,6 +1301,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
         static uint32_t s_buffer = 0;  // los dos campos entrelazados de un mismo cuadro estan a pocas lineas
         if (origin > s_buffer + 0x1000u || s_buffer > origin + 0x1000u) { s_buffer = origin; ++g_newFrames; }
         g_viOrigin = origin;
+        rcp_hle_vi_origin(g_rdram, origin);
         return;
     }
     if (paddr == 0x04400010u) { g_miIntr.fetch_and(~0x08u); return; }
@@ -1288,7 +1319,10 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
         return;
     }
     if (paddr == 0x04040010u) {
-        if ((val & 0x01u) != 0u) runRspTask(g_rdram);  // SP_CLR_HALT: ejecutar la tarea del RSP
+        if ((val & 0x01u) != 0u) {  // SP_CLR_HALT: ejecutar la tarea del RSP
+            std::unique_lock<std::mutex> rsp(g_rspMutex);
+            runRspTask(g_rdram, rsp);
+        }
         return;
     }
     static uint32_t s_aiDramAddr = 0;
@@ -1992,7 +2026,10 @@ static void logPerf() {
          (unsigned long long)audio.silentFrames, (unsigned long long)audio.droppedFrames, audio.peak, (unsigned long long)audio.clipped,
          audio.rate, audio.deviceRate);
     if (const uint64_t interpreted = n64_interp_take_count()) LOGI("PERF interprete: %.2f M instrucciones/s", interpreted / secs / 1e6);
-    if (const uint64_t emulated = rsp_lle_take_count()) LOGI("PERF RSP emulado: %.2f M instrucciones/s", emulated / secs / 1e6);
+    const uint64_t rspNs = g_rspNs.exchange(0);
+    const uint32_t rspTasks = g_rspTasks.exchange(0);
+    if (const uint64_t emulated = rsp_lle_take_count())
+        LOGI("PERF RSP emulado: %.2f M instrucciones/s, %.0f tareas/s, %.0f ms de CPU por segundo", emulated / secs / 1e6, rspTasks / secs, rspNs / 1e6 / secs);
     std::vector<std::pair<uint64_t, WaitPerf>> waits;
     { std::lock_guard<std::mutex> lk(g_mqMutex); waits.assign(g_waitPerf.begin(), g_waitPerf.end()); g_waitPerf.clear(); }
     std::sort(waits.begin(), waits.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });

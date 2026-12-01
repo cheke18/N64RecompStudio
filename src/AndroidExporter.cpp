@@ -430,11 +430,27 @@ namespace
                 return (static_cast<uint32_t>(rom[at]) << 24) | (static_cast<uint32_t>(rom[at + 1]) << 16) |
                        (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
             };
+            // Solo cuenta el codigo que se puede alcanzar y las instrucciones bien formadas: detras de una funcion puede
+            // haber datos que parezcan de COP0 (Banjo-Tooie: el texto que sigue a su repartidor de overlays lo dejaba
+            // vacio y la introduccion se quedaba parada)
             bool hardware = false;
-            for (uint32_t i = 0; i < words && !hardware; ++i)
+            for (uint32_t i = 0, farthest = 0; i < words && !hardware; ++i)
             {
-                const uint32_t op = word(start + i * 4ull) >> 26;
-                hardware = op == 16u || op == 47u;  // COP0, cache
+                const uint32_t insn = word(start + i * 4ull), op = insn >> 26, rs = (insn >> 21) & 31u, funct = insn & 63u;
+                if (op == 16u)  // mfc0 / mtc0 (y de 64 bits), o tlbr, tlbwi, tlbwr, tlbp y eret
+                    hardware = rs >= 16u ? (insn & 0x01FFFFC0u) == 0 && (funct == 1 || funct == 2 || funct == 6 || funct == 8 || funct == 24)
+                                         : (rs == 0 || rs == 1 || rs == 4 || rs == 5) && (insn & 0x7F8u) == 0;
+                else if (op == 47u) hardware = true;  // cache
+                const bool branch = op == 1u || (op >= 4u && op <= 7u) || (op >= 20u && op <= 23u) || (op == 17u && rs == 8u);
+                const int32_t offset = static_cast<int16_t>(insn & 0xFFFFu);
+                if (branch && offset > 0) farthest = (std::max)(farthest, i + 1u + static_cast<uint32_t>(offset));
+                // Un salto incondicional (j, jr) sin saltos pendientes mas alla: tras su hueco de retardo ya no hay codigo de esta funcion
+                if ((op == 2u || (op == 0u && funct == 8u)) && farthest <= i + 1u)
+                {
+                    const uint32_t delay = word(start + (i + 1u) * 4ull), delayOp = delay >> 26;
+                    hardware = hardware || (i + 1u < words && (delayOp == 47u || (delayOp == 16u && (delay & 0x7F8u) == 0)));
+                    break;
+                }
             }
             out[m[1].str()] = { words, hash, word(start), word(start + 4), hardware };
         }

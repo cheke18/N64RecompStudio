@@ -27,6 +27,10 @@ add_library(n64recomp_port SHARED
     ${RECOMP_SOURCES}
 )
 
+# Los emuladores (RSP y MIPS) y la mezcla de audio se compilan optimizados: con -O1 el emulador del RSP gastaba
+# media CPU en Resident Evil 2 y su audio llegaba tarde
+set_source_files_properties(rsp_lle.cpp mips_interp.cpp audio_hle.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+
 target_compile_options(n64recomp_port PRIVATE
     -Wno-unused-variable
     -Wno-unused-label

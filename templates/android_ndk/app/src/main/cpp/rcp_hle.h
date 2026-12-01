@@ -15,6 +15,8 @@ void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize);
 void rcp_hle_render_gl(int viewportW, int viewportH);
 uint32_t rcp_hle_get_draw_calls(void);
 uint32_t rcp_hle_color_image(void);  // framebuffer en el que dibujo la ultima tarea grafica
+// El VI pasa a mostrar `origin` (direccion fisica): entrega el cuadro armado sobre un fondo de la RDRAM
+void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin);
 // El contexto EGL se va a destruir (llamar desde el hilo de render): los objetos GL se volveran a crear
 void rcp_hle_gl_lost(void);
 // Memoria baja: la siguiente tarea grafica reduce la cache de texturas

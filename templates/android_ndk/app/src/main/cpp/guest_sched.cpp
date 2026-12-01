@@ -48,6 +48,7 @@ Thread* find(uint32_t key) {
 bool ready(const Thread* t) {
     if (t->dead || t->stopped) return false;
     if (t->wait == Wait::None) return true;
+    if (t->wait == Wait::Host) return false;
     if (t->wait == Wait::Sleep) return Clock::now() >= t->wake;
     const uint32_t q = t->queue & 0x007FFFFFu;
     const int32_t valid = word(q + 8u), count = word(q + 16u);
@@ -211,6 +212,23 @@ void sleep(std::unique_lock<std::mutex>& lk, uint32_t ms) {
     self->wake = Clock::now() + std::chrono::milliseconds(ms);
     release(self);
     waitTurn(lk, self);
+}
+
+bool detach(std::unique_lock<std::mutex>&) {
+    Thread* self = t_self;
+    if (!self || g_running != self || t_interruptsOff) return false;
+    self->wait = Wait::Host;
+    release(self);
+    schedule();
+    return true;
+}
+
+void attach(std::unique_lock<std::mutex>& lk) {
+    Thread* self = t_self;
+    if (!self) return;
+    self->wait = Wait::None;  // conserva su antiguedad: vuelve el primero entre los de su prioridad
+    signal();
+    acquire(lk);
 }
 
 void watchdog() {

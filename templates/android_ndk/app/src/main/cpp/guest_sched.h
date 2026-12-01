@@ -14,7 +14,7 @@
 
 namespace gsched {
 
-enum class Wait { None, Recv, Send, Sleep };
+enum class Wait { None, Recv, Send, Sleep, Host };
 
 extern std::atomic<bool> g_preempt;  // hay un hilo mas prioritario esperando el turno
 
@@ -38,6 +38,11 @@ void signal();                                      // cambiaron las colas o las
 void checkpoint(std::unique_lock<std::mutex>& lk);  // entrega el turno si hay uno mas prioritario listo
 void yield(std::unique_lock<std::mutex>& lk);       // osYieldThread
 void sleep(std::unique_lock<std::mutex>& lk, uint32_t ms);  // bucle ocioso
+// Trabajo que en la consola hace otro procesador (el RSP): el hilo actual entrega el turno mientras lo ejecuta
+// y los demas siguen en paralelo; attach lo recupera. detach devuelve false (y no hace falta attach) si no tiene
+// el turno o lo conserva con las interrupciones desactivadas
+bool detach(std::unique_lock<std::mutex>& lk);
+void attach(std::unique_lock<std::mutex>& lk);
 void watchdog();      // quita el turno a quien no lo entrega (bucle sin llamadas) para no bloquear el juego
 void preemptPoint();  // toma el mutex
 void interrupts(bool enabled);  // del hilo actual: desactivadas, conserva el turno
