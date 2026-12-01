@@ -392,7 +392,16 @@ aaudio_data_callback_result_t dataCallback(AAudioStream*, void*, void* audio, in
     if (!s_started && head - tail >= kCushionFrames) s_started = true;
     int32_t i = 0;
     for (; i < frames && s_started && head != tail; ++i) {
-        out[i] = g_ring[tail & (kRingFrames - 1)];
+        const uint32_t a = g_ring[tail & (kRingFrames - 1)];
+        if (step != 1.0 && head - tail >= 2) {  // otra frecuencia: interpolacion lineal entre dos tramas (sin escalones)
+            const uint32_t b = g_ring[(tail + 1) & (kRingFrames - 1)];
+            const int32_t f = (int32_t)(s_phase * 256.0);
+            const int32_t l = (int16_t)(a & 0xFFFF) + ((((int16_t)(b & 0xFFFF)) - (int16_t)(a & 0xFFFF)) * f >> 8);
+            const int32_t r = (int16_t)(a >> 16) + ((((int16_t)(b >> 16)) - (int16_t)(a >> 16)) * f >> 8);
+            out[i] = (uint32_t)(uint16_t)l | ((uint32_t)(uint16_t)r << 16);
+        } else {
+            out[i] = a;
+        }
         s_phase += step;
         while (s_phase >= 1.0 && tail != head) { s_phase -= 1.0; ++tail; }
     }
@@ -431,7 +440,13 @@ void ensureStreamLocked() {
     if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) { g_retryAt = nowMs() + 2000; return; }
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(builder, 2);
+#ifdef N64_QUEST
+    // El convertidor de frecuencia del audioserver de Meta se cae (ubsan mul-overflow en SincResamplerStereo) con
+    // frecuencias raras como 32006 Hz: se pide la nativa del visor y la conversion la hace el callback
+    AAudioStreamBuilder_setSampleRate(builder, 48000);
+#else
     AAudioStreamBuilder_setSampleRate(builder, (int32_t)rate);
+#endif
     AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setDataCallback(builder, dataCallback, nullptr);
     AAudioStreamBuilder_setErrorCallback(builder, errorCallback, nullptr);

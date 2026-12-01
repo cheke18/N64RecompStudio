@@ -121,7 +121,10 @@ Screen screenFromSettings() {
 
 // Donde corta un rayo (en espacio LOCAL) a la pantalla: u, v en 0..1 sobre la textura (v hacia abajo) y distancia
 bool intersectScreen(const Screen& k, Vec3 origin, Vec3 direction, float& u, float& v, float& distance) {
-    {   // al sistema de la pantalla: origen en su ancla y mirando a -z
+    // Pegada a la cabeza el rayo ya llega en el espacio de la vista: la pantalla esta en el origen y mira a -z
+    const bool follow = menu_settings().vrFollow != 0;
+    const float centerY = follow ? 0.f : g_centerY;
+    if (!follow) {  // al sistema de la pantalla: origen en su ancla y mirando a -z
         const float c = std::cos(g_yaw), s = std::sin(g_yaw);
         auto toScreen = [&](Vec3 p) { return Vec3{ p.x * c - p.z * s, p.y, p.x * s + p.z * c }; };
         origin = toScreen(origin - Vec3{ g_anchor.x, 0.f, g_anchor.z });
@@ -138,7 +141,7 @@ bool intersectScreen(const Screen& k, Vec3 origin, Vec3 direction, float& u, flo
         if (t <= 0.f) return false;
         const Vec3 hit = origin + direction * t;
         const float phi = std::atan2(hit.x, -(hit.z - k.centerZ));
-        const float dy = hit.y - g_centerY;
+        const float dy = hit.y - centerY;
         if (std::fabs(phi) > k.angle * 0.5f || std::fabs(dy) > k.height * 0.5f) return false;
         u = 0.5f + phi / k.angle; v = 0.5f - dy / k.height; distance = t;
         return true;
@@ -147,8 +150,8 @@ bool intersectScreen(const Screen& k, Vec3 origin, Vec3 direction, float& u, flo
     const float t = (-k.distance - origin.z) / direction.z;
     if (t <= 0.f) return false;
     const Vec3 hit = origin + direction * t;
-    if (std::fabs(hit.x) > k.width * 0.5f || std::fabs(hit.y - g_centerY) > k.height * 0.5f) return false;
-    u = 0.5f + hit.x / k.width; v = 0.5f - (hit.y - g_centerY) / k.height; distance = t;
+    if (std::fabs(hit.x) > k.width * 0.5f || std::fabs(hit.y - centerY) > k.height * 0.5f) return false;
+    u = 0.5f + hit.x / k.width; v = 0.5f - (hit.y - centerY) / k.height; distance = t;
     return true;
 }
 
@@ -352,10 +355,11 @@ void stickState(int hand, float& x, float& y) {
 }
 
 struct Aim { bool valid = false; Vec3 origin, direction; Quat orientation; };
-Aim locateAim(int hand, XrTime time) {
+Aim locateAim(int hand, XrTime time, XrSpace base = XR_NULL_HANDLE) {
+    if (base == XR_NULL_HANDLE) base = g_local;
     Aim aim;
     XrSpaceLocation location{ XR_TYPE_SPACE_LOCATION };
-    if (g_aimSpace[hand] == XR_NULL_HANDLE || XR_FAILED(xrLocateSpace(g_aimSpace[hand], g_local, time, &location))) return aim;
+    if (g_aimSpace[hand] == XR_NULL_HANDLE || XR_FAILED(xrLocateSpace(g_aimSpace[hand], base, time, &location))) return aim;
     const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
     if ((location.locationFlags & need) != need) return aim;
     aim.valid = true;
@@ -403,11 +407,21 @@ void processInput(XrTime time, bool focused, const Screen& screen) {
     const Aim right = locateAim(1, time);
     g_pointer = {};
     g_pointer.aim = right;
-    if (right.valid) g_pointer.hit = intersectScreen(screen, right.origin, right.direction, g_pointer.u, g_pointer.v, g_pointer.distance);
+    if (menu_settings().vrFollow) {
+        const Aim inView = locateAim(1, time, g_viewSpace);
+        if (inView.valid) g_pointer.hit = intersectScreen(screen, inView.origin, inView.direction, g_pointer.u, g_pointer.v, g_pointer.distance);
+    } else if (right.valid) {
+        g_pointer.hit = intersectScreen(screen, right.origin, right.direction, g_pointer.u, g_pointer.v, g_pointer.distance);
+    }
     const float triggerRight = floatState(g_aTrigger, 1), triggerLeft = floatState(g_aTrigger, 0);
 
     static float s_lastX = -1.f, s_lastY = -1.f;  // ultimo punto sobre la pantalla con el gatillo pulsado
-    if (menu_is_open()) {  // el rayo manda: el gatillo es el clic y B vuelve atras; el juego no recibe nada
+    if (menu_is_open()) {
+        static int s_diag = 0;
+        if (s_diag++ % 72 == 0)
+            QLOGI("puntero: mando=%d origen=(%.2f %.2f %.2f) dir=(%.2f %.2f %.2f) toca=%d u=%.2f v=%.2f gatillo=%.2f ancla=(%.2f %.2f) rumbo=%.0f",
+                  right.valid, right.origin.x, right.origin.y, right.origin.z, right.direction.x, right.direction.y, right.direction.z,
+                  g_pointer.hit, g_pointer.u, g_pointer.v, triggerRight, g_anchor.x, g_anchor.z, g_yaw * 180.f / kPi);  // el rayo manda: el gatillo es el clic y B vuelve atras; el juego no recibe nada
         n64_xr_pad(0, 0, 0);
         g_aiming.active = false;
         const bool down = triggerRight > (s_triggerHeld ? 0.4f : 0.7f);
@@ -477,6 +491,13 @@ void drawScreen(void (*render)(int, int)) {
     glBindVertexArray(g_emptyVao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
+    if (menu_is_open() && g_pointer.hit) {  // cursor dentro de la propia imagen: se ve aunque el rayo no se dibuje
+        const int cx = (int)(g_pointer.u * kScreenW), cy = (int)((1.f - g_pointer.v) * kScreenH);
+        glEnable(GL_SCISSOR_TEST);
+        auto box = [&](int r, float c) { glScissor(cx - r, cy - r, 2 * r + 1, 2 * r + 1); glClearColor(c, c, c, 1.f); glClear(GL_COLOR_BUFFER_BIT); };
+        box(13, 0.f); box(9, 1.f); box(4, 0.f);
+        glDisable(GL_SCISSOR_TEST);
+    }
     release(g_screenSwap);
 }
 
@@ -744,19 +765,30 @@ void quest_frame(void (*render)(int width, int height)) {
     uint32_t layerCount = 0;
 
     if (frame.shouldRender) {
+        const bool follow = menu_settings().vrFollow != 0;
         drawScreen(render);
         XrSwapchainSubImage sub{};
         sub.swapchain = g_screenSwap; sub.imageRect = { { 0, 0 }, { kScreenW, kScreenH } };
         if (screen.curved) {
-            cylinder.space = g_local; cylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH; cylinder.subImage = sub;
-            cylinder.pose.orientation = { 0.f, std::sin(g_yaw * 0.5f), 0.f, std::cos(g_yaw * 0.5f) };
-            cylinder.pose.position = { g_anchor.x + screen.centerZ * std::sin(g_yaw), g_centerY, g_anchor.z + screen.centerZ * std::cos(g_yaw) };
+            cylinder.space = follow ? g_viewSpace : g_local; cylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH; cylinder.subImage = sub;
+            if (follow) {
+                identityPose(cylinder.pose);
+                cylinder.pose.position = { 0.f, 0.f, screen.centerZ };
+            } else {
+                cylinder.pose.orientation = { 0.f, std::sin(g_yaw * 0.5f), 0.f, std::cos(g_yaw * 0.5f) };
+                cylinder.pose.position = { g_anchor.x + screen.centerZ * std::sin(g_yaw), g_centerY, g_anchor.z + screen.centerZ * std::cos(g_yaw) };
+            }
             cylinder.radius = screen.radius; cylinder.centralAngle = screen.angle; cylinder.aspectRatio = kAspect;
             layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&cylinder);
         } else {
-            quad.space = g_local; quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH; quad.subImage = sub;
-            quad.pose.orientation = { 0.f, std::sin(g_yaw * 0.5f), 0.f, std::cos(g_yaw * 0.5f) };
-            quad.pose.position = { g_anchor.x - screen.distance * std::sin(g_yaw), g_centerY, g_anchor.z - screen.distance * std::cos(g_yaw) };
+            quad.space = follow ? g_viewSpace : g_local; quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH; quad.subImage = sub;
+            if (follow) {
+                identityPose(quad.pose);
+                quad.pose.position = { 0.f, 0.f, -screen.distance };
+            } else {
+                quad.pose.orientation = { 0.f, std::sin(g_yaw * 0.5f), 0.f, std::cos(g_yaw * 0.5f) };
+                quad.pose.position = { g_anchor.x - screen.distance * std::sin(g_yaw), g_centerY, g_anchor.z - screen.distance * std::cos(g_yaw) };
+            }
             quad.size = { screen.width, screen.height };
             layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad);
         }
