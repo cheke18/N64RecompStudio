@@ -35,7 +35,6 @@ namespace {
 constexpr float kPi = 3.14159265358979f;
 constexpr int kScreenW = 1440, kScreenH = 1080;  // textura de la pantalla (4:3)
 constexpr float kAspect = 4.f / 3.f;
-constexpr float kScreenCenterY = 0.f;  // altura de la pantalla respecto al origen LOCAL (la vista al empezar)
 
 struct Vec3 { float x = 0, y = 0, z = 0; };
 struct Quat { float x = 0, y = 0, z = 0, w = 1; };
@@ -67,8 +66,14 @@ XrInstance g_instance = XR_NULL_HANDLE;
 XrSystemId g_system = XR_NULL_SYSTEM_ID;
 XrSession g_session = XR_NULL_HANDLE;
 XrSpace g_local = XR_NULL_HANDLE;
+XrSpace g_viewSpace = XR_NULL_HANDLE;
+// Donde esta la pantalla dentro del espacio LOCAL: delante de la cabeza en el ultimo recentrado
+float g_centerY = 0.f, g_yaw = 0.f;
+Vec3 g_anchor;
+bool g_recenter = true;       // recentrar en cuanto haya pose de la cabeza (al empezar, al cambiar el origen del sistema)
+bool g_menuAfterSystem = false, g_seenFocus = false;
 XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
-bool g_active = false, g_running = false, g_haveCylinder = false, g_srgb = false;
+bool g_active = false, g_running = false, g_haveCylinder = false, g_srgb = false, g_perfSettings = false;
 
 XrSwapchain g_screenSwap = XR_NULL_HANDLE;
 std::vector<XrSwapchainImageOpenGLESKHR> g_screenImages;
@@ -116,6 +121,12 @@ Screen screenFromSettings() {
 
 // Donde corta un rayo (en espacio LOCAL) a la pantalla: u, v en 0..1 sobre la textura (v hacia abajo) y distancia
 bool intersectScreen(const Screen& k, Vec3 origin, Vec3 direction, float& u, float& v, float& distance) {
+    {   // al sistema de la pantalla: origen en su ancla y mirando a -z
+        const float c = std::cos(g_yaw), s = std::sin(g_yaw);
+        auto toScreen = [&](Vec3 p) { return Vec3{ p.x * c - p.z * s, p.y, p.x * s + p.z * c }; };
+        origin = toScreen(origin - Vec3{ g_anchor.x, 0.f, g_anchor.z });
+        direction = toScreen(direction);
+    }
     if (k.curved) {
         const float px = origin.x, pz = origin.z - k.centerZ;
         const float a = direction.x * direction.x + direction.z * direction.z;
@@ -127,7 +138,7 @@ bool intersectScreen(const Screen& k, Vec3 origin, Vec3 direction, float& u, flo
         if (t <= 0.f) return false;
         const Vec3 hit = origin + direction * t;
         const float phi = std::atan2(hit.x, -(hit.z - k.centerZ));
-        const float dy = hit.y - kScreenCenterY;
+        const float dy = hit.y - g_centerY;
         if (std::fabs(phi) > k.angle * 0.5f || std::fabs(dy) > k.height * 0.5f) return false;
         u = 0.5f + phi / k.angle; v = 0.5f - dy / k.height; distance = t;
         return true;
@@ -136,8 +147,8 @@ bool intersectScreen(const Screen& k, Vec3 origin, Vec3 direction, float& u, flo
     const float t = (-k.distance - origin.z) / direction.z;
     if (t <= 0.f) return false;
     const Vec3 hit = origin + direction * t;
-    if (std::fabs(hit.x) > k.width * 0.5f || std::fabs(hit.y - kScreenCenterY) > k.height * 0.5f) return false;
-    u = 0.5f + hit.x / k.width; v = 0.5f - (hit.y - kScreenCenterY) / k.height; distance = t;
+    if (std::fabs(hit.x) > k.width * 0.5f || std::fabs(hit.y - g_centerY) > k.height * 0.5f) return false;
+    u = 0.5f + hit.x / k.width; v = 0.5f - (hit.y - g_centerY) / k.height; distance = t;
     return true;
 }
 
@@ -533,7 +544,33 @@ void drawLaser(const XrView& view, const EyeSwap& eye) {
     glDisable(GL_BLEND);
 }
 
+// Pone la pantalla delante de donde mira el espectador. `onlyIfFar`: solo si esta a mas de 20 grados de la mirada
+void recenterScreen(XrTime time, bool onlyIfFar) {
+    XrSpaceLocation location{ XR_TYPE_SPACE_LOCATION };
+    if (g_viewSpace == XR_NULL_HANDLE || XR_FAILED(xrLocateSpace(g_viewSpace, g_local, time, &location))) return;
+    const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if ((location.locationFlags & need) != need) return;
+    const Vec3 head = vec(location.pose.position);
+    const Vec3 forward = rotate(quat(location.pose.orientation), { 0, 0, -1 });
+    float fx = forward.x, fz = forward.z;
+    const float length = std::sqrt(fx * fx + fz * fz);
+    if (length < 0.2f) return;  // mirando casi vertical: el rumbo no esta definido
+    fx /= length; fz /= length;
+    const float yaw = std::atan2(-fx, -fz);  // Ry(yaw) lleva -z hacia la mirada
+    if (onlyIfFar) {
+        float diff = std::fabs(yaw - g_yaw);
+        if (diff > kPi) diff = 2.f * kPi - diff;
+        if (diff < 20.f * kPi / 180.f && !g_recenter) return;
+    }
+    g_yaw = yaw; g_anchor = head; g_centerY = head.y;
+    g_recenter = false;
+    QLOGI("pantalla centrada (rumbo %.0f grados, altura %.2f m)", yaw * 180.f / kPi, head.y);
+}
+
 void handleSessionState(XrSessionState state) {
+    // Tras el boton Quest (menu del sistema) el visor vuelve a FOCUSED: se abre el menu del juego con el rayo
+    if (state == XR_SESSION_STATE_FOCUSED && g_state == XR_SESSION_STATE_VISIBLE && g_seenFocus) { g_menuAfterSystem = true; g_recenter = true; }
+    if (state == XR_SESSION_STATE_FOCUSED) g_seenFocus = true;
     g_state = state;
     QLOGI("sesion: estado %d", (int)state);
     if (state == XR_SESSION_STATE_READY) {
@@ -558,6 +595,7 @@ void pollEvents() {
             handleSessionState(reinterpret_cast<XrEventDataSessionStateChanged*>(&event)->state);
         else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) { g_running = false; if (g_app) ANativeActivity_finish(g_app->activity); }
         else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) QLOGI("mandos: perfil de interaccion cambiado");
+        else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) g_recenter = true;  // el espectador recentro con el boton Quest
     }
 }
 
@@ -592,6 +630,8 @@ bool quest_init(struct android_app* app, EGLDisplay display, EGLConfig config, E
     std::vector<const char*> extensions{ XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME };
     const bool androidCreate = has(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
     if (androidCreate) extensions.push_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+    g_perfSettings = has(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    if (g_perfSettings) extensions.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
     g_haveCylinder = has(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
     if (g_haveCylinder) extensions.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
 
@@ -641,6 +681,17 @@ bool quest_init(struct android_app* app, EGLDisplay display, EGLConfig config, E
     spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     identityPose(spaceInfo.poseInReferenceSpace);
     if (!XR_OK(xrCreateReferenceSpace(g_session, &spaceInfo, &g_local))) return false;
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    if (!XR_OK(xrCreateReferenceSpace(g_session, &spaceInfo, &g_viewSpace))) return false;
+    if (g_perfSettings) {  // el audio y el juego no deben cortarse por el ahorro de energia del visor
+        PFN_xrPerfSettingsSetPerformanceLevelEXT setLevel = nullptr;
+        xrGetInstanceProcAddr(g_instance, "xrPerfSettingsSetPerformanceLevelEXT", reinterpret_cast<PFN_xrVoidFunction*>(&setLevel));
+        if (setLevel) {
+            const XrResult cpu = setLevel(g_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            const XrResult gpu = setLevel(g_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            QLOGI("rendimiento sostenido alto: CPU=%d GPU=%d", (int)cpu, (int)gpu);
+        }
+    }
 
     createGl();
     if (!createSwapchain(kScreenW, kScreenH, g_screenSwap, g_screenImages)) return false;
@@ -672,6 +723,16 @@ void quest_frame(void (*render)(int width, int height)) {
     XrFrameBeginInfo beginInfo{ XR_TYPE_FRAME_BEGIN_INFO };
     if (!XR_OK(xrBeginFrame(g_session, &beginInfo))) return;
 
+    static bool s_wasOpen = false;
+    if (g_state == XR_SESSION_STATE_FOCUSED) {
+        if (g_menuAfterSystem) {  // volver del menu del sistema abre el menu del juego: el rayo funciona sin tocar el juego
+            g_menuAfterSystem = false;
+            if (!menu_is_open()) n64_xr_menu_toggle();
+        }
+        if (g_recenter) recenterScreen(frame.predictedDisplayTime, false);
+        else if (menu_is_open() && !s_wasOpen) recenterScreen(frame.predictedDisplayTime, true);  // el menu aparece donde se mira
+    }
+    s_wasOpen = menu_is_open();
     const Screen screen = screenFromSettings();
     processInput(frame.predictedDisplayTime, g_state == XR_SESSION_STATE_FOCUSED, screen);
 
@@ -688,14 +749,14 @@ void quest_frame(void (*render)(int width, int height)) {
         sub.swapchain = g_screenSwap; sub.imageRect = { { 0, 0 }, { kScreenW, kScreenH } };
         if (screen.curved) {
             cylinder.space = g_local; cylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH; cylinder.subImage = sub;
-            identityPose(cylinder.pose);
-            cylinder.pose.position = { 0.f, kScreenCenterY, screen.centerZ };
+            cylinder.pose.orientation = { 0.f, std::sin(g_yaw * 0.5f), 0.f, std::cos(g_yaw * 0.5f) };
+            cylinder.pose.position = { g_anchor.x + screen.centerZ * std::sin(g_yaw), g_centerY, g_anchor.z + screen.centerZ * std::cos(g_yaw) };
             cylinder.radius = screen.radius; cylinder.centralAngle = screen.angle; cylinder.aspectRatio = kAspect;
             layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&cylinder);
         } else {
             quad.space = g_local; quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH; quad.subImage = sub;
-            identityPose(quad.pose);
-            quad.pose.position = { 0.f, kScreenCenterY, -screen.distance };
+            quad.pose.orientation = { 0.f, std::sin(g_yaw * 0.5f), 0.f, std::cos(g_yaw * 0.5f) };
+            quad.pose.position = { g_anchor.x - screen.distance * std::sin(g_yaw), g_centerY, g_anchor.z - screen.distance * std::cos(g_yaw) };
             quad.size = { screen.width, screen.height };
             layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad);
         }
@@ -743,6 +804,7 @@ void quest_shutdown() {
     for (EyeSwap& eye : g_eye) if (eye.swap != XR_NULL_HANDLE) xrDestroySwapchain(eye.swap);
     if (g_screenSwap != XR_NULL_HANDLE) xrDestroySwapchain(g_screenSwap);
     for (XrSpace s : g_aimSpace) if (s != XR_NULL_HANDLE) xrDestroySpace(s);
+    if (g_viewSpace != XR_NULL_HANDLE) xrDestroySpace(g_viewSpace);
     if (g_local != XR_NULL_HANDLE) xrDestroySpace(g_local);
     if (g_set != XR_NULL_HANDLE) xrDestroyActionSet(g_set);
     destroyGl();
