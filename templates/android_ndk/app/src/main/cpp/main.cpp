@@ -68,6 +68,7 @@ extern "C" uint8_t* n64_rdram_base = g_rdram;  // func_table.c distingue overlay
 static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_addr_buf;
 
 static uint32_t g_entryPoint = 0x80000400u;
+static bool g_entryViaInterp = false;  // el arranque es un trozo de codigo del cartucho sin funcion recompilada: lo ejecuta el interprete
 struct BootCall { uint32_t target; uint32_t a0, a1, a2, a3; };
 static std::vector<BootCall> g_bootCalls;
 static std::vector<uint32_t> g_threadEntries;
@@ -1485,7 +1486,23 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             else if (op == 0x03u) {
                 uint32_t target = (loadAddr & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
                 if (target >= 0x80000400u && target < 0x80800000u && isLeafFunction(target)) continue;
-                if (target >= 0x80000400u && target < 0x80800000u) { g_entryPoint = target; LOGI("BOOTPROC (JAL) = 0x%08X", target); break; }
+                if (target >= 0x80000400u && target < 0x80800000u) {
+                    // Arranque de juegos con el codigo comprimido (Acclaim: ECW, Armorines, Extreme-G...): el trozo inicial copia el
+                    // cartucho, llama a un descompresor y salta con `jr <registro>` al codigo ya descomprimido.
+                    // Esa llamada no es el bootproc: hay que ejecutar el propio trozo (el interprete lo hace con la RDRAM cargada)
+                    bool jumpsAfter = false;
+                    for (size_t k = 1; k <= 40 && 0x1000 + (i + k) * 4 + 4 <= (size_t)size; ++k) {
+                        const uint32_t w = readBE32(buf + 0x1000 + (i + k) * 4), wop = w >> 26, fn = w & 0x3Fu, wrs = (w >> 21) & 0x1Fu;
+                        if (wop == 0x03u || (wop == 0u && fn == 0x09u)) break;
+                        if (wop == 0u && fn == 0x08u && wrs != 31u) { jumpsAfter = true; break; }
+                    }
+                    if (jumpsAfter) {
+                        g_entryViaInterp = true; g_entryPoint = loadAddr;
+                        LOGI("BOOTPROC: el arranque de cartucho (0x%08X) comprime / copia su codigo y salta a el con jr; se interpreta desde 0x%08X", target, loadAddr);
+                        break;
+                    }
+                    g_entryPoint = target; LOGI("BOOTPROC (JAL) = 0x%08X", target); break;
+                }
             } else if (op == 0u && (insn & 0x3Fu) == 0x08u) {
                 uint32_t target = regs.at(rs);
                 if (target >= 0x80000400u && target < 0x80800000u) { g_entryPoint = target; LOGI("BOOTPROC (JR r%u) = 0x%08X", rs, target); break; }
@@ -1590,6 +1607,7 @@ static void cpuThreadMain() {
     ctx.status_reg = 0x0000FF01u;
 
     recomp_func_t* entryFn = get_function((int32_t)g_entryPoint);
+    if (g_entryViaInterp) entryFn = LOOKUP_FUNC(g_entryPoint);  // sin funcion recompilada: el interprete
     g_cpuRunning = true;
     savestate::threadBegin(0, &ctx);
     if (N64_SIGSETJMP() == 0) {

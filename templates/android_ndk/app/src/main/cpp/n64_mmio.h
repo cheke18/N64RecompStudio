@@ -37,18 +37,26 @@ static inline uint32_t n64_vaddr_to_paddr(uint32_t vaddr) {
     return vaddr;
 }
 
+// Entre el final de la RDRAM (8 MiB) y los registros del RCP no hay nada: las lecturas dan 0 y las escrituras se pierden. Los
+// juegos que miden su memoria escribiendo mas alla (Army Men, Acclaim...) no deben ver la RAM repetida y creerla mayor
+static inline int n64_is_unmapped_ram_window(uint32_t p) {
+    return p >= 0x00800000u && p < 0x04000000u;
+}
+
 static inline int n64_is_hw_mmio(uint32_t p) {
     return (p >= 0x04000000u && p < 0x20000000u);
 }
 
 static inline int32_t n64_mem_read32(uint8_t* rdram, uint64_t vaddr) {
     uint32_t p = n64_vaddr_to_paddr((uint32_t)vaddr);
+    if (n64_is_unmapped_ram_window(p)) return 0;
     if (!n64_is_hw_mmio(p)) return *(int32_t*)(rdram + (p & 0x007FFFFFu));
     return (int32_t)n64_mmio_read32(p);
 }
 
 static inline void n64_mem_write32(uint8_t* rdram, uint64_t vaddr, uint32_t val) {
     uint32_t p = n64_vaddr_to_paddr((uint32_t)vaddr);
+    if (n64_is_unmapped_ram_window(p)) return;
     if (!n64_is_hw_mmio(p)) {
         *(uint32_t*)(rdram + (p & 0x007FFFFFu)) = val;
         return;
@@ -58,6 +66,7 @@ static inline void n64_mem_write32(uint8_t* rdram, uint64_t vaddr, uint32_t val)
 
 static inline int16_t n64_mem_read16(uint8_t* rdram, uint64_t vaddr) {
     uint32_t p = n64_vaddr_to_paddr((uint32_t)vaddr);
+    if (n64_is_unmapped_ram_window(p)) return 0;
     if (!n64_is_hw_mmio(p)) return *(int16_t*)(rdram + ((p & 0x007FFFFFu) ^ 2u));
     uint32_t w = n64_mmio_read32(p & ~3u);
     return (int16_t)((p & 2u) ? (w & 0xFFFFu) : (w >> 16));
@@ -65,6 +74,7 @@ static inline int16_t n64_mem_read16(uint8_t* rdram, uint64_t vaddr) {
 
 static inline void n64_mem_write16(uint8_t* rdram, uint64_t vaddr, uint16_t val) {
     uint32_t p = n64_vaddr_to_paddr((uint32_t)vaddr);
+    if (n64_is_unmapped_ram_window(p)) return;
     if (!n64_is_hw_mmio(p)) {
         *(uint16_t*)(rdram + ((p & 0x007FFFFFu) ^ 2u)) = val;
         return;
@@ -78,6 +88,7 @@ static inline void n64_mem_write16(uint8_t* rdram, uint64_t vaddr, uint16_t val)
 
 static inline int8_t n64_mem_read8(uint8_t* rdram, uint64_t vaddr) {
     uint32_t p = n64_vaddr_to_paddr((uint32_t)vaddr);
+    if (n64_is_unmapped_ram_window(p)) return 0;
     if (!n64_is_hw_mmio(p)) return *(int8_t*)(rdram + ((p & 0x007FFFFFu) ^ 3u));
     uint32_t w = n64_mmio_read32(p & ~3u);
     uint32_t shift = (3u - (p & 3u)) * 8u;
@@ -86,6 +97,7 @@ static inline int8_t n64_mem_read8(uint8_t* rdram, uint64_t vaddr) {
 
 static inline void n64_mem_write8(uint8_t* rdram, uint64_t vaddr, uint8_t val) {
     uint32_t p = n64_vaddr_to_paddr((uint32_t)vaddr);
+    if (n64_is_unmapped_ram_window(p)) return;
     if (!n64_is_hw_mmio(p)) {
         *(uint8_t*)(rdram + ((p & 0x007FFFFFu) ^ 3u)) = val;
         return;
