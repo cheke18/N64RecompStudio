@@ -105,6 +105,7 @@ static float g_texScaleS = 1.f, g_texScaleT = 1.f;
 static RspLight g_lights[8];
 static int g_numDirLights = 1;
 static RspLight g_lookat[2] = { { 0, 0, 0, 127, 0, 0 }, { 0, 0, 0, 0, 127, 0 } };  // ejes X e Y de G_TEXTURE_GEN
+static bool g_isRect = false;                            // rastreador para rectangulos 2D con textura (textos/dialogos)
 
 static uint32_t cycleType() { return (g_otherH >> 20) & 3u; }          // 0 = 1, 1 = 2, 2 = copia, 3 = relleno
 static bool linearFilter() { return ((g_otherH >> 12) & 3u) != 0u; }   // G_TF_POINT = 0
@@ -696,8 +697,9 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     if (!(x1 > x0) || !(y1 > y0)) return;
     DrawState st = rdpState();
     // A escala 1:1 la N64 muestra un texel exacto por pixel: a mayor resolucion el filtrado bilineal
-    // mezclaria con los texeles vecinos (lineas bajo las letras), asi que se muestrea sin filtrar
-    const bool linear = linearFilter() && cyc != 2u && !(std::fabs(dsdx) == 1.f && std::fabs(dtdy) == 1.f);
+    // mezclaria con los texeles vecinos (lineas bajo las letras), asi que se muestrea sin filtrar.
+    // Para rectangulos 2D con textura (textos/dialogos), la N64 usa GL_NEAREST siempre, independientemente de G_SETOTHERMODE_H.
+    const bool linear = g_isRect ? false : (linearFilter() && cyc != 2u && !(std::fabs(dsdx) == 1.f && std::fabs(dtdy) == 1.f));
     const TileDesc& t = g_tiles[tile];
     const float ss = shiftScale(t.shifts), ts = shiftScale(t.shiftt);
     if (cyc == 2u || combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
@@ -916,10 +918,12 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xFCu) { g_cc0 = w0 & 0x00FFFFFFu; g_cc1 = w1; g_texDirty = true; }  // G_SETCOMBINE
         else if (op == 0xEFu) { g_otherH = w0 & 0x00FFFFFFu; g_otherL = w1; g_texDirty = true; }  // G_RDPSETOTHERMODE
         else if (op == 0xE4u || op == 0xE5u) {                    // G_TEXRECT / G_TEXRECTFLIP
+            g_isRect = true;                                        // rastreador para rectangulos 2D con textura (textos/dialogos)
             // S,T y DsDx,DtDy llegan en los dos comandos siguientes (G_RDPHALF_*: su codigo cambia segun el microcodigo)
             auto isHalf = [](uint32_t c) { return c == 0xB4u || c == 0xB3u || c == 0xB2u || c == 0xE1u || c == 0xF1u; };
             if (pc + 16 <= 0x00800000u && isHalf(rdBE32(rdram, pc) >> 24) && isHalf(rdBE32(rdram, pc + 8) >> 24)) {
                 texRect(frame, w0, w1, rdBE32(rdram, pc + 4), rdBE32(rdram, pc + 12), op == 0xE5u);
+                g_isRect = false;                                  // reset del rastreador despues de dibujar el rectangulo
                 pc += 16;
             }
         }

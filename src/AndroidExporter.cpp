@@ -1269,7 +1269,14 @@ namespace
             const std::string name = entry.path().filename().string();
             if (name == "CMakeLists.txt") continue;  // el de Android: el de Windows va en la raiz
             fs::rename(entry.path(), out / "src" / name, ec);
-            if (ec) { logs.push_back("ERROR: No se pudo mover " + name + ": " + ec.message()); return false; }
+            if (ec)  // un antivirus o el indexador pueden tener la carpeta abierta: se copia y se borra el original
+            {
+                std::error_code copyEc;
+                fs::copy(entry.path(), out / "src" / name, fs::copy_options::recursive | fs::copy_options::overwrite_existing, copyEc);
+                if (copyEc) { logs.push_back("ERROR: No se pudo mover " + name + ": " + ec.message()); return false; }
+                fs::remove_all(entry.path(), copyEc);
+                ec.clear();
+            }
         }
         fs::rename(assets, out / "assets", ec);
         if (ec) { logs.push_back("ERROR: No se pudo mover assets: " + ec.message()); return false; }

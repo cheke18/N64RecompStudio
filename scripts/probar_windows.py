@@ -145,6 +145,12 @@ def log_summary(folder):
         if m:
             keys = ("cpu", "fallo", "dma", "mmio", "sp", "draws", "ultima_fn", "ultimo_r", "ultimo_w")
             info["firma"] = dict(zip(keys, m.groups()))
+    status2 = [l for l in lines if l.startswith("STATUS2:")]
+    if status2:  # eventos de libultra registrados (osSetEventMesg enganchado): 0 = ninguno
+        m = re.search(r"SP=(0x\w+) SI=(0x\w+) AI=(0x\w+) VI=(0x\w+) PI=(0x\w+) DP=(0x\w+) nativos=(\d)", status2[-1])
+        if m:
+            info["eventos"] = {k: v != "0x00000000" for k, v in zip(("SP", "SI", "AI", "VI", "PI", "DP"), m.groups()[:6])}
+            info["eventos"]["nativos"] = m.group(7) == "1"
     boot = [l for l in lines if l.startswith("BOOTPROC") or l.startswith("ROM ")]
     info["arranque"] = boot[:2]
     info["hilos"] = sum(1 for l in lines if l.startswith("osCreateThread"))
