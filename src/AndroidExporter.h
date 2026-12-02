@@ -62,6 +62,26 @@ bool buildWindowsExe(
 std::string findCmakeExe();
 std::string findVisualStudioCpp();
 
+// ADB: dispositivos conectados e instalacion directa del APK. `state` es lo que informa adb: device (listo),
+// unauthorized (hay que aceptar la depuracion USB en el dispositivo), offline...
+struct AdbDevice
+{
+    std::string serial, state, model;  // model sin guiones bajos: "SM X520", "Quest 2"
+    bool ready() const { return state == "device"; }
+    bool unauthorized() const { return state == "unauthorized"; }
+};
+
+// adb.exe del SDK de Android que usan las plantillas (platform-tools), ANDROID_HOME o el PATH; vacio si no hay
+std::string findAdbExe(const std::string& appDir);
+// `adb devices -l`; false (con `error`) si adb falta o no responde
+bool listAdbDevices(const std::string& adb, std::vector<AdbDevice>& devices, std::string& error);
+// com.n64recomp.<id> (+ .quest en el destino Quest): el paquete que genera el exportador
+std::string androidPackageName(const std::string& gameId, ExportTarget target);
+// adb -s <serial> install -r <apk>; cancelable
+bool adbInstallApk(const std::string& adb, const std::string& serial, const std::string& apk, std::vector<std::string>& logs, TaskProgress* task = nullptr);
+// adb shell monkey -p <paquete> -c android.intent.category.LAUNCHER 1
+bool adbLaunchApp(const std::string& adb, const std::string& serial, const std::string& package, std::vector<std::string>& logs);
+
 // Compila el APK de release del proyecto Android dentro de androidProjectDir
 // ejecutando `cmd.exe /c gradlew.bat assembleRelease` con captura de salida.
 // Primero escribe keystore.properties con las credenciales de firma. Devuelve

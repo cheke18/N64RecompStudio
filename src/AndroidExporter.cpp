@@ -2469,3 +2469,103 @@ bool buildWindowsExe(const std::string& projectDirArg, const std::string& outDir
     logs.push_back("Juego para Windows listo: " + (fs::path(outDir) / (id + ".exe")).string());
     return true;
 }
+
+// ---- ADB: dispositivos e instalacion directa -----------------------------------------------------------
+std::string findAdbExe(const std::string& appDir)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    // La misma ruta del SDK que usan los proyectos exportados (templates/android_ndk/local.properties)
+    std::ifstream in(fs::path(appDir) / "templates" / "android_ndk" / "local.properties");
+    std::string line;
+    while (std::getline(in, line))
+    {
+        if (line.rfind("sdk.dir", 0) != 0) continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string value;
+        for (size_t i = eq + 1; i < line.size(); ++i)
+        {
+            if (line[i] == '\\' && i + 1 < line.size()) ++i;  // \\ y \: de Android Studio
+            value += line[i];
+        }
+        while (!value.empty() && (value.back() == ' ' || value.back() == '\r')) value.pop_back();
+        const fs::path adb = fs::path(value) / "platform-tools" / "adb.exe";
+        if (fs::exists(adb, ec)) return adb.string();
+    }
+    for (const char* variable : { "ANDROID_HOME", "ANDROID_SDK_ROOT" })
+        if (const char* value = std::getenv(variable))
+        {
+            const fs::path adb = fs::path(value) / "platform-tools" / "adb.exe";
+            if (fs::exists(adb, ec)) return adb.string();
+        }
+    char found[MAX_PATH] = {};
+    if (SearchPathA(nullptr, "adb.exe", nullptr, MAX_PATH, found, nullptr)) return found;
+    return {};
+}
+
+bool listAdbDevices(const std::string& adb, std::vector<AdbDevice>& devices, std::string& error)
+{
+    devices.clear();
+    error.clear();
+    if (adb.empty()) { error = "No se encuentra adb.exe"; return false; }
+    const std::string text = captureOutput("\"" + adb + "\" devices -l");
+    if (text.find("List of devices attached") == std::string::npos) { error = "adb no respondio"; return false; }
+    std::istringstream lines(text);
+    std::string line;
+    bool body = false;
+    while (std::getline(lines, line))
+    {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!body) { body = line.find("List of devices attached") != std::string::npos; continue; }
+        if (line.empty() || line[0] == '*') continue;  // "* daemon started successfully"
+        std::istringstream words(line);
+        AdbDevice device;
+        words >> device.serial >> device.state;
+        std::string token, product;
+        while (words >> token)
+        {
+            if (token.rfind("model:", 0) == 0) device.model = token.substr(6);
+            else if (token.rfind("product:", 0) == 0) product = token.substr(8);
+        }
+        if (device.model.empty()) device.model = product;
+        std::replace(device.model.begin(), device.model.end(), '_', ' ');
+        if (device.model.empty()) device.model = device.serial;
+        if (!device.serial.empty() && !device.state.empty()) devices.push_back(device);
+    }
+    return true;
+}
+
+std::string androidPackageName(const std::string& gameId, ExportTarget target)
+{
+    return "com.n64recomp." + sanitizeIdentifier(gameId) + (target == ExportTarget::Quest ? ".quest" : "");
+}
+
+bool adbInstallApk(const std::string& adb, const std::string& serial, const std::string& apk, std::vector<std::string>& logs, TaskProgress* task)
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(apk, ec)) { logs.push_back("ERROR: No existe el APK: " + apk); return false; }
+    logs.push_back("Instalando " + apk + " en " + serial);
+    bool success = false;
+    const int code = runLogged("\"" + adb + "\" -s " + serial + " install -r \"" + apk + "\"", std::filesystem::path(apk).parent_path().string(), task,
+                               [&](const std::string& line) {
+                                   logs.push_back(line);
+                                   if (line.find("Success") != std::string::npos) success = true;
+                               });
+    if (code == -2) { logs.push_back("Instalacion cancelada."); return false; }
+    if (code != 0 || !success) { logs.push_back("ERROR: adb no pudo instalar el APK (codigo " + std::to_string(code) + ")."); return false; }
+    return true;
+}
+
+bool adbLaunchApp(const std::string& adb, const std::string& serial, const std::string& package, std::vector<std::string>& logs)
+{
+    logs.push_back("Abriendo " + package + " en " + serial);
+    const std::string output = captureOutput("\"" + adb + "\" -s " + serial + " shell monkey -p " + package + " -c android.intent.category.LAUNCHER 1");
+    logs.push_back(output);
+    if (output.find("Events injected: 1") == std::string::npos)
+    {
+        logs.push_back("ERROR: No se pudo abrir la app: " + package);
+        return false;
+    }
+    return true;
+}

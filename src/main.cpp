@@ -841,6 +841,69 @@ static void startBuildApk()
     });
 }
 
+// ---- Dispositivos ADB e instalacion directa -----------------------------------------------------
+static std::vector<AdbDevice> g_adbDevices;
+static std::string g_adbSelected;  // serial del dispositivo elegido
+static std::string g_adbProblem;   // por que no hay lista (adb.exe ausente, adb no responde...)
+static TaskRunner g_adbTask;
+static std::chrono::steady_clock::time_point g_adbLastRefresh{};
+static bool g_adbFirstRefresh = true;
+
+static const AdbDevice* selectedAdbDevice()
+{
+    for (const AdbDevice& d : g_adbDevices) if (d.serial == g_adbSelected) return &d;
+    return nullptr;
+}
+
+static void startAdbRefresh()
+{
+    const std::string appDir = getExeDir();
+    g_adbLastRefresh = std::chrono::steady_clock::now();
+    g_adbTask.start("Buscando dispositivos ADB", [appDir](TaskProgress&) -> TaskRunner::Done {
+        auto devices = std::make_shared<std::vector<AdbDevice>>();
+        std::string error;
+        const std::string adb = findAdbExe(appDir);
+        const bool ok = !adb.empty() && listAdbDevices(adb, *devices, error);
+        if (adb.empty()) error = "No se encuentra adb.exe";
+        return [devices, error, ok]() {
+            g_adbProblem = ok ? std::string() : error;
+            if (!ok) { g_adbDevices.clear(); g_adbSelected.clear(); return; }
+            g_adbDevices = *devices;
+            if (selectedAdbDevice()) return;  // se conserva el elegido mientras siga conectado
+            g_adbSelected.clear();
+            for (const AdbDevice& d : g_adbDevices) if (d.ready()) { g_adbSelected = d.serial; break; }
+            if (g_adbSelected.empty() && !g_adbDevices.empty()) g_adbSelected = g_adbDevices.front().serial;
+        };
+    }, [](const std::string& reason) { g_adbProblem = reason; });
+}
+
+// Instala el APK compilado en el dispositivo elegido y, si `launch`, abre el juego
+static void startAdbInstall(bool launch)
+{
+    const AdbDevice* device = selectedAdbDevice();
+    if (!device || !device->ready() || g_view.apkPath.empty()) return;
+    const std::string appDir = getExeDir(), serial = device->serial, model = device->model, apk = g_view.apkPath;
+    const std::string package = androidPackageName(g_view.header.gameId, g_exportedTarget);
+    startLogSection(LogCategory::BuildApk, "INSTALACION EN DISPOSITIVO (ADB)");
+    g_adbTask.start(launch ? "Instalando y abriendo el juego" : "Instalando el APK", [=](TaskProgress& progress) -> TaskRunner::Done {
+        auto logs = std::make_shared<StringList>();
+        const std::string adb = findAdbExe(appDir);
+        const bool installed = !adb.empty() && adbInstallApk(adb, serial, apk, *logs, &progress);
+        const bool opened = installed && launch && adbLaunchApp(adb, serial, package, *logs);
+        const bool cancelled = !installed && progress.cancelled();
+        return [=]() {
+            appendLogsBatch(*logs, LogCategory::BuildApk);
+            const std::string where = model + " (" + serial + ")";
+            if (!installed)
+                setNotice(Notice::Error, cancelled ? "Instalación cancelada" : "No se pudo instalar el APK", where + ". " + firstError(*logs));
+            else if (launch && !opened)
+                setNotice(Notice::Warning, "APK instalado, pero no se pudo abrir", where + ". " + firstError(*logs));
+            else
+                setNotice(Notice::Success, launch ? "APK instalado y abierto" : "APK instalado", where);
+        };
+    }, [](const std::string& reason) { setNotice(Notice::Error, "Error de ADB", reason); });
+}
+
 static void startToolCheck()
 {
     const std::filesystem::path appDir = getExeDir();
@@ -929,6 +992,50 @@ static void drawActionsPanel(HWND hwnd)
     ImGui::BeginDisabled(g_androidProjectDir.empty());
     if (colorButton(N64Button::Red, (g_target == ExportTarget::Windows ? L("5. Compilar EXE (MSVC)") : L("5. Compilar APK")).c_str(), 34)) startBuildApk();
     ImGui::EndDisabled();
+
+    if (g_target != ExportTarget::Windows)
+    {   // instalar en un telefono, tablet o visor Quest conectado por USB / Wi-Fi
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", T("Dispositivo ADB:"));
+        ImGui::SameLine();
+        const bool busy = g_adbTask.busy();
+        ImGui::BeginDisabled(busy);
+        pushN64Button(N64Button::Blue);
+        const bool refresh = ImGui::Button(L("Refrescar").c_str());
+        ImGui::PopStyleColor(3);
+        ImGui::EndDisabled();
+        if (refresh) startAdbRefresh();
+        auto label = [](const AdbDevice& d) {
+            std::string text = d.model + "  ·  " + d.serial;
+            if (d.unauthorized()) text += std::string("  ") + T("(acepta la depuración USB en el dispositivo)");
+            else if (!d.ready()) text += "  (" + d.state + ")";
+            return text;
+        };
+        const AdbDevice* current = selectedAdbDevice();
+        const std::string preview = current ? label(*current) : std::string(T(g_adbProblem.empty() ? "Sin dispositivos conectados" : g_adbProblem.c_str()));
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##adb", preview.c_str()))
+        {
+            for (const AdbDevice& d : g_adbDevices)
+                if (ImGui::Selectable((label(d) + "##" + d.serial).c_str(), d.serial == g_adbSelected)) g_adbSelected = d.serial;
+            ImGui::EndCombo();
+        }
+        if (current && current->unauthorized())
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "%s", T("Acepta el aviso de depuración USB en la pantalla del dispositivo y pulsa Refrescar."));
+        std::error_code ec;
+        const bool hasApk = g_exportedTarget == g_target && g_view.apkPath.size() > 4 &&
+                            g_view.apkPath.compare(g_view.apkPath.size() - 4, 4, ".apk") == 0 && std::filesystem::exists(g_view.apkPath, ec);
+        const bool canInstall = hasApk && current && current->ready() && !busy;
+        ImGui::BeginDisabled(!canInstall);
+        if (colorButton(N64Button::Green, L("Instalar APK").c_str(), 30)) startAdbInstall(false);
+        if (colorButton(N64Button::Green, L("Instalar y Abrir").c_str(), 30)) startAdbInstall(true);
+        ImGui::EndDisabled();
+        if (busy) ImGui::TextDisabled("%s  (%d s)", T(g_adbTask.title()), g_adbTask.seconds());
+        else if (!hasApk) ImGui::TextDisabled("%s", T("Compila el APK para poder instalarlo."));
+    }
 
     ImGui::Spacing();
     if (g_target != ExportTarget::Windows && ImGui::CollapsingHeader(L("Firma del APK (opcional)").c_str()))
@@ -1188,6 +1295,13 @@ while (!done)
     // Fuera del fotograma: las continuaciones pueden sustituir la textura del logo del juego
     g_task.poll();
     g_toolTask.poll();
+    g_adbTask.poll();
+    if (g_target != ExportTarget::Windows && !g_adbTask.busy() &&
+        (g_adbFirstRefresh || std::chrono::steady_clock::now() - g_adbLastRefresh > std::chrono::seconds(5)))
+    {
+        g_adbFirstRefresh = false;
+        startAdbRefresh();  // detecta al conectar o desconectar sin pulsar nada
+    }
     if (g_closeRequested && !g_task.busy())
         break;
     if (IsIconic(hwnd))
