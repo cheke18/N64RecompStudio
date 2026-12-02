@@ -34,8 +34,8 @@ constexpr int kCheatRows = 8;  // trucos por pagina
 // Hasta CHEATS, la pagina principal; desde CH_BACK, la pagina "Mods / Trucos"
 enum Item { NONE = -1, CLOSE, OPACITY, TOGGLE_PAD, SLOT1, SLOT2, SLOT3, SAVE, LOAD, ASPECT, FRAME_RATE, VOLUME, RESUME, RESET, CHEATS,
             CH_BACK, CH_ROW0, CH_PREV = CH_ROW0 + kCheatRows, CH_NEXT, CH_ALL_OFF,
-            VR_BACK, VR_DIST, VR_SIZE, VR_CURVE, VR_MODE, VR_SENS, VR_FOLLOW, ITEM_COUNT };
-bool isSlider(int item) { return item == OPACITY || item == VOLUME || (item >= VR_DIST && item <= VR_CURVE) || item == VR_SENS; }
+            VR_BACK, VR_DIST, VR_SIZE, VR_CURVE, VR_MODE, VR_SENS, VR_FOLLOW, VR_HEIGHT, VR_SIDE, ITEM_COUNT };
+bool isSlider(int item) { return item == OPACITY || item == VOLUME || (item >= VR_DIST && item <= VR_CURVE) || item == VR_SENS || item == VR_HEIGHT || item == VR_SIDE; }
 struct Box { float x, y, w, h; };
 Box kBoxes[ITEM_COUNT] = {  // la fila del volumen sube si el juego no tiene la de FPS
     { 776, 30, 76, 76 },                                                // cerrar
@@ -56,6 +56,7 @@ Box kBoxes[ITEM_COUNT] = {  // la fila del volumen sube si el juego no tiene la 
     { 48, 196, 804, 76 }, { 48, 356, 804, 76 }, { 48, 516, 804, 76 },  // VR: distancia, tamano, curvatura
     { 48, 676, 804, 76 }, { 48, 836, 804, 76 },                         // VR: modo de apuntado, sensibilidad
     { 440, 30, 320, 76 },                                               // VR: flotante / pegada a la cabeza
+    { 48, 936, 396, 76 }, { 456, 936, 396, 76 },                        // VR: altura, lateral
 };
 
 // ---- Piezas del atlas (rectangulo en menu_atlas.jpg, 864 x 1152) ---------------------------
@@ -99,7 +100,8 @@ void saveSettings() {
     if (!g_settingsUnsaved || g_cfgPath.empty()) return;
     if (FILE* f = std::fopen(g_cfgPath.c_str(), "w")) {
         std::fprintf(f, "%d %d %d %d %d %d\n", g_set.padOpacity, g_set.volume, g_set.fullScreen ? 1 : 0, g_set.slot, g_set.fpsLimit, kPadDefaults);
-        std::fprintf(f, "vr %d %d %d %d %d %d\n", g_set.vrDistance, g_set.vrSize, g_set.vrCurve, g_set.aimMode, g_set.aimSensitivity, g_set.vrFollow);
+        std::fprintf(f, "vr %d %d %d %d %d %d %d %d\n", g_set.vrDistance, g_set.vrSize, g_set.vrCurve, g_set.aimMode, g_set.aimSensitivity, g_set.vrFollow,
+                     g_set.vrOffsetY, g_set.vrOffsetX);
         std::fclose(f);
         g_settingsUnsaved = false;
     }
@@ -117,10 +119,11 @@ void loadSettings() {
         g_set.fullScreen = full != 0; g_set.slot = std::clamp(slot, 0, kMenuSlots - 1);
         if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
         int distance = g_set.vrDistance, size = g_set.vrSize, curve = g_set.vrCurve, mode = g_set.aimMode, sensitivity = g_set.aimSensitivity;
-        int follow = 0;
-        const int read = std::fscanf(f, " vr %d %d %d %d %d %d", &distance, &size, &curve, &mode, &sensitivity, &follow);
+        int follow = 0, offsetY = g_set.vrOffsetY, offsetX = g_set.vrOffsetX;
+        const int read = std::fscanf(f, " vr %d %d %d %d %d %d %d %d", &distance, &size, &curve, &mode, &sensitivity, &follow, &offsetY, &offsetX);
         if (read >= 5) {
             g_set.vrFollow = follow != 0;
+            if (read >= 8) { g_set.vrOffsetY = std::clamp(offsetY, 0, 100); g_set.vrOffsetX = std::clamp(offsetX, 0, 100); }
             g_set.vrDistance = std::clamp(distance, 0, 100); g_set.vrSize = std::clamp(size, 0, 100);
             g_set.vrCurve = std::clamp(curve, 0, 100); g_set.aimMode = std::clamp(mode, 0, 2);
             g_set.aimSensitivity = std::clamp(sensitivity, 0, 100);
@@ -324,7 +327,7 @@ int cheatPages() { return std::max(1, (gameshark::count() + kCheatRows - 1) / kC
 
 // true si el elemento existe en la pagina visible
 bool visible(int item) {
-    if (g_vrPage) return item >= VR_BACK && item <= VR_FOLLOW;
+    if (g_vrPage) return item >= VR_BACK && item <= VR_SIDE;
     if (!g_cheatPage) return item <= CHEATS && (item != FRAME_RATE || g_fpsAdjustable) && (item != CHEATS || gameshark::count() > 0);
     if (item >= CH_ROW0 && item < CH_ROW0 + kCheatRows) return g_page * kCheatRows + item - CH_ROW0 < gameshark::count();
     if (item == CH_PREV || item == CH_NEXT) return cheatPages() > 1;
@@ -405,8 +408,13 @@ void composeVr(Painter& p) {
     p.text("Sensibilidad", 48.f, 810.f, 30.f, kWhite, j.alignLeft);
     p.text(std::to_string(g_set.aimSensitivity) + " %", 852.f, 810.f, 30.f, kWhite, j.alignRight);
     slider(p, VR_SENS, g_set.aimSensitivity);
-    p.text("El apuntado mueve el stick al girar el mando", 450.f, 960.f, 24.f, kDim, j.alignCenter);
-    p.text("Botón Menú del mando izquierdo: abrir y cerrar", 450.f, 992.f, 24.f, kDim, j.alignCenter);
+    auto centimetres = [](int v) { const int cm = (int)std::lround((v - 50) * 1.2); return cm == 0 ? std::string("centrada") : (cm > 0 ? "+" : "") + std::to_string(cm) + " cm"; };
+    p.text("Altura", 48.f, 920.f, 30.f, kWhite, j.alignLeft);
+    p.text(centimetres(g_set.vrOffsetY), 444.f, 920.f, 28.f, kWhite, j.alignRight);
+    slider(p, VR_HEIGHT, g_set.vrOffsetY);
+    p.text("Lateral", 456.f, 920.f, 30.f, kWhite, j.alignLeft);
+    p.text(centimetres(g_set.vrOffsetX), 852.f, 920.f, 28.f, kWhite, j.alignRight);
+    slider(p, VR_SIDE, g_set.vrOffsetX);
     focusOutline(p);
 }
 #endif
@@ -535,7 +543,8 @@ MenuAction changed() { g_settingsUnsaved = true; g_dirty = true; return MenuActi
 MenuAction setSlider(int item, int value) {
     value = std::clamp(value, 0, 100);
     int& target = item == OPACITY ? g_set.padOpacity : item == VOLUME ? g_set.volume : item == VR_DIST ? g_set.vrDistance
-                : item == VR_SIZE ? g_set.vrSize : item == VR_CURVE ? g_set.vrCurve : g_set.aimSensitivity;
+                : item == VR_SIZE ? g_set.vrSize : item == VR_CURVE ? g_set.vrCurve : item == VR_HEIGHT ? g_set.vrOffsetY
+                : item == VR_SIDE ? g_set.vrOffsetX : g_set.aimSensitivity;
     if (value == target) return MenuAction::None;
     target = value;
     return changed();

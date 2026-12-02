@@ -101,6 +101,7 @@ const char* resultName(XrResult r) {
 // ---- Pantalla flotante ----------------------------------------------------------------------
 struct Screen {
     float distance, width, height, radius, angle, centerZ;  // metros y radianes
+    float offsetX, offsetY;                                  // desplazamiento elegido en el menu (m): derecha y arriba
     bool curved;
 };
 
@@ -110,6 +111,7 @@ Screen screenFromSettings() {
     k.distance = 1.f + 4.f * s.vrDistance / 100.f;
     k.width = 1.f + 5.f * s.vrSize / 100.f;
     k.height = k.width / kAspect;
+    k.offsetX = (s.vrOffsetX - 50) * 0.012f; k.offsetY = (s.vrOffsetY - 50) * 0.012f;  // +-60 cm
     // 0 = casi plana (radio 20 veces la distancia), 100 = el cilindro envuelve al espectador (radio = distancia)
     const float flat = 1.f - s.vrCurve / 100.f;
     k.radius = k.distance * (1.f + 19.f * flat * flat);
@@ -123,13 +125,14 @@ Screen screenFromSettings() {
 bool intersectScreen(const Screen& k, Vec3 origin, Vec3 direction, float& u, float& v, float& distance) {
     // Pegada a la cabeza el rayo ya llega en el espacio de la vista: la pantalla esta en el origen y mira a -z
     const bool follow = menu_settings().vrFollow != 0;
-    const float centerY = follow ? 0.f : g_centerY;
+    const float centerY = (follow ? 0.f : g_centerY) + k.offsetY;
     if (!follow) {  // al sistema de la pantalla: origen en su ancla y mirando a -z
         const float c = std::cos(g_yaw), s = std::sin(g_yaw);
         auto toScreen = [&](Vec3 p) { return Vec3{ p.x * c - p.z * s, p.y, p.x * s + p.z * c }; };
         origin = toScreen(origin - Vec3{ g_anchor.x, 0.f, g_anchor.z });
         direction = toScreen(direction);
     }
+    origin.x -= k.offsetX;  // desplazar la pantalla a un lado es desplazar el rayo al otro
     if (k.curved) {
         const float px = origin.x, pz = origin.z - k.centerZ;
         const float a = direction.x * direction.x + direction.z * direction.z;
@@ -773,10 +776,11 @@ void quest_frame(void (*render)(int width, int height)) {
             cylinder.space = follow ? g_viewSpace : g_local; cylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH; cylinder.subImage = sub;
             if (follow) {
                 identityPose(cylinder.pose);
-                cylinder.pose.position = { 0.f, 0.f, screen.centerZ };
+                cylinder.pose.position = { screen.offsetX, screen.offsetY, screen.centerZ };
             } else {
                 cylinder.pose.orientation = { 0.f, std::sin(g_yaw * 0.5f), 0.f, std::cos(g_yaw * 0.5f) };
-                cylinder.pose.position = { g_anchor.x + screen.centerZ * std::sin(g_yaw), g_centerY, g_anchor.z + screen.centerZ * std::cos(g_yaw) };
+                cylinder.pose.position = { g_anchor.x + screen.centerZ * std::sin(g_yaw) + screen.offsetX * std::cos(g_yaw), g_centerY + screen.offsetY,
+                                           g_anchor.z + screen.centerZ * std::cos(g_yaw) - screen.offsetX * std::sin(g_yaw) };
             }
             cylinder.radius = screen.radius; cylinder.centralAngle = screen.angle; cylinder.aspectRatio = kAspect;
             layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&cylinder);
@@ -784,10 +788,11 @@ void quest_frame(void (*render)(int width, int height)) {
             quad.space = follow ? g_viewSpace : g_local; quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH; quad.subImage = sub;
             if (follow) {
                 identityPose(quad.pose);
-                quad.pose.position = { 0.f, 0.f, -screen.distance };
+                quad.pose.position = { screen.offsetX, screen.offsetY, -screen.distance };
             } else {
                 quad.pose.orientation = { 0.f, std::sin(g_yaw * 0.5f), 0.f, std::cos(g_yaw * 0.5f) };
-                quad.pose.position = { g_anchor.x - screen.distance * std::sin(g_yaw), g_centerY, g_anchor.z - screen.distance * std::cos(g_yaw) };
+                quad.pose.position = { g_anchor.x - screen.distance * std::sin(g_yaw) + screen.offsetX * std::cos(g_yaw), g_centerY + screen.offsetY,
+                                       g_anchor.z - screen.distance * std::cos(g_yaw) - screen.offsetX * std::sin(g_yaw) };
             }
             quad.size = { screen.width, screen.height };
             layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad);

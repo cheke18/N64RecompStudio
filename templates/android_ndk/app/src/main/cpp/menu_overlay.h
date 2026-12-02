@@ -27,6 +27,8 @@ struct MenuSettings {
     int vrCurve = 70;         // 0..100: 0 plana, 100 envuelve al espectador
     int aimMode = 0;          // 0 sensor del pulgar derecho, 1 mantener el gatillo derecho, 2 desactivado
     int aimSensitivity = 50;  // 0..100
+    int vrOffsetY = 40;       // 0..100: 50 = sin desplazar; cada paso son 1,2 cm hacia arriba (mas) o abajo (menos)
+    int vrOffsetX = 50;       // 0..100: 50 = centrada; a la derecha (mas) o a la izquierda
     int vrFollow = 0;         // 0 pantalla flotante en el espacio, 1 pegada a la cabeza (para jugar acostado)
 };
 constexpr int kMenuSlots = 3;
