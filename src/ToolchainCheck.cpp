@@ -68,13 +68,39 @@ namespace
     }
 }
 
-std::vector<ToolStatus> checkToolchain(const fs::path& appDir, bool quest)
+std::vector<ToolStatus> checkToolchain(const fs::path& appDir, ToolTarget target)
 {
     std::vector<ToolStatus> result;
     const fs::path templateDir = appDir / "templates" / "android_ndk";
     const bool hasTemplate = isFile(templateDir / "app" / "build.gradle");
     result.push_back({ "Plantilla Android", hasTemplate, templateDir.string(),
                        hasTemplate ? "" : "Vuelve a compilar N64RecompStudio: la carpeta templates se copia junto al programa." });
+
+    if (target == ToolTarget::Windows)
+    {
+        // Sin Android: el motor es el mismo y solo hacen falta CMake y las herramientas de C++ de Visual Studio
+        const fs::path windowsTemplate = appDir / "templates" / "windows";
+        const bool hasWindows = isFile(windowsTemplate / "CMakeLists.txt") && isFile(windowsTemplate / "win_platform.cpp");
+        result.push_back({ "Plantilla Windows", hasWindows, windowsTemplate.string(),
+                           hasWindows ? "" : "Vuelve a compilar N64RecompStudio: la carpeta templates se copia junto al programa." });
+        const std::string cmake = findCmakeExe();
+        result.push_back({ "CMake", !cmake.empty(), cmake.empty() ? std::string("No se encuentra cmake.exe") : cmake,
+                           cmake.empty() ? "Instala CMake (cmake.org) y añádelo al PATH." : "" });
+        const std::string vs = findVisualStudioCpp();
+        result.push_back({ "Visual Studio (MSVC)", !vs.empty(), vs.empty() ? std::string("No se encuentra Visual Studio con C++") : vs,
+                           vs.empty() ? "Instala Visual Studio (o Build Tools) con la carga de trabajo «Desarrollo para el escritorio con C++»." : "" });
+        const char* const relative = "third_party/N64Recomp/build/Release/N64Recomp.exe";
+        ToolStatus recomp{ "N64Recomp", false, "No se encuentra N64Recomp.exe", "Compila third_party/N64Recomp en modo Release." };
+        for (const fs::path& candidate : { appDir / "N64Recomp.exe", appDir / relative, appDir / "../../" / relative, fs::path(relative) })
+        {
+            if (!isFile(candidate)) continue;
+            std::error_code ec;
+            recomp = { "N64Recomp", true, fs::weakly_canonical(candidate, ec).string(), "" };
+            break;
+        }
+        result.push_back(recomp);
+        return result;
+    }
 
     const std::string gradleFile = readText(templateDir / "app" / "build.gradle");
     const std::string platform = firstMatch(gradleFile, "compileSdk(?:Version)?\\s*=?\\s*(\\d+)", "34");
@@ -169,7 +195,7 @@ std::vector<ToolStatus> checkToolchain(const fs::path& appDir, bool quest)
         }
         result.push_back(status);
     }
-    if (quest)
+    if (target == ToolTarget::Quest)
     {
         const fs::path openxr = findOpenXrDir(appDir.string());
         result.push_back({ "OpenXR (Quest)", !openxr.empty(), openxr.empty() ? "No se encuentra third_party/openxr" : openxr.string(),

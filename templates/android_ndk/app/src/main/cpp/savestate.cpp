@@ -3,15 +3,22 @@
 #include "n64_mmio.h"
 
 #include <android/log.h>
+#ifndef N64_WINDOWS
 #include <link.h>
 #include <unistd.h>
 #include <unwind.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 
+#ifdef N64_WINDOWS
+#define N64_RENAME(from, to) (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1)
+#else
+#define N64_RENAME(from, to) std::rename(from, to)
+#endif
 #define SS_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 
 namespace savestate {
@@ -36,6 +43,33 @@ thread_local GameThread* t_self = nullptr;
 // ---- Identidad de la biblioteca: rango de codigo y build-id ----------------------------------
 struct Module { uintptr_t base = 0, end = 0; std::vector<uint8_t> buildId; };
 
+#ifdef N64_WINDOWS
+// El ejecutable: su rango de codigo y una marca (fecha de enlazado + tamano) que distingue compilaciones
+const Module& module() {
+    static const Module m = [] {
+        Module found;
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(GetModuleHandleA(nullptr));
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        found.base = reinterpret_cast<uintptr_t>(base);
+        found.end = found.base + nt->OptionalHeader.SizeOfImage;
+        const uint32_t stamp[3] = { nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage, nt->OptionalHeader.SizeOfCode };
+        found.buildId.assign(reinterpret_cast<const uint8_t*>(stamp), reinterpret_cast<const uint8_t*>(stamp) + sizeof(stamp));
+        return found;
+    }();
+    return m;
+}
+
+// Direcciones de retorno dentro del ejecutable, relativas a su base
+void captureFrames(std::vector<uint64_t>& frames) {
+    void* stack[kMaxFrames];
+    const USHORT count = CaptureStackBackTrace(0, (DWORD)kMaxFrames, stack, nullptr);
+    for (USHORT i = 0; i < count; ++i) {
+        const uintptr_t pc = reinterpret_cast<uintptr_t>(stack[i]);
+        if (pc >= module().base && pc < module().end) frames.push_back(pc - module().base);
+    }
+}
+#else
 int findModule(dl_phdr_info* info, size_t, void* out) {
     const uintptr_t here = reinterpret_cast<uintptr_t>(&findModule);
     uintptr_t lo = UINTPTR_MAX, hi = 0;
@@ -88,6 +122,9 @@ _Unwind_Reason_Code addFrame(_Unwind_Context* context, void* out) {
     return frames.size() < kMaxFrames ? _URC_NO_REASON : _URC_END_OF_STACK;
 }
 
+void captureFrames(std::vector<uint64_t>& frames) { _Unwind_Backtrace(addFrame, &frames); }
+#endif
+
 // ---- Archivo ---------------------------------------------------------------------------------
 struct Writer {
     std::vector<uint8_t> out;
@@ -127,7 +164,7 @@ void waitEnter(uint32_t queue, uint32_t msgOut, bool paused) {
     t->blocked = t->everBlocked = true;
     t->queue = queue; t->msgOut = msgOut;
     if (paused && t->frames.empty()) {
-        _Unwind_Backtrace(addFrame, &t->frames);
+        captureFrames(t->frames);
         // El interprete guarda su posicion en variables del host: un estado solo vale si coincide
         uint64_t guest[48];
         const size_t count = n64_interp_frames(guest, 48);
@@ -191,7 +228,7 @@ Result save(const std::string& path, const char gameId[4], const std::vector<Reg
     bool ok = std::fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
     ok = std::fflush(f) == 0 && fsync(fileno(f)) == 0 && ok;
     std::fclose(f);
-    if (!ok || std::rename(temp.c_str(), path.c_str()) != 0) { std::remove(temp.c_str()); error = "falló la escritura (¿queda espacio?)"; return Result::Fail; }
+    if (!ok || N64_RENAME(temp.c_str(), path.c_str()) != 0) { std::remove(temp.c_str()); error = "falló la escritura (¿queda espacio?)"; return Result::Fail; }
     SS_LOGI("Estado guardado: %s (%zu bytes)", path.c_str(), w.out.size());
     return Result::Ok;
 }

@@ -55,6 +55,11 @@ static uint32_t getN64TickCount() {
 #include <array>
 #include "recomp.h"
 
+#ifdef N64_WINDOWS
+#define N64_RENAME(from, to) (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1)
+#else
+#define N64_RENAME(from, to) std::rename(from, to)
+#endif
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "N64RecompPort", __VA_ARGS__)
 
@@ -123,6 +128,11 @@ static void readController(uint16_t& buttons, int8_t& x, int8_t& y) {
     }
 }
 
+#ifdef N64_WINDOWS
+static thread_local volatile int t_inCpu = 0;  // sin proteccion SIGSEGV: un fallo del codigo recompilado cierra el proceso (se registra)
+#define N64_SIGSETJMP() 0
+static void installFaultHandlers() {}
+#else
 static thread_local sigjmp_buf t_jmpBuf;
 static thread_local volatile sig_atomic_t t_inCpu = 0;
 
@@ -130,6 +140,15 @@ static void cpuFaultHandler(int sig) {
     if (t_inCpu) siglongjmp(t_jmpBuf, sig);
     _exit(1);
 }
+#define N64_SIGSETJMP() sigsetjmp(t_jmpBuf, 1)
+static void installFaultHandlers() {
+    struct sigaction sa{};
+    sa.sa_handler = cpuFaultHandler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+}
+#endif
 
 #include <map>
 #include <mutex>
@@ -141,11 +160,7 @@ static void adoptScheduledThread(uint32_t key);  // con el planificador activo (
 static void leaveScheduledThread();
 
 static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
-    struct sigaction sa{};
-    sa.sa_handler = cpuFaultHandler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, nullptr);
-    sigaction(SIGBUS, &sa, nullptr);
+    installFaultHandlers();
 
     recomp_context tctx{};
     tctx.r4 = (int32_t)arg;
@@ -156,7 +171,7 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
     tl_threadId = id; LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); for(int i=0;i<5;++i){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK #%d: t5Fn=0x%08X lastFn=0x%08X dma=%u sp=%u draws=%u", i+1, g_lastThread5Fn.load(), g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); } }).detach(); }
     savestate::threadBegin(key, &tctx);
     adoptScheduledThread(key);
-    if (sigsetjmp(t_jmpBuf, 1) == 0) {
+    if (N64_SIGSETJMP() == 0) {
         t_inCpu = 1;
         // El hilo puede empezar en codigo cargado en ejecucion (Resident Evil 2): entonces lo ejecuta el interprete
         LOOKUP_FUNC(entry)(g_rdram, &tctx);
@@ -507,7 +522,7 @@ static void flushSaves() {
         bool ok = std::fwrite(store->data.data(), 1, store->data.size(), f) == store->data.size();
         ok = std::fflush(f) == 0 && fsync(fileno(f)) == 0 && ok;
         std::fclose(f);
-        if (ok && std::rename(temp.c_str(), path.c_str()) == 0) { store->dirty = false; LOGI("Guardado escrito: %s", path.c_str()); }
+        if (ok && N64_RENAME(temp.c_str(), path.c_str()) == 0) { store->dirty = false; LOGI("Guardado escrito: %s", path.c_str()); }
         else LOGE("Guardado: fallo al escribir %s", path.c_str());
     }
 }
@@ -1493,14 +1508,16 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
 }
 
 // Lo define func_table.c cuando el proyecto lleva el gancho de osStartThread
+#ifdef N64_WINDOWS
+extern "C" const int n64_guest_scheduler;
+extern "C" const int n64_guest_scheduler_absent = 0;
+#pragma comment(linker, "/alternatename:n64_guest_scheduler=n64_guest_scheduler_absent")
+#else
 extern "C" const int n64_guest_scheduler __attribute__((weak));
+#endif
 
 static void cpuThreadMain() {
-    struct sigaction sa{};
-    sa.sa_handler = cpuFaultHandler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, nullptr);
-    sigaction(SIGBUS, &sa, nullptr);
+    installFaultHandlers();
 
     recomp_context ctx{};
     ctx.r29 = 0xFFFFFFFF807FFF00ULL;
@@ -1510,7 +1527,7 @@ static void cpuThreadMain() {
     recomp_func_t* entryFn = get_function((int32_t)g_entryPoint);
     g_cpuRunning = true;
     savestate::threadBegin(0, &ctx);
-    if (sigsetjmp(t_jmpBuf, 1) == 0) {
+    if (N64_SIGSETJMP() == 0) {
         t_inCpu = 1;
         if (entryFn) {
             LOGI("Ejecutando bootproc recompilado en 0x%08X", g_entryPoint);
@@ -1631,6 +1648,9 @@ static void buildAtlas(const std::vector<jint>& argb, int w, int h) {
 }
 
 // Decodifica assets/controls_atlas.png con android.graphics.BitmapFactory (JNI), sin librerias extra
+#ifdef N64_WINDOWS
+static bool loadControlsAtlas(struct android_app*) { return false; }
+#else
 static bool loadControlsAtlas(struct android_app* app) {
     AAsset* asset = AAssetManager_open(app->activity->assetManager, "controls_atlas.png", AASSET_MODE_BUFFER);
     if (!asset) { LOGE("Mando: falta assets/controls_atlas.png"); return false; }
@@ -1673,6 +1693,7 @@ static bool loadControlsAtlas(struct android_app* app) {
     else LOGE("Mando: no se pudo decodificar controls_atlas.png");
     return ok;
 }
+#endif
 
 struct EglState {
     EGLDisplay display = EGL_NO_DISPLAY; EGLSurface surface = EGL_NO_SURFACE; EGLContext context = EGL_NO_CONTEXT;
@@ -2010,7 +2031,9 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     const uint64_t t2 = perfNowNs();
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     g_padAlpha = menu_settings().padOpacity / 100.f;
+#ifndef N64_WINDOWS
     if (g_padAlpha > 0.f) drawPad(e);
+#endif
     menu_draw(e.width, e.height);
     glDisable(GL_BLEND);
     const uint64_t t3 = perfNowNs();
@@ -2250,6 +2273,15 @@ static void restartApp() {
     flushSaves();
     audio_out_close();
     LOGI("Reinicio solicitado desde el menu");
+#ifdef N64_WINDOWS
+    char exe[MAX_PATH];
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    STARTUPINFOA startup{}; startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessA(exe, nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) { CloseHandle(process.hProcess); CloseHandle(process.hThread); ExitProcess(0); }
+    menu_set_status("No se pudo reiniciar");
+    return;
+#else
     JavaVM* vm = g_androidApp->activity->vm;
     JNIEnv* env = nullptr;
     if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
@@ -2270,6 +2302,7 @@ static void restartApp() {
     env->ExceptionDescribe(); env->ExceptionClear();
     vm->DetachCurrentThread();
     menu_set_status("No se pudo reiniciar");
+#endif
 }
 
 // ---- Trucos GameShark: assets/mods/ del APK y <datos externos de la app>/mods/ --------------
@@ -2300,6 +2333,10 @@ static void collectCheatFiles(const std::string& folder, int depth, std::vector<
 }
 
 // Carpeta externa propia de la app. getExternalFilesDir la crea: Android no deja hacerlo con mkdir
+#ifdef N64_WINDOWS
+std::string win_exe_dir();
+static std::string externalFilesFolder(struct android_app*) { return win_exe_dir(); }  // los trucos van en mods\ junto al .exe
+#else
 static std::string externalFilesFolder(struct android_app* app) {
     std::string path;
     JavaVM* vm = app->activity->vm;
@@ -2323,6 +2360,7 @@ static std::string externalFilesFolder(struct android_app* app) {
     vm->DetachCurrentThread();
     return path;
 }
+#endif
 
 // Los trucos activos se recuerdan por su nombre en la carpeta de partidas de esta ROM
 static void saveCheats() {
@@ -2408,6 +2446,7 @@ static void applyMenu(MenuAction action) {
 }
 
 // ---- Mando fisico (Bluetooth / USB) ----------------------------------------------------------
+#ifndef N64_WINDOWS
 static uint16_t n64ButtonForKey(int32_t key) {
     switch (key) {
         case AKEYCODE_BUTTON_A: return 0x8000;                       // A
@@ -2425,11 +2464,15 @@ static uint16_t n64ButtonForKey(int32_t key) {
     }
 }
 
+#endif
+
 static void publishGamepad() {
     const uint16_t buttons = (uint16_t)(g_keyBits | g_axisBits);
     g_gamepad.latched.fetch_or((uint16_t)(buttons & ~g_gamepad.buttons.load()));
     g_gamepad.buttons = buttons;
 }
+
+#ifndef N64_WINDOWS
 
 static int32_t handleKey(const AInputEvent* ev) {
     const int32_t key = AKeyEvent_getKeyCode(ev);
@@ -2598,6 +2641,7 @@ static void handleCmd(struct android_app* app, int32_t cmd) {
         updatePause();
     }
 }
+#endif  // !N64_WINDOWS
 
 #ifdef N64_QUEST
 // ---- Meta Quest: lo que usa quest_main.cpp ----------------------------------------------------
@@ -2626,6 +2670,9 @@ static void renderXr(int width, int height) {
 }
 #endif
 
+#ifdef N64_WINDOWS
+#include "win_main.inc"
+#else
 extern "C" void android_main(struct android_app* state) {
     state->onAppCmd = handleCmd; state->onInputEvent = handleInput;
     // Android puede destruir la actividad y crear otra en el mismo proceso. Los hilos del juego no se pueden
@@ -2724,5 +2771,6 @@ extern "C" void android_main(struct android_app* state) {
     destroyEgl(g_egl);
     eglReleaseThread();  // este hilo termina
 }
+#endif  // N64_WINDOWS
 
 

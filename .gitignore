@@ -19,3 +19,5 @@ roms/
 imgui.ini
 
 scratch/
+win_projects/
+win_out/

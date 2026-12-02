@@ -15,5 +15,8 @@ struct ToolStatus
 
 // `appDir` es la carpeta del ejecutable: las rutas del SDK se leen de templates/android_ndk, las mismas que usaran
 // los proyectos exportados. Recorre carpetas: conviene llamarla desde un hilo secundario
-// `quest`: ademas comprueba third_party/openxr (el destino Meta Quest)
-std::vector<ToolStatus> checkToolchain(const std::filesystem::path& appDir, bool quest = false);
+// Para quien se compila: cada destino necesita herramientas distintas
+enum class ToolTarget { Android, Quest, Windows };
+
+// Quest ademas comprueba third_party/openxr; Windows sustituye el SDK de Android por Visual Studio (MSVC) y CMake
+std::vector<ToolStatus> checkToolchain(const std::filesystem::path& appDir, ToolTarget target = ToolTarget::Android);

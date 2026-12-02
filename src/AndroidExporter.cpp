@@ -6,6 +6,8 @@
 #include "TaskProgress.h"
 
 #include <windows.h>
+#include <wincodec.h>
+#include <functional>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
@@ -1136,6 +1138,140 @@ std::filesystem::path findGameLogoFile(const std::string& startDir, const std::s
     return findGameLogo(startDir, gameId);
 }
 
+// ---- Windows (.exe): estructura del proyecto CMake -------------------------------------------------
+namespace
+{
+    // PNG redimensionado a size x size (WIC), para el icono del .exe
+    bool pngResized(IWICImagingFactory* factory, IWICBitmapSource* source, UINT size, std::vector<uint8_t>& png)
+    {
+        IWICBitmapScaler* scaler = nullptr;
+        IWICFormatConverter* converter = nullptr;
+        IStream* stream = nullptr;
+        IWICBitmapEncoder* encoder = nullptr;
+        IWICBitmapFrameEncode* frame = nullptr;
+        IPropertyBag2* props = nullptr;
+        bool ok = false;
+        do
+        {
+            if (FAILED(factory->CreateBitmapScaler(&scaler)) || FAILED(scaler->Initialize(source, size, size, WICBitmapInterpolationModeFant))) break;
+            if (FAILED(factory->CreateFormatConverter(&converter)) ||
+                FAILED(converter->Initialize(scaler, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) break;
+            if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) break;
+            if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) || FAILED(encoder->Initialize(stream, WICBitmapEncoderNoCache))) break;
+            if (FAILED(encoder->CreateNewFrame(&frame, &props)) || FAILED(frame->Initialize(props))) break;
+            WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+            if (FAILED(frame->SetSize(size, size)) || FAILED(frame->SetPixelFormat(&format))) break;
+            if (FAILED(frame->WriteSource(converter, nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) break;
+            HGLOBAL memory = nullptr;
+            if (FAILED(GetHGlobalFromStream(stream, &memory))) break;
+            const SIZE_T bytes = GlobalSize(memory);
+            const void* data = GlobalLock(memory);
+            if (!data) break;
+            png.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + bytes);
+            GlobalUnlock(memory);
+            ok = true;
+        } while (false);
+        if (props) props->Release();
+        if (frame) frame->Release();
+        if (encoder) encoder->Release();
+        if (stream) stream->Release();
+        if (converter) converter->Release();
+        if (scaler) scaler->Release();
+        return ok;
+    }
+
+    // game.ico (con imagenes PNG de 256, 48, 32 y 16) y game.rc a partir de assets/game_logos/<ID>.png
+    bool writeGameIcon(const std::filesystem::path& logo, const std::filesystem::path& projectDir, std::vector<std::string>& logs)
+    {
+        const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        std::vector<std::vector<uint8_t>> images;
+        const UINT sizes[] = { 256, 48, 32, 16 };
+        {
+            IWICImagingFactory* factory = nullptr;
+            IWICBitmapDecoder* decoder = nullptr;
+            IWICBitmapFrameDecode* source = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+                SUCCEEDED(factory->CreateDecoderFromFilename(logo.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) &&
+                SUCCEEDED(decoder->GetFrame(0, &source)))
+            {
+                for (UINT size : sizes)
+                {
+                    std::vector<uint8_t> png;
+                    if (pngResized(factory, source, size, png)) images.push_back(std::move(png));
+                    else images.emplace_back();
+                }
+            }
+            if (source) source->Release();
+            if (decoder) decoder->Release();
+            if (factory) factory->Release();
+        }
+        if (init == S_OK || init == S_FALSE) CoUninitialize();
+        std::vector<size_t> valid;
+        for (size_t i = 0; i < images.size(); ++i) if (!images[i].empty()) valid.push_back(i);
+        if (valid.empty())
+        {
+            logs.push_back("ADVERTENCIA: No se pudo leer el icono " + logo.string() + ": el .exe llevara el icono por defecto.");
+            return false;
+        }
+        std::vector<uint8_t> ico;
+        auto put16 = [&ico](uint16_t v) { ico.push_back((uint8_t)v); ico.push_back((uint8_t)(v >> 8)); };
+        auto put32 = [&ico](uint32_t v) { for (int b = 0; b < 4; ++b) ico.push_back((uint8_t)(v >> (8 * b))); };
+        put16(0); put16(1); put16((uint16_t)valid.size());
+        uint32_t offset = 6 + 16 * (uint32_t)valid.size();
+        for (size_t i : valid)
+        {
+            const uint8_t dim = sizes[i] >= 256 ? 0 : (uint8_t)sizes[i];
+            ico.push_back(dim); ico.push_back(dim); ico.push_back(0); ico.push_back(0);
+            put16(1); put16(32);
+            put32((uint32_t)images[i].size()); put32(offset);
+            offset += (uint32_t)images[i].size();
+        }
+        for (size_t i : valid) ico.insert(ico.end(), images[i].begin(), images[i].end());
+        std::ofstream(projectDir / "game.ico", std::ios::binary).write(reinterpret_cast<const char*>(ico.data()), (std::streamsize)ico.size());
+        std::ofstream(projectDir / "game.rc") << "1 ICON \"game.ico\"\n";
+        logs.push_back("Icono del juego: " + logo.string());
+        return true;
+    }
+
+    // Del proyecto con estructura de Android (la que genera exportAndroidProject) al de Windows: src/, assets/ y
+    // CMakeLists.txt. Es el mismo motor: solo cambian la plantilla de CMake y la capa de plataforma (templates/windows)
+    bool finalizeWindowsProject(const std::string& templateDir, const std::string& projectDir, const RomHeader& header,
+                                std::vector<std::string>& logs)
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path out(projectDir), cpp = out / "app" / "src" / "main" / "cpp", assets = out / "app" / "src" / "main" / "assets";
+        const fs::path overlay = fs::path(templateDir).parent_path() / "windows";
+        fs::create_directories(out / "src", ec);
+        for (const auto& entry : fs::directory_iterator(cpp, ec))
+        {
+            const std::string name = entry.path().filename().string();
+            if (name == "CMakeLists.txt") continue;  // el de Android: el de Windows va en la raiz
+            fs::rename(entry.path(), out / "src" / name, ec);
+            if (ec) { logs.push_back("ERROR: No se pudo mover " + name + ": " + ec.message()); return false; }
+        }
+        fs::rename(assets, out / "assets", ec);
+        if (ec) { logs.push_back("ERROR: No se pudo mover assets: " + ec.message()); return false; }
+        for (const char* name : { "app", "gradle", "gradlew", "gradlew.bat", "build.gradle", "settings.gradle", "gradle.properties",
+                                  "local.properties", "keystore.properties", "LEEME.md" })
+            fs::remove_all(out / name, ec);
+        fs::copy_file(overlay / "CMakeLists.txt", out / "CMakeLists.txt", fs::copy_options::overwrite_existing, ec);
+        if (ec) { logs.push_back("ERROR: No se pudo copiar CMakeLists.txt de Windows: " + ec.message()); return false; }
+        fs::copy(overlay / "compat", out / "src" / "compat", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        if (ec) { logs.push_back("ERROR: No se pudo copiar la capa de compatibilidad: " + ec.message()); return false; }
+        for (const char* name : { "win_platform.cpp", "win_main.inc" })
+        {
+            fs::copy_file(overlay / name, out / "src" / name, fs::copy_options::overwrite_existing, ec);
+            if (ec) { logs.push_back(std::string("ERROR: No se pudo copiar ") + name + ": " + ec.message()); return false; }
+        }
+        const fs::path logo = findGameLogo(templateDir, header.gameId);
+        if (!logo.empty()) writeGameIcon(logo, out, logs);
+        else logs.push_back("Sin assets/game_logos/" + header.gameId + ".png: el .exe llevara el icono por defecto.");
+        logs.push_back("Proyecto Windows (CMake + MSVC) generado en: " + projectDir);
+        return true;
+    }
+}
+
 bool exportAndroidProject(
 const std::string& templateDir,
 const std::string& recompOutputDir,
@@ -1210,6 +1346,16 @@ if (target == ExportTarget::Quest)
     if (ec) { logs.push_back("ERROR: No se pudo copiar el cargador de OpenXR: " + ec.message()); return false; }
     std::filesystem::copy_file(openxr / "LICENSE", out / "OpenXR-LICENSE.txt", std::filesystem::copy_options::overwrite_existing, ec);
     logs.push_back("Destino Meta Quest (OpenXR): plantilla " + questTemplate.string() + " y cargador de " + openxr.string());
+}
+if (target == ExportTarget::Windows)
+{
+    const std::filesystem::path windowsTemplate = std::filesystem::path(templateDir).parent_path() / "windows";
+    if (!std::filesystem::exists(windowsTemplate / "CMakeLists.txt", ec) || !std::filesystem::exists(windowsTemplate / "win_platform.cpp", ec))
+    {
+        logs.push_back("ERROR: Falta la plantilla de Windows: " + windowsTemplate.string());
+        return false;
+    }
+    logs.push_back("Destino Windows (.exe): plantilla " + windowsTemplate.string());
 }
 if (!next("Analizando las rutinas del sistema", 0.1f, 0.15f)) return false;
 int copiedCount = 0;
@@ -1943,6 +2089,11 @@ if (cleanTitle.empty())
 cleanTitle = "N64RecompPort";
 logs.push_back("Sanitizando gameId: '" + header.gameId + "' -> '" + safeGameId + "'");
 logs.push_back("Titulo del juego: '" + cleanTitle + "'");
+if (target == ExportTarget::Windows)
+{
+    copyGameCheats(templateDir, header.gameId, androidOutDir, logs);
+    return finalizeWindowsProject(templateDir, androidOutDir, header, logs);
+}
 if (!updateGradleFiles(androidOutDir, target == ExportTarget::Quest ? safeGameId + ".quest" : safeGameId, logs))
 return false;
 logs.push_back("Actualizando settings.gradle y app/build.gradle");
@@ -2107,30 +2258,214 @@ logs.push_back("APK compilado exitosamente en: " + outputApkPath);
 return true;
 }
 
+// ---- Windows (.exe): herramientas y compilacion con MSVC ---------------------------------------------
+namespace
+{
+    // Ejecuta una linea de comandos oculta y entrega su salida (sin cancelacion: para consultas cortas como vswhere)
+    std::string captureOutput(const std::string& commandLine)
+    {
+        SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+        HANDLE read = nullptr, write = nullptr;
+        if (!CreatePipe(&read, &write, &sa, 0)) return {};
+        SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOA startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+        startup.hStdOutput = write; startup.hStdError = write;
+        std::string cmd = commandLine;
+        PROCESS_INFORMATION process{};
+        std::string output;
+        if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
+        {
+            CloseHandle(write);
+            char buffer[1024];
+            DWORD got = 0;
+            while (ReadFile(read, buffer, sizeof(buffer), &got, nullptr) && got) output.append(buffer, got);
+            WaitForSingleObject(process.hProcess, 10000);
+            CloseHandle(process.hProcess); CloseHandle(process.hThread);
+        }
+        else CloseHandle(write);
+        CloseHandle(read);
+        while (!output.empty() && (output.back() == '\n' || output.back() == '\r' || output.back() == ' ')) output.pop_back();
+        return output;
+    }
 
+    // Ejecuta una orden con la salida capturada linea a linea; -1 no se pudo lanzar, -2 cancelada, si no el codigo de salida
+    int runLogged(const std::string& commandLine, const std::string& workDir, TaskProgress* task,
+                  const std::function<void(const std::string&)>& onLine)
+    {
+        SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+        HANDLE read = nullptr, write = nullptr;
+        if (!CreatePipe(&read, &write, &sa, 0)) return -1;
+        SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOA startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+        startup.hStdOutput = write; startup.hStdError = write;
+        std::string cmd = commandLine;
+        HANDLE job = CreateJobObjectA(nullptr, nullptr);  // cmake, MSBuild y cl se detienen juntos al cancelar
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, workDir.c_str(), &startup, &process))
+        {
+            if (job) CloseHandle(job);
+            CloseHandle(write); CloseHandle(read);
+            return -1;
+        }
+        const bool inJob = job && AssignProcessToJobObject(job, process.hProcess);
+        ResumeThread(process.hThread);
+        CloseHandle(write);
+        std::string pending;
+        char buffer[4096];
+        bool cancelled = false;
+        for (;;)
+        {
+            if (taskCancelled(task)) { cancelled = true; break; }
+            DWORD available = 0;
+            if (!PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr)) break;
+            if (!available)
+            {
+                if (WaitForSingleObject(process.hProcess, 100) == WAIT_TIMEOUT) continue;
+                if (!PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr) || !available) break;
+            }
+            DWORD got = 0;
+            if (!ReadFile(read, buffer, sizeof(buffer) - 1, &got, nullptr) || got == 0) break;
+            pending.append(buffer, got);
+            size_t at;
+            while ((at = pending.find('\n')) != std::string::npos)
+            {
+                std::string line = pending.substr(0, at);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (!line.empty()) onLine(line);
+                pending.erase(0, at + 1);
+            }
+        }
+        if (!pending.empty()) onLine(pending);
+        CloseHandle(read);
+        int code = 0;
+        if (cancelled)
+        {
+            if (inJob) TerminateJobObject(job, 1); else TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, 5000);
+            code = -2;
+        }
+        else
+        {
+            WaitForSingleObject(process.hProcess, INFINITE);
+            DWORD exitCode = 0;
+            GetExitCodeProcess(process.hProcess, &exitCode);
+            code = (int)exitCode;
+        }
+        CloseHandle(process.hProcess); CloseHandle(process.hThread);
+        if (job) CloseHandle(job);
+        return code;
+    }
+}
 
+std::string findVisualStudioCpp()
+{
+    std::string base;
+    for (const char* variable : { "ProgramFiles(x86)", "ProgramFiles" })
+    {
+        const char* value = std::getenv(variable);
+        if (!value) continue;
+        const std::filesystem::path vswhere = std::filesystem::path(value) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe";
+        std::error_code ec;
+        if (!std::filesystem::exists(vswhere, ec)) continue;
+        const std::string path = captureOutput("\"" + vswhere.string() + "\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath");
+        if (!path.empty()) return path.substr(0, path.find('\n'));
+    }
+    return {};
+}
 
+std::string findCmakeExe()
+{
+    char found[MAX_PATH] = {};
+    if (SearchPathA(nullptr, "cmake.exe", nullptr, MAX_PATH, found, nullptr)) return found;
+    std::error_code ec;
+    for (const char* variable : { "ProgramFiles", "ProgramFiles(x86)" })
+        if (const char* value = std::getenv(variable))
+        {
+            const std::filesystem::path candidate = std::filesystem::path(value) / "CMake" / "bin" / "cmake.exe";
+            if (std::filesystem::exists(candidate, ec)) return candidate.string();
+        }
+    const std::string vs = findVisualStudioCpp();  // el CMake que trae Visual Studio
+    if (!vs.empty())
+    {
+        const std::filesystem::path candidate = std::filesystem::path(vs) / "Common7" / "IDE" / "CommonExtensions" / "Microsoft" / "CMake" / "CMake" / "bin" / "cmake.exe";
+        if (std::filesystem::exists(candidate, ec)) return candidate.string();
+    }
+    return {};
+}
 
+bool buildWindowsExe(const std::string& projectDirArg, const std::string& outDirArg, const std::string& gameId,
+                     std::vector<std::string>& logs, TaskProgress* task)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    // Rutas absolutas: cmake se lanza desde la carpeta del proyecto
+    const std::string projectDir = fs::absolute(projectDirArg, ec).string(), outDir = fs::absolute(outDirArg, ec).string();
+    if (!fs::exists(fs::path(projectDir) / "CMakeLists.txt", ec))
+    {
+        logs.push_back("ERROR: El proyecto de Windows no existe: " + projectDir);
+        return false;
+    }
+    const std::string cmake = findCmakeExe();
+    if (cmake.empty()) { logs.push_back("ERROR: No se encuentra cmake.exe: instala CMake y añádelo al PATH."); return false; }
+    if (findVisualStudioCpp().empty())
+    {
+        logs.push_back("ERROR: No se encuentra Visual Studio con las herramientas de C++ (MSVC).");
+        return false;
+    }
+    std::string id;  // como el nombre del APK: letras y numeros, sin cambiar mayusculas
+    for (char c : gameId) if (std::isalnum(static_cast<unsigned char>(c))) id.push_back(c);
+    if (id.empty()) id = "N64PORT";
+    const fs::path project(projectDir), build = project / "build";
+    size_t sources = 0;
+    for (const auto& entry : fs::directory_iterator(project / "src" / "recomp", ec)) sources += entry.path().extension() == ".c";
+    const size_t total = sources + 10;  // los archivos C del juego y los del motor
 
+    std::vector<std::string> output;
+    size_t compiled = 0;
+    const auto collect = [&](const std::string& line) {
+        output.push_back(line);
+        // MSBuild escribe un nombre de archivo por cada unidad que compila
+        const size_t dot = line.find_last_of('.');
+        if (dot != std::string::npos && line.find(' ', line.find_first_not_of(' ')) == std::string::npos &&
+            (line.compare(dot, std::string::npos, ".c") == 0 || line.compare(dot, std::string::npos, ".cpp") == 0))
+            taskAdvance(task, (std::min)(0.98, static_cast<double>(++compiled) / static_cast<double>(total)));
+    };
+    const auto fail = [&](const char* what, int code) {
+        if (code == -2) { logs.push_back("Compilacion cancelada."); return false; }
+        logs.push_back(std::string("ERROR: ") + what + (code == -1 ? ": no se pudo lanzar cmake." : " (codigo " + std::to_string(code) + ")."));
+        size_t shown = 0;
+        for (size_t i = output.size(); i-- > 0 && shown < 60;)  // las ultimas lineas con errores
+            if (output[i].find("error") != std::string::npos || output[i].find("Error") != std::string::npos) { logs.push_back(output[i]); ++shown; }
+        if (!shown) for (size_t i = output.size() > 40 ? output.size() - 40 : 0; i < output.size(); ++i) logs.push_back(output[i]);
+        return false;
+    };
 
+    taskStep(task, "Configurando el proyecto de Windows (CMake)", 0.0f, 0.05f);
+    logs.push_back("Configurando con CMake: " + cmake);
+    int code = runLogged("\"" + cmake + "\" -S \"" + projectDir + "\" -B \"" + build.string() + "\" -A x64 -DGAME_ID=" + id, projectDir, task, collect);
+    if (code != 0) return fail("CMake no pudo configurar el proyecto", code);
 
+    output.clear();
+    taskStep(task, "Compilando el juego con MSVC (Release)", 0.05f, 1.0f);
+    logs.push_back("Compilando con MSVC (Release): " + std::to_string(sources) + " archivos de juego");
+    code = runLogged("\"" + cmake + "\" --build \"" + build.string() + "\" --config Release", projectDir, task, collect);
+    if (code != 0) return fail("La compilacion con MSVC fallo", code);
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    const fs::path exe = build / "Release" / (id + ".exe");
+    if (!fs::exists(exe, ec)) { logs.push_back("ERROR: No se genero " + exe.string()); return false; }
+    taskStep(task, "Copiando el .exe y sus recursos", 0.0f, 1.0f);
+    fs::remove_all(outDir, ec);
+    fs::create_directories(outDir, ec);
+    fs::copy_file(exe, fs::path(outDir) / (id + ".exe"), fs::copy_options::overwrite_existing, ec);
+    if (ec) { logs.push_back("ERROR: No se pudo copiar el .exe: " + ec.message()); return false; }
+    fs::copy(project / "assets", fs::path(outDir) / "assets", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    if (ec) { logs.push_back("ERROR: No se pudieron copiar los recursos: " + ec.message()); return false; }
+    logs.push_back("Juego para Windows listo: " + (fs::path(outDir) / (id + ".exe")).string());
+    return true;
+}

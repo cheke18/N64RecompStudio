@@ -252,7 +252,8 @@ SummaryAction drawSummary(StudioState& state, bool busy)
     if (!state.apkPath.empty() && state.stages[StageApk] == StageState::Done)
     {
         pushN64Button(N64Button::Blue);
-        if (ImGui::Button(L("Abrir la carpeta del APK").c_str())) action = SummaryAction::OpenApkFolder;
+        const bool isExe = state.apkPath.size() > 4 && state.apkPath.compare(state.apkPath.size() - 4, 4, ".exe") == 0;
+        if (ImGui::Button(L(isExe ? "Abrir la carpeta del .exe" : "Abrir la carpeta del APK").c_str())) action = SummaryAction::OpenApkFolder;
         ImGui::PopStyleColor(3);
     }
 

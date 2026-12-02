@@ -7,6 +7,9 @@
 #include <GLES3/gl3.h>
 #include <android/asset_manager.h>
 #include <android/log.h>
+#ifdef N64_WINDOWS
+#include <wincodec.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -133,6 +136,7 @@ void loadSettings() {
 }
 
 // ---- JNI: Bitmap, Canvas y Paint ------------------------------------------------------------
+#ifndef N64_WINDOWS
 struct Java {
     jclass bitmap = nullptr, canvas = nullptr, paint = nullptr, rect = nullptr, rectF = nullptr;
     jobject argb8888 = nullptr, alignLeft = nullptr, alignCenter = nullptr, alignRight = nullptr, styleFill = nullptr, styleStroke = nullptr;
@@ -303,7 +307,227 @@ struct Painter {
         env->DeleteLocalRef(r);
         env->CallVoidMethod(paint, j.setStyle, j.styleFill);
     }
+    void rotate(float degrees, float cx, float cy) { env->CallVoidMethod(canvas, env->GetMethodID(j.canvas, "rotate", "(FFF)V"), degrees, cx, cy); }
+    void upload(GLuint texture, int w, int h);
 };
+#else  // N64_WINDOWS: el mismo lienzo, compuesto por CPU (WIC decodifica el atlas, GDI dibuja el texto)
+struct Java {
+    int alignLeft = 0, alignCenter = 1, alignRight = 2;
+    bool ready = false;
+} j;
+float atlasScale = 1.f;  // resolucion real del atlas respecto a la de diseno (864 x 1152)
+
+struct Env { void* env = &atlasScale; };  // sin JNI: solo indica que se puede dibujar
+
+// Imagen RGBA con alfa premultiplicado (flotantes 0..1 por canal)
+struct Img { int w = 0, h = 0; std::vector<float> px; };
+Img g_pieces[PIECE_COUNT];
+
+// Recorta una pieza del atlas: las formas con una mascara de esquinas redondeadas (el fondo blanco queda fuera);
+// los iconos oscuros se convierten en claros usando su oscuridad como transparencia
+bool makePiece(const std::vector<uint32_t>& atlas, int atlasW, int atlasH, const PieceDef& d, Img& out) {
+    const float sx = atlasW / 864.f, sy = atlasH / 1152.f;
+    const int x0 = (int)std::lround(d.x * sx), y0 = (int)std::lround(d.y * sy);
+    const int w = (int)std::lround(d.w * sx), h = (int)std::lround(d.h * sy);
+    if (x0 < 0 || y0 < 0 || x0 + w > atlasW || y0 + h > atlasH || w < 1 || h < 1) return false;
+    out.w = w; out.h = h; out.px.assign((size_t)w * h * 4, 0.f);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const uint32_t p = atlas[(size_t)(y0 + y) * atlasW + x0 + x];
+            uint32_t color = p & 0x00FFFFFFu;
+            float alpha;
+            if (d.icon) {
+                const float lum = (((p >> 16) & 255u) + ((p >> 8) & 255u) + (p & 255u)) / 3.f;
+                alpha = std::clamp((245.f - lum) / (245.f - 75.f), 0.f, 1.f);
+                color = 0x00E6E8ECu;
+            } else {
+                const float px = x + 0.5f, py = y + 0.5f;
+                const float r = (px < w * 0.5f ? d.radiusLeft : d.radiusRight) * sx;
+                const float dx = std::max({ r - px, px - (w - r), 0.f }), dy = std::max({ r - py, py - (h - r), 0.f });
+                alpha = std::clamp(r - std::hypot(dx, dy) + 0.5f, 0.f, 1.f);
+            }
+            float* o = &out.px[((size_t)y * w + x) * 4];
+            o[0] = ((color >> 16) & 255u) / 255.f * alpha; o[1] = ((color >> 8) & 255u) / 255.f * alpha;
+            o[2] = (color & 255u) / 255.f * alpha; o[3] = alpha;
+        }
+    return true;
+}
+
+bool loadAtlas() {
+    AAsset* asset = AAssetManager_open(g_app->activity->assetManager, "menu_atlas.jpg", AASSET_MODE_BUFFER);
+    if (!asset) { MENU_LOGI("Menu: falta assets/menu_atlas.jpg"); return false; }
+    const BYTE* data = static_cast<const BYTE*>(AAsset_getBuffer(asset));
+    const DWORD size = (DWORD)AAsset_getLength(asset);
+    std::vector<uint32_t> argb;
+    UINT w = 0, h = 0;
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+        IWICImagingFactory* factory = nullptr;
+        IWICStream* stream = nullptr;
+        IWICBitmapDecoder* decoder = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        IWICFormatConverter* converter = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(data), size)) &&
+            SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) &&
+            SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 &&
+            SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+            SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+            argb.resize((size_t)w * h);
+            if (FAILED(converter->CopyPixels(nullptr, w * 4, (UINT)(argb.size() * 4), reinterpret_cast<BYTE*>(argb.data())))) argb.clear();
+        }
+        if (converter) converter->Release();
+        if (frame) frame->Release();
+        if (decoder) decoder->Release();
+        if (stream) stream->Release();
+        if (factory) factory->Release();
+    }
+    if (init == S_OK || init == S_FALSE) CoUninitialize();
+    AAsset_close(asset);
+    if (argb.empty()) { MENU_LOGI("Menu: no se pudo decodificar menu_atlas.jpg"); return false; }
+    atlasScale = w / 864.f;
+    for (int i = 0; i < PIECE_COUNT; ++i) if (!makePiece(argb, (int)w, (int)h, kPieces[i], g_pieces[i])) return false;
+    MENU_LOGI("Menu: atlas cargado %ux%u", w, h);
+    return true;
+}
+
+// Lienzo en la CPU (RGBA premultiplicado), en unidades de diseno
+struct Painter {
+    float s; int w, h;
+    std::vector<float> px;
+    bool rotated = false; float rcx = 0.f, rcy = 0.f;  // giro de 180 grados alrededor de (rcx, rcy), en pixeles
+    Painter(void*, float scale, int width, int height) : s(scale), w(width), h(height), px((size_t)width * height * 4, 0.f) {}
+
+    // Mezcla (source-over) un pixel premultiplicado
+    void blend(int x, int y, float r, float g, float b, float a) {
+        if (x < 0 || y < 0 || x >= w || y >= h || a <= 0.f) return;
+        float* d = &px[((size_t)y * w + x) * 4];
+        const float k = 1.f - a;
+        d[0] = r + d[0] * k; d[1] = g + d[1] * k; d[2] = b + d[2] * k; d[3] = a + d[3] * k;
+    }
+    // Destino de la imagen -> posicion antes del giro
+    void unrotate(float& x, float& y) const { if (rotated) { x = 2.f * rcx - x; y = 2.f * rcy - y; } }
+    void bounds(float x0, float y0, float x1, float y1, int& ix0, int& iy0, int& ix1, int& iy1) const {
+        if (rotated) { const float a = 2.f * rcx - x1, b = 2.f * rcy - y1, c = 2.f * rcx - x0, d = 2.f * rcy - y0; x0 = a; y0 = b; x1 = c; y1 = d; }
+        ix0 = std::max(0, (int)std::floor(x0)); iy0 = std::max(0, (int)std::floor(y0));
+        ix1 = std::min(w, (int)std::ceil(x1)); iy1 = std::min(h, (int)std::ceil(y1));
+    }
+    void rotate(float degrees, float cx, float cy) { (void)degrees; rotated = true; rcx = cx; rcy = cy; }
+
+    // Dibuja el recorte (en pixeles de la pieza ya cargada) en el rectangulo de destino
+    void image(Piece piece, int sx, int sy, int sw, int sh, float x, float y, float width, float height, int alpha) {
+        if (sw <= 0 || sh <= 0 || width <= 0.f || height <= 0.f) return;
+        const Img& src = g_pieces[piece];
+        if (!src.w) return;
+        const float x0 = x * s, y0 = y * s, x1 = (x + width) * s, y1 = (y + height) * s, a = alpha / 255.f;
+        int ix0, iy0, ix1, iy1;
+        bounds(x0, y0, x1, y1, ix0, iy0, ix1, iy1);
+        for (int py = iy0; py < iy1; ++py)
+            for (int pxl = ix0; pxl < ix1; ++pxl) {
+                float qx = pxl + 0.5f, qy = py + 0.5f;
+                unrotate(qx, qy);  // el mismo punto antes del giro
+                if (qx < x0 || qx >= x1 || qy < y0 || qy >= y1) continue;
+                const float u = sx + (qx - x0) / (x1 - x0) * sw - 0.5f, v = sy + (qy - y0) / (y1 - y0) * sh - 0.5f;
+                const int u0 = (int)std::floor(u), v0 = (int)std::floor(v);
+                const float fu = u - u0, fv = v - v0;
+                float c[4] = { 0, 0, 0, 0 };
+                for (int k = 0; k < 4; ++k) {
+                    const int cx = std::clamp(u0 + (k & 1), sx, sx + sw - 1), cy = std::clamp(v0 + (k >> 1), sy, sy + sh - 1);
+                    const float wgt = ((k & 1) ? fu : 1.f - fu) * ((k >> 1) ? fv : 1.f - fv);
+                    const float* p = &src.px[((size_t)std::clamp(cy, 0, src.h - 1) * src.w + std::clamp(cx, 0, src.w - 1)) * 4];
+                    for (int ch = 0; ch < 4; ++ch) c[ch] += p[ch] * wgt;
+                }
+                const int ox = pxl, oy = py;
+                blend(ox, oy, c[0] * a, c[1] * a, c[2] * a, c[3] * a);
+            }
+    }
+    // Pieza estirada conservando sus esquinas: `border` en pixeles del atlas, `corner` su tamano en pantalla
+    void sliced(Piece piece, const Box& b, int border, float corner, int alpha = 255) {
+        const PieceDef& d = kPieces[piece];
+        corner = std::min({ corner, b.w * 0.5f, b.h * 0.5f });
+        auto pxv = [](int v) { return (int)std::lround(v * atlasScale); };
+        const int srcX[4] = { 0, pxv(border), pxv(d.w - border), pxv(d.w) }, srcY[4] = { 0, pxv(border), pxv(d.h - border), pxv(d.h) };
+        const float dstX[4] = { b.x, b.x + corner, b.x + b.w - corner, b.x + b.w }, dstY[4] = { b.y, b.y + corner, b.y + b.h - corner, b.y + b.h };
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                image(piece, srcX[col], srcY[row], srcX[col + 1] - srcX[col], srcY[row + 1] - srcY[row],
+                      dstX[col], dstY[row], dstX[col + 1] - dstX[col], dstY[row + 1] - dstY[row], alpha);
+    }
+    // Icono centrado cuyo lado mayor mide `size`
+    void icon(Piece piece, float cx, float cy, float size) {
+        const PieceDef& d = kPieces[piece];
+        const float k = size / std::max(d.w, d.h);
+        const int iw = (int)std::lround(d.w * atlasScale), ih = (int)std::lround(d.h * atlasScale);
+        image(piece, 0, 0, iw, ih, cx - d.w * k * 0.5f, cy - d.h * k * 0.5f, d.w * k, d.h * k, 255);
+    }
+    // Texto de GDI: se dibuja en blanco sobre negro en un DIB y el gris es la cobertura
+    void text(const std::string& value, float x, float y, float size, uint32_t color, int align, bool bold = false) {
+        if (value.empty()) return;
+        const int wide = MultiByteToWideChar(CP_UTF8, 0, value.c_str(), (int)value.size(), nullptr, 0);
+        if (wide <= 0) return;
+        std::wstring text((size_t)wide, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, value.c_str(), (int)value.size(), text.data(), wide);
+        HDC dc = CreateCompatibleDC(nullptr);
+        const int height = std::max(6, (int)std::lround(size * s));
+        HFONT font = CreateFontW(-height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                 CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        HGDIOBJ oldFont = SelectObject(dc, font);
+        SIZE extent{};
+        GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &extent);
+        const int pad = height / 2 + 4, bw = extent.cx + pad * 2, bh = extent.cy + pad * 2;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = bw; info.bmiHeader.biHeight = -bh;
+        info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (dib && bits) {
+            HGDIOBJ oldBitmap = SelectObject(dc, dib);
+            std::memset(bits, 0, (size_t)bw * bh * 4);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+            SetTextAlign(dc, TA_LEFT | TA_BASELINE | TA_NOUPDATECP);
+            TEXTMETRICW metrics{};
+            GetTextMetricsW(dc, &metrics);
+            const int baseline = pad + metrics.tmAscent;
+            TextOutW(dc, pad, baseline, text.c_str(), (int)text.size());
+            GdiFlush();
+            const float ox = (align == 1 ? x * s - extent.cx * 0.5f : align == 2 ? x * s - (float)extent.cx : x * s);
+            const int dx = (int)std::lround(ox) - pad, dy = (int)std::lround(y * s) - baseline;
+            const float a = ((color >> 24) & 255u) / 255.f, cr = ((color >> 16) & 255u) / 255.f, cg = ((color >> 8) & 255u) / 255.f, cb = (color & 255u) / 255.f;
+            const uint32_t* src = static_cast<const uint32_t*>(bits);
+            for (int ty = 0; ty < bh; ++ty)
+                for (int tx = 0; tx < bw; ++tx) {
+                    const uint32_t p = src[(size_t)ty * bw + tx];
+                    const float cover = (((p >> 16) & 255u) + ((p >> 8) & 255u) + (p & 255u)) / (3.f * 255.f) * a;
+                    if (cover > 0.f) blend(tx + dx, ty + dy, cr * cover, cg * cover, cb * cover, cover);
+                }
+            SelectObject(dc, oldBitmap);
+        }
+        if (dib) DeleteObject(dib);
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+        DeleteDC(dc);
+    }
+    void roundRect(const Box& b, float radius, uint32_t color, float stroke = 0.f) {
+        const float x0 = b.x * s, y0 = b.y * s, x1 = (b.x + b.w) * s, y1 = (b.y + b.h) * s, r = radius * s, half = stroke * s * 0.5f;
+        const float a = ((color >> 24) & 255u) / 255.f, cr = ((color >> 16) & 255u) / 255.f, cg = ((color >> 8) & 255u) / 255.f, cb = (color & 255u) / 255.f;
+        int ix0, iy0, ix1, iy1;
+        bounds(x0 - half - 1.f, y0 - half - 1.f, x1 + half + 1.f, y1 + half + 1.f, ix0, iy0, ix1, iy1);
+        const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, hx = (x1 - x0) * 0.5f - r, hy = (y1 - y0) * 0.5f - r;
+        for (int py = iy0; py < iy1; ++py)
+            for (int pxl = ix0; pxl < ix1; ++pxl) {
+                float qx = pxl + 0.5f, qy = py + 0.5f;
+                unrotate(qx, qy);
+                const float dx = std::max(std::fabs(qx - cx) - hx, 0.f), dy = std::max(std::fabs(qy - cy) - hy, 0.f);
+                const float dist = std::hypot(dx, dy) - r;  // negativo dentro
+                const float cover = stroke > 0.f ? std::clamp(half + 0.5f - std::fabs(dist), 0.f, 1.f) : std::clamp(0.5f - dist, 0.f, 1.f);
+                if (cover > 0.f) blend(pxl, py, cr * a * cover, cg * a * cover, cb * a * cover, a * cover);
+            }
+    }
+    // Sube el lienzo a la textura (RGBA, alfa premultiplicado)
+    void upload(GLuint texture, int width, int height);
+};
+#endif  // N64_WINDOWS
 
 constexpr uint32_t kWhite = 0xFFF2F3F5u, kGrey = 0xFFB4BAC4u, kDim = 0xFF8C929Cu;
 
@@ -480,6 +704,14 @@ GLint g_uColor = -1;
 int g_texW = 0, g_texH = 0, g_handleW = 0, g_handleH = 0;
 std::vector<uint8_t> g_pixels;
 
+#ifdef N64_WINDOWS
+void Painter::upload(GLuint texture, int width, int height) {
+    g_pixels.resize((size_t)width * height * 4);
+    for (size_t i = 0; i < g_pixels.size(); ++i) g_pixels[i] = (uint8_t)std::lround(std::clamp(px[i], 0.f, 1.f) * 255.f);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+}
+#else
 void uploadBitmap(JNIEnv* env, jobject bitmap, GLuint texture, int w, int h) {
     g_pixels.resize((size_t)w * h * 4);
     jobject buffer = env->NewDirectByteBuffer(g_pixels.data(), (jlong)g_pixels.size());
@@ -488,6 +720,8 @@ void uploadBitmap(JNIEnv* env, jobject bitmap, GLuint texture, int w, int h) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
     env->CallVoidMethod(bitmap, env->GetMethodID(j.bitmap, "recycle", "()V"));
 }
+void Painter::upload(GLuint texture, int w, int h) { uploadBitmap(env, bitmap, texture, w, h); }
+#endif
 
 GLuint makeTexture() {
     GLuint id = 0;
@@ -619,10 +853,14 @@ void menu_init(struct android_app* app) {
     if (app->activity->internalDataPath) g_cfgPath = std::string(app->activity->internalDataPath) + "/menu.cfg";
     loadSettings();
     if (j.ready) return;
+#ifdef N64_WINDOWS
+    j.ready = loadAtlas();
+#else
     Env scope;
     if (!scope.env) return;
     initJava(scope.env);
     j.ready = !scope.env->ExceptionCheck() && loadAtlas(scope.env);
+#endif
 }
 
 const MenuSettings& menu_settings() { return g_set; }
@@ -799,9 +1037,9 @@ void menu_draw(int width, int height) {
             Painter p(scope.env, s, handleW, handleH);
             p.roundRect({ -24.f, 0.f, kHandleW + 24.f, kHandleHalf * 2.f }, 22.f, 0xB0404248u);
             // El atlas trae la flecha hacia la izquierda: se dibuja girada media vuelta
-            scope.env->CallVoidMethod(p.canvas, scope.env->GetMethodID(j.canvas, "rotate", "(FFF)V"), 180.f, kHandleW * 0.45f * s, kHandleHalf * s);
+            p.rotate(180.f, kHandleW * 0.45f * s, kHandleHalf * s);
             p.icon(I_BACK, kHandleW * 0.45f, kHandleHalf, 36.f);
-            uploadBitmap(scope.env, p.bitmap, g_handleTex, handleW, handleH);
+            p.upload(g_handleTex, handleW, handleH);
             g_handleW = handleW; g_handleH = handleH;
         }
     }
@@ -810,7 +1048,7 @@ void menu_draw(int width, int height) {
         if (scope.env) {
             Painter p(scope.env, s, panelW, height);
             composePanel(p, kRefH);
-            uploadBitmap(scope.env, p.bitmap, g_panelTex, panelW, height);
+            p.upload(g_panelTex, panelW, height);
             g_texW = panelW; g_texH = height;
         }
     }
