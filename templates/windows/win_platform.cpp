@@ -50,7 +50,7 @@ extern "C" int __android_log_print(int priority, const char* tag, const char* fo
             g_logFile = std::fopen(path.c_str(), "w");
     }
     line[n] = '\n'; line[n + 1] = 0;
-    if (g_logFile) { std::fputs(line, g_logFile); if (priority >= ANDROID_LOG_WARN) std::fflush(g_logFile); }
+    if (g_logFile) { std::fputs(line, g_logFile); std::fflush(g_logFile); }  // el proceso se puede cerrar a la fuerza: sin perder lineas
     if (IsDebuggerPresent()) OutputDebugStringA(line);
     return n;
 }

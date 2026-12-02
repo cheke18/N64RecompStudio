@@ -1,0 +1,240 @@
+"""Compila el catalogo de ROMs a .exe de Windows y comprueba que arrancan, sin acumular disco.
+
+Por cada ROM: N64RecompCli --destino windows --exe (analisis, C, proyecto CMake y compilacion con MSVC) -> se borra
+el proyecto -> se ejecuta el .exe unos segundos (scripts/probar_exe.ps1: ventana, imagen, Start / A, vivo o no) ->
+se borra el .exe. Solo quedan las capturas reducidas (build/Release/lote_windows/) y el resumen
+build/Release/lote_windows.jsonl. Es reanudable: lo ya probado no se repite.
+
+    python scripts/probar_windows.py --desde A --hasta B       # por inicial del nombre del archivo
+    python scripts/probar_windows.py --solo "Banjo" --rehacer
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import queue
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import compilar_catalogo as android  # noqa: E402  (catalogo e identificadores de ROM)
+
+ROOT = android.ROOT
+RELEASE = android.RELEASE
+CLI = android.CLI
+TEMPLATE = android.TEMPLATE
+WORK = os.path.join(RELEASE, "win_projects", "_lote")
+OUT = os.path.join(RELEASE, "win_out", "_lote")
+SHOTS = os.path.join(RELEASE, "lote_windows")
+RESULTS = os.path.join(RELEASE, "lote_windows.jsonl")
+PROBE = os.path.join(ROOT, "scripts", "probar_exe.ps1")
+
+
+def remove(path):
+    """Borra una carpeta de trabajo; solo dentro de win_projects/_lote o win_out/_lote."""
+    absolute = os.path.abspath(path)
+    if not (absolute.startswith(os.path.abspath(WORK)) or absolute.startswith(os.path.abspath(OUT))):
+        raise RuntimeError("carpeta fuera del area de trabajo: " + path)
+
+    def writable(function, target, _):
+        os.chmod(target, 0o700)
+        function(target)
+
+    for _ in range(6):
+        if not os.path.exists(path):
+            return
+        try:
+            shutil.rmtree("\\\\?\\" + absolute, onerror=writable)
+        except OSError:
+            time.sleep(2)
+
+
+def read_results():
+    done = {}
+    if os.path.exists(RESULTS):
+        with open(RESULTS, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    done[r["rom"]] = r
+                except (ValueError, KeyError):
+                    pass
+    return done
+
+
+def save_result(r):
+    with open(RESULTS, "a", encoding="utf-8") as f:
+        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+def run(command, timeout, cwd=ROOT):
+    try:
+        p = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return -999, "TIEMPO AGOTADO (%d s)" % timeout
+
+
+def build(rom, gid, name):
+    """Deja win_out/_lote/<name>/<ID>.exe y borra el proyecto. Devuelve (resultado parcial, ruta del exe o None)."""
+    r = {"rom": os.path.basename(rom), "id": gid, "ok": False}
+    base = os.path.join(WORK, "b")
+    remove(base)
+    os.makedirs(base)
+    out = os.path.join(OUT, name)
+    remove(out)
+    started = time.time()
+    try:
+        code, text = run([CLI, "--rom", rom, "--plantilla", TEMPLATE, "--recomp", os.path.join(base, "rec"),
+                          "--proyecto", os.path.join(base, "prj"), "--destino", "windows", "--exe", out], 2400)
+        result = re.search(r"^RESULTADO (.*)$", text, re.M)
+        fields = dict(re.findall(r"(\w+)=(\S+)", result.group(1))) if result else {}
+        title = re.search(r"^JUEGO .*titulo=(.*)$", text, re.M)
+        r["titulo"] = title.group(1).strip() if title else ""
+        for key in ("funciones", "compiladas", "total", "sin_cubrir"):
+            if key in fields:
+                r[key] = int(fields[key])
+        r["compilacion_s"] = round(time.time() - started)
+        exe = os.path.join(out, gid + ".exe")
+        if code != 0 or fields.get("ok") != "1" or not os.path.exists(exe):
+            r["etapa"] = fields.get("etapa", "cli")
+            errors = [l.strip()[:260] for l in text.splitlines() if re.search(r"error|ERROR|TIEMPO", l)][:5]
+            r["error"] = errors or [l[:260] for l in text.splitlines()[-4:]]
+            return r, None
+        r["ok"] = True
+        r["exe_mb"] = round(os.path.getsize(exe) / 1048576, 1)
+        return r, exe
+    finally:
+        remove(base)  # proyecto y recompilacion: lo que mas pesa
+
+
+def log_summary(folder):
+    path = os.path.join(folder, "n64port.log")
+    info = {}
+    if not os.path.exists(path):
+        return info
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    fps = [l for l in lines if l.startswith("PERF juego=")]
+    audio = [l for l in lines if l.startswith("PERF audio:")]
+    if fps:
+        m = re.search(r"juego=([\d.]+) fps pantalla=([\d.]+)", fps[-1])
+        if m:
+            info["fps_juego"], info["fps_pantalla"] = float(m.group(1)), float(m.group(2))
+    if audio:
+        rows = []
+        for l in audio[-3:]:
+            m = re.search(r"entrada (\d+) muestras/s, salida (\d+)/s, silencio (\d+), descartadas (\d+)", l)
+            if m:
+                rows.append([int(g) for g in m.groups()])
+        if rows:
+            info["audio"] = {"entrada": max(r[0] for r in rows), "salida": max(r[1] for r in rows),
+                             "silencio": sum(r[2] for r in rows), "descartadas": sum(r[3] for r in rows)}
+    info["audio_abierto"] = any("AAudio: flujo abierto" in l for l in lines)
+    info["glerror"] = sorted({m for l in lines for m in re.findall(r"glError=(0x[1-9A-Fa-f][0-9A-Fa-f]*)", l)})
+    info["fps_lineas"] = len(fps)
+    interesting = [l[:200] for l in lines if not l.startswith("PERF") and re.search(r"ERROR|Excepcion|sin manejador|no se pudo|fall(o|ó)", l)]
+    info["avisos"] = interesting[:6]
+    info["draws"] = max([int(m) for l in lines for m in re.findall(r"draws=(\d+)", l)] or [0])
+    status = [l for l in lines if l.startswith("STATUS:")]
+    if status:  # donde se quedo el juego: ultima funcion recompilada, ultimo registro de hardware leido / escrito
+        m = re.search(r"cpuRun=(\d) fault=(\d) dma=(\d+) mmio=(\d+) sp=(\d+) draws=(\d+) lastFn=(0x\w+) lastR=(0x\w+) lastW=(0x\w+)", status[-1])
+        if m:
+            keys = ("cpu", "fallo", "dma", "mmio", "sp", "draws", "ultima_fn", "ultimo_r", "ultimo_w")
+            info["firma"] = dict(zip(keys, m.groups()))
+    boot = [l for l in lines if l.startswith("BOOTPROC") or l.startswith("ROM ")]
+    info["arranque"] = boot[:2]
+    info["hilos"] = sum(1 for l in lines if l.startswith("osCreateThread"))
+    info["interprete"] = sum(1 for l in lines if l.startswith("Interprete"))
+    return info
+
+
+def classify(r):
+    if not r.get("ok"):
+        return "no compila"
+    if not r.get("vivo"):
+        return "se cierra"
+    bright = [b for b in r.get("brillo", []) if b is not None]
+    contrast = [c for c in r.get("contraste", []) if c is not None]
+    if not bright:
+        return "sin ventana"
+    if max(contrast or [0]) < 3 and max(bright) < 8:
+        return "pantalla negra"
+    if max(contrast or [0]) < 3:
+        return "pantalla lisa"
+    return "imagen"
+
+
+def test(exe, name):
+    folder = os.path.dirname(exe)
+    code, text = run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", PROBE, "-Exe", exe,
+                      "-ShotDir", SHOTS, "-Name", name, "-Seconds", str(ARGS.segundos)], ARGS.segundos + 120)
+    data = {}
+    for line in reversed(text.splitlines()):
+        if line.startswith("{"):
+            try:
+                data = json.loads(line)
+            except ValueError:
+                pass
+            break
+    data.pop("nombre", None)
+    data.update(log_summary(folder))
+    return data
+
+
+def main():
+    global ARGS
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--carpeta", default=os.path.join(ROOT, "roms"))
+    parser.add_argument("--desde", default="A", help="inicial del nombre del archivo (incluida)")
+    parser.add_argument("--hasta", default="B", help="inicial del nombre del archivo (incluida)")
+    parser.add_argument("--solo", default="", help="solo las ROMs cuyo nombre contenga este texto")
+    parser.add_argument("--segundos", type=int, default=22)
+    parser.add_argument("--ids", default="", help="solo estos identificadores de juego, separados por comas")
+    parser.add_argument("--rehacer", action="store_true")
+    ARGS = parser.parse_args()
+
+    os.makedirs(WORK, exist_ok=True)
+    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(SHOTS, exist_ok=True)
+    lo, hi = ARGS.desde.upper(), ARGS.hasta.upper()
+    todo = [row for row in android.catalog(ARGS.carpeta)
+            if lo <= os.path.basename(row[0])[0].upper() <= hi and ARGS.solo.lower() in os.path.basename(row[0]).lower()
+            and (not ARGS.ids or row[1] in ARGS.ids.split(","))]
+    done = {} if ARGS.rehacer else read_results()
+    pendientes = [row for row in todo if os.path.basename(row[0]) not in done]
+    print("%d ROMs en el rango, %d por probar" % (len(todo), len(pendientes)), flush=True)
+
+    ready = queue.Queue(maxsize=1)  # como mucho un .exe esperando su prueba: poco disco
+
+    def producer():
+        for rom, gid, name in pendientes:
+            started = time.time()
+            r, exe = build(rom, gid, name)
+            ready.put((rom, name, r, exe))
+            print("  compilado %s (%s) en %d s: %s" % (os.path.basename(rom), gid, time.time() - started, "ok" if exe else "FALLO"), flush=True)
+        ready.put(None)
+
+    threading.Thread(target=producer, daemon=True).start()
+    while True:
+        item = ready.get()
+        if item is None:
+            break
+        rom, name, r, exe = item
+        if exe:
+            r.update(test(exe, name))
+            remove(os.path.dirname(exe))
+        r["estado"] = classify(r)
+        r["captura"] = name
+        save_result(r)
+        print("%-52s %-14s %s" % (r["rom"][:52], r["estado"], {k: r[k] for k in ("fps_juego", "audio") if k in r}), flush=True)
+    remove(WORK)
+    remove(OUT)
+    print("FIN", flush=True)
+
+
+if __name__ == "__main__":
+    main()

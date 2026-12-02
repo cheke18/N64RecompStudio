@@ -98,7 +98,29 @@ extern "C" void n64_spin_yield(void) {
     if (__builtin_expect(gsched::g_preempt.load(std::memory_order_relaxed), 0)) gsched::preemptPoint();
 }
 
+#ifdef N64_WINDOWS
+// Depuracion en Windows: las ultimas funciones recompiladas de cada hilo, para ver quien hace accesos fuera de la memoria
+static thread_local uint32_t tl_recentFn[8];
+static thread_local uint32_t tl_recentPos = 0;
+#define N64_NOTE_FUNC(v) (tl_recentFn[tl_recentPos++ & 7u] = (v))
+static void noteWildAccess(const char* what, uint32_t paddr) {
+    static std::atomic<uint32_t> s_count{ 0 };
+    const uint32_t c = ++s_count;
+    if (c != 200000u && c != 20000000u && c != 400000000u) return;
+    LOGI("ACCESO FUERA DE MEMORIA #%u (%s 0x%08X); ultimas funciones: %08X %08X %08X %08X %08X %08X %08X %08X", c, what, paddr,
+         tl_recentFn[(tl_recentPos - 1) & 7u], tl_recentFn[(tl_recentPos - 2) & 7u], tl_recentFn[(tl_recentPos - 3) & 7u], tl_recentFn[(tl_recentPos - 4) & 7u],
+         tl_recentFn[(tl_recentPos - 5) & 7u], tl_recentFn[(tl_recentPos - 6) & 7u], tl_recentFn[(tl_recentPos - 7) & 7u], tl_recentFn[(tl_recentPos - 8) & 7u]);
+}
+// Direcciones fisicas donde no hay nada: ni RDRAM (8 MiB), ni registros del RCP, ni cartucho, ni PIF
+static inline bool isUnmappedPhysical(uint32_t p) {
+    return (p >= 0x00800000u && p < 0x04000000u) || (p >= 0x04900000u && p < 0x08000000u) || (p >= 0x08100000u && p < 0x10000000u) ||
+           (p >= 0x1FC00800u);
+}
+#else
+#define N64_NOTE_FUNC(v) ((void)0)
+#endif
 extern "C" void n64_trace_func(uint32_t vram) {  // se llama en cada funcion recompilada: sin barreras de memoria
+    N64_NOTE_FUNC(vram);
     // Detiene tambien a los hilos del juego que dan vueltas sin esperar ningun mensaje
     if (__builtin_expect(g_background.load(std::memory_order_relaxed), 0)) waitWhileBackground();
     if (__builtin_expect(gsched::g_preempt.load(std::memory_order_relaxed), 0)) gsched::preemptPoint();
@@ -129,9 +151,22 @@ static void readController(uint16_t& buttons, int8_t& x, int8_t& y) {
 }
 
 #ifdef N64_WINDOWS
-static thread_local volatile int t_inCpu = 0;  // sin proteccion SIGSEGV: un fallo del codigo recompilado cierra el proceso (se registra)
-#define N64_SIGSETJMP() 0
-static void installFaultHandlers() {}
+// Equivalente de SIGSEGV + siglongjmp: un acceso no mapeado del codigo recompilado termina solo el hilo del juego
+// (g_cpuFaulted) y el resto del proceso sigue, en vez de cerrarse
+static thread_local jmp_buf t_jmpBuf;
+static thread_local volatile int t_inCpu = 0;
+static LONG CALLBACK vectoredFaultHandler(PEXCEPTION_POINTERS info) {
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    if (!t_inCpu || (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR && code != EXCEPTION_INT_DIVIDE_BY_ZERO))
+        return EXCEPTION_CONTINUE_SEARCH;
+    t_inCpu = 0;
+    longjmp(t_jmpBuf, 1);
+}
+#define N64_SIGSETJMP() setjmp(t_jmpBuf)
+static void installFaultHandlers() {
+    static std::once_flag once;
+    std::call_once(once, [] { AddVectoredExceptionHandler(1, vectoredFaultHandler); });
+}
 #else
 static thread_local sigjmp_buf t_jmpBuf;
 static thread_local volatile sig_atomic_t t_inCpu = 0;
@@ -1294,6 +1329,9 @@ extern "C" void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx) {  
 extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     g_lastMmioRead = paddr;
     g_mmioOps++;
+#ifdef N64_WINDOWS
+    if (isUnmappedPhysical(paddr)) noteWildAccess("lectura", paddr);
+#endif
     if (paddr == 0x04400010u) {
         uint32_t ticks = getN64TickCount();
         return ((ticks / 1500u) % 262u) * 2u; // VI_CURRENT sincronizado a 60 Hz
@@ -1317,6 +1355,9 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
 extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     g_lastMmioWrite = paddr;
     g_mmioOps++;
+#ifdef N64_WINDOWS
+    if (isUnmappedPhysical(paddr)) noteWildAccess("escritura", paddr);
+#endif
     if (paddr == 0x08010000u) { flashCommand(val); return; }
     if (paddr == 0x04400004u) {
         const uint32_t origin = val & 0x007FFFFFu;
@@ -1409,6 +1450,18 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         // entry.s (inicio del codigo cargado) acaba saltando a bootproc con `jr` o `jal`
         g_entryPoint = loadAddr;
         std::vector<uint32_t> regs(32, 0);
+        // Una funcion corta sin llamadas que acaba en `jr` (memset / bzero): el arranque de algunos juegos (Army Men)
+        // la llama varias veces para limpiar memoria antes de saltar a su bootproc, que es la siguiente llamada
+        auto isLeafFunction = [&](uint32_t target) {
+            if (target < loadAddr) return false;
+            const size_t at = 0x1000 + (size_t)(target - loadAddr);
+            for (size_t i = 0; i < 24 && at + i * 4 + 4 <= (size_t)size; ++i) {
+                const uint32_t insn = readBE32(buf + at + i * 4), op = insn >> 26, fn = insn & 0x3Fu;
+                if (op == 0x03u || (op == 0u && fn == 0x09u)) return false;  // jal / jalr: llama a otras
+                if (op == 0u && fn == 0x08u) return true;                    // jr
+            }
+            return false;
+        };
         for (size_t i = 0; i < 64 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
             uint32_t insn = readBE32(buf + 0x1000 + i * 4);
             uint32_t op = insn >> 26;
@@ -1420,6 +1473,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             else if (op == 0x0Du && rt > 0) regs.at(rt) = regs.at(rs) | (uint32_t)imm;
             else if (op == 0x03u) {
                 uint32_t target = (loadAddr & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+                if (target >= 0x80000400u && target < 0x80800000u && isLeafFunction(target)) continue;
                 if (target >= 0x80000400u && target < 0x80800000u) { g_entryPoint = target; LOGI("BOOTPROC (JAL) = 0x%08X", target); break; }
             } else if (op == 0u && (insn & 0x3Fu) == 0x08u) {
                 uint32_t target = regs.at(rs);

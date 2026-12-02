@@ -552,6 +552,9 @@ int cheatPages() { return std::max(1, (gameshark::count() + kCheatRows - 1) / kC
 // true si el elemento existe en la pagina visible
 bool visible(int item) {
     if (g_vrPage) return item >= VR_BACK && item <= VR_SIDE;
+#ifdef N64_WINDOWS
+    if (!g_cheatPage && (item == OPACITY || item == TOGGLE_PAD)) return false;  // no hay pantalla tactil
+#endif
     if (!g_cheatPage) return item <= CHEATS && (item != FRAME_RATE || g_fpsAdjustable) && (item != CHEATS || gameshark::count() > 0);
     if (item >= CH_ROW0 && item < CH_ROW0 + kCheatRows) return g_page * kCheatRows + item - CH_ROW0 < gameshark::count();
     if (item == CH_PREV || item == CH_NEXT) return cheatPages() > 1;
@@ -659,11 +662,18 @@ void composePanel(Painter& p, float height) {
         button(p, CHEATS, active ? "Mods / Trucos (" + std::to_string(active) + ")" : "Mods / Trucos", active > 0, PIECE_COUNT, 30.f);
     }
 
+#ifdef N64_WINDOWS
+    p.icon(I_PAD, 72.f, 160.f, 44.f);
+    p.text("Teclado y mando", 112.f, 171.f, 32.f, kGrey, j.alignLeft, true);
+    p.text("Esc: menú  ·  Alt+Enter: pantalla completa", 48.f, 222.f, 26.f, kWhite, j.alignLeft);
+    p.text("Flechas: stick  ·  X: A  ·  C: B  ·  Z: Z  ·  Enter: Start", 48.f, 262.f, 24.f, kDim, j.alignLeft);
+#else
     p.icon(I_PAD, 72.f, 160.f, 44.f);
     p.text("Controles táctiles", 112.f, 171.f, 32.f, kGrey, j.alignLeft, true);
     slider(p, OPACITY, g_set.padOpacity);
     p.text(std::to_string(g_set.padOpacity) + " %", 645.f, 245.f, 30.f, kWhite, j.alignRight);
     button(p, TOGGLE_PAD, g_set.padOpacity > 0 ? "Ocultar" : "Mostrar", false, PIECE_COUNT, 30.f);
+#endif
 
     p.icon(I_STATE, 72.f, 318.f, 40.f);
     p.text("Estados guardados", 112.f, 330.f, 32.f, kGrey, j.alignLeft, true);

@@ -311,6 +311,29 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
         if (g_background.load()) { Sleep(30); continue; }  // minimizada: ni dibuja ni consulta
         pollXInput();
         detectFrameRate();
+        static uint64_t s_statusAt = 0;
+        if (perfNowNs() - s_statusAt >= 2000000000ull) {  // cada 2 s: donde esta el juego (para depurar arranques que no avanzan)
+            s_statusAt = perfNowNs();
+            LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u lastFn=0x%08X lastR=0x%08X lastW=0x%08X",
+                 g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(), g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(),
+                 rcp_hle_get_draw_calls(), g_lastFuncCall.load(), g_lastMmioRead.load(), g_lastMmioWrite.load());
+            std::string waiting;  // colas con un hilo bloqueado y el evento de libultra que las alimenta (si lo hay)
+            {
+                std::lock_guard<std::mutex> lk(g_mqMutex);
+                static const char* const kEvent[16] = { "?", "?", "?", "?", "SP", "SI", "AI", "VI", "PI", "DP", "?", "?", "?", "?", "?", "?" };
+                for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it)) {
+                    char entry[64];
+                    std::snprintf(entry, sizeof(entry), " 0x%08X", *it);
+                    waiting += entry;
+                    for (int e = 0; e < OS_EVENT_COUNT; ++e) if (g_osEvents[e].mq == *it) waiting += std::string("(") + kEvent[e] + ")";
+                }
+                char events[160];
+                std::snprintf(events, sizeof(events), "eventos: SP=0x%08X SI=0x%08X AI=0x%08X VI=0x%08X PI=0x%08X DP=0x%08X nativos=%d", g_osEvents[OS_EVENT_SP].mq,
+                              g_osEvents[OS_EVENT_SI].mq, g_osEvents[OS_EVENT_AI].mq, g_osEvents[OS_EVENT_VI].mq, g_osEvents[OS_EVENT_PI].mq,
+                              g_osEvents[OS_EVENT_DP].mq, (int)g_nativeEvents.load());
+                LOGI("STATUS2: %s | esperando:%s", events, waiting.c_str());
+            }
+        }
         const uint64_t idle0 = perfNowNs();
         const uint32_t seq = rcp_hle_wait_frame(frameSeq, 4);
         g_renderPerf.idleNs += perfNowNs() - idle0;

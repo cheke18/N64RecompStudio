@@ -1088,6 +1088,7 @@ void main(){
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glUseProgram(g_rcpProg); glUniform1i(uTex, 0); glUniform1i(uTex1, 1);
         GLint linked = 0, depthBits = 0; glGetProgramiv(g_rcpProg, GL_LINK_STATUS, &linked); glGetIntegerv(GL_DEPTH_BITS, &depthBits);
+        while (glGetError() != GL_NO_ERROR) {}  // el nucleo de OpenGL de Windows no admite GL_DEPTH_BITS: que no quede como error del siguiente aviso
         RCP_LOGI("RCP GL init: link=%d depthBits=%d", linked, depthBits);
     }
     glBindVertexArray(g_rcpVao); glBindBuffer(GL_ARRAY_BUFFER, g_rcpVbo);
