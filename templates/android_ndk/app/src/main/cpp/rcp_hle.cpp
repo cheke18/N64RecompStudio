@@ -825,6 +825,20 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
     while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768)) {
         uint32_t w0 = rdBE32(rdram, pc), w1 = rdBE32(rdram, pc+4); pc += 8; uint8_t op = (uint8_t)(w0 >> 24);
+#ifdef N64_WINDOWS
+        {   // depuracion: que comandos grafico envia el juego (histograma de codigos, cada 400 tareas)
+            static uint32_t s_hist[256]; static uint32_t s_tasks = 0, s_lastTask = ~0u;
+            ++s_hist[op];
+            if (s_lastTask != g_perfTasks) {
+                s_lastTask = g_perfTasks;
+                if (++s_tasks % 400 == 0) {
+                    char line[1500]; int n = 0;
+                    for (int c = 0; c < 256 && n < 1400; ++c) if (s_hist[c]) n += std::snprintf(line + n, sizeof(line) - n, " %02X:%u", c, s_hist[c]);
+                    RCP_LOGI("OPCODES (ucode %s):%s", f2 ? "F3DEX2" : ex ? "F3DEX" : "Fast3D", line);
+                }
+            }
+        }
+#endif
         if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
             const Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
             f2 = next == UCODE_F3DEX2; ex = next == UCODE_F3DEX; g_f3dex2 = f2;
