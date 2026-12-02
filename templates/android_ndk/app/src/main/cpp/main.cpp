@@ -111,6 +111,15 @@ static void noteWildAccess(const char* what, uint32_t paddr) {
          tl_recentFn[(tl_recentPos - 1) & 7u], tl_recentFn[(tl_recentPos - 2) & 7u], tl_recentFn[(tl_recentPos - 3) & 7u], tl_recentFn[(tl_recentPos - 4) & 7u],
          tl_recentFn[(tl_recentPos - 5) & 7u], tl_recentFn[(tl_recentPos - 6) & 7u], tl_recentFn[(tl_recentPos - 7) & 7u], tl_recentFn[(tl_recentPos - 8) & 7u]);
 }
+// Un hilo que da vueltas leyendo o escribiendo hardware / cartucho sin parar: aviso con las ultimas funciones recompiladas
+static void noteHotMmio(uint32_t paddr) {
+    static std::atomic<uint32_t> s_hot{ 0 };
+    const uint32_t c = ++s_hot;
+    if (c != 30000000u && c != 300000000u) return;
+    LOGI("MMIO CALIENTE #%u (0x%08X); ultimas funciones: %08X %08X %08X %08X %08X %08X %08X %08X", c, paddr,
+         tl_recentFn[(tl_recentPos - 1) & 7u], tl_recentFn[(tl_recentPos - 2) & 7u], tl_recentFn[(tl_recentPos - 3) & 7u], tl_recentFn[(tl_recentPos - 4) & 7u],
+         tl_recentFn[(tl_recentPos - 5) & 7u], tl_recentFn[(tl_recentPos - 6) & 7u], tl_recentFn[(tl_recentPos - 7) & 7u], tl_recentFn[(tl_recentPos - 8) & 7u]);
+}
 // Direcciones fisicas donde no hay nada: ni RDRAM (8 MiB), ni registros del RCP, ni cartucho, ni PIF
 static inline bool isUnmappedPhysical(uint32_t p) {
     return (p >= 0x00800000u && p < 0x04000000u) || (p >= 0x04900000u && p < 0x08000000u) || (p >= 0x08100000u && p < 0x10000000u) ||
@@ -1331,6 +1340,7 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     g_mmioOps++;
 #ifdef N64_WINDOWS
     if (isUnmappedPhysical(paddr)) noteWildAccess("lectura", paddr);
+    noteHotMmio(paddr);
 #endif
     if (paddr == 0x04400010u) {
         uint32_t ticks = getN64TickCount();
@@ -1357,6 +1367,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     g_mmioOps++;
 #ifdef N64_WINDOWS
     if (isUnmappedPhysical(paddr)) noteWildAccess("escritura", paddr);
+    noteHotMmio(paddr);
 #endif
     if (paddr == 0x08010000u) { flashCommand(val); return; }
     if (paddr == 0x04400004u) {

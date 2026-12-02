@@ -654,6 +654,27 @@ namespace
         return calls == 2 && saved[0] && saved[1] && saved[2] && queue && message && retraces;
     }
 
+    // osPiStartDma de la libultra con marco pequeno (Aidyn Chronicles, A Bug's Life...): arma el OSIoMesg igual que la de IDO
+    // (tipo 0xB / 0xC en el campo 0x0, prioridad en 0x2, cola de retorno 0x4, RAM 0x8, cartucho 0xC, tamano 0x10) pero lee
+    // sus argumentos 5..7 de la pila con otro marco, asi que no coincide con la firma de marco -0x28
+    bool isCompactPiStartDma(const std::string& body)
+    {
+        if (body.size() > 6000 || body.find("break       7") != std::string::npos || body.find("n64_os_pi_start_dma") != std::string::npos) return false;
+        auto has = [&body](const std::string& pattern) { return std::regex_search(body, std::regex(pattern)); };
+        if (!has(R"(\$zero, 0xB\n)") || !has(R"(\$zero, 0xC\n)")) return false;
+        std::smatch m;
+        if (!std::regex_search(body, m, std::regex(R"(sh\s+\$\w+, 0x0\(\$(\w+)\))"))) return false;
+        const std::string base = m[1].str();
+        if (!has("sb\\s+\\$a1, 0x2\\(\\$" + base + "\\)")) return false;
+        for (const char* offset : { "0x4", "0x8", "0xC", "0x10" })
+            if (!has(std::string("sw\\s+\\$\\w+, ") + offset + "\\(\\$" + base + "\\)")) return false;
+        // los tres ultimos argumentos (RAM, tamano, cola) vienen de la pila del llamador
+        std::set<std::string> stackArgs;
+        const std::regex stackLoad(R"(lw\s+\$\w+, (0x(?:2|3)[0-9A-F])\(\$sp\))");
+        for (std::sregex_iterator it(body.begin(), body.end(), stackLoad), end; it != end; ++it) stackArgs.insert((*it)[1].str());
+        return stackArgs.size() >= 3;
+    }
+
     // Reconoce por su codigo (libultra compilada con IDO) las dos funciones que registran colas de eventos
     const char* libultraEventHook(const std::string& body)
     {
@@ -1552,6 +1573,14 @@ copiedCount++;
                              body.find("0x38($sp)") != std::string::npos &&
                              body.find("0x40($sp)") != std::string::npos &&
                              body.find("n64_os_pi_start_dma") == std::string::npos)
+                    {
+                        std::string hook = "\n    n64_os_pi_start_dma(rdram, ctx); return;";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        modifiedOs = true;
+                    }
+                    // osPiStartDma con otro marco de pila (ver isCompactPiStartDma)
+                    else if (isCompactPiStartDma(body))
                     {
                         std::string hook = "\n    n64_os_pi_start_dma(rdram, ctx); return;";
                         fullC.insert(bodyStart + 1, hook);

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <string>
+#include <set>
 #include <chrono>
 #include <condition_variable>
 
@@ -90,7 +91,7 @@ static uint32_t g_texVersion = 0, g_parseFrame = 0;      // solo el parser
 static uint32_t g_evictions = 0;                         // protegido por g_triMutex
 static std::atomic<bool> g_trimRequested{ false };
 static std::atomic<bool> g_glLost{ false };
-static uint32_t g_fogColor = 0;
+static uint32_t g_fogColor = 0, g_blendColor = 0;
 static float g_fogMul = 0.f, g_fogOffset = 0.f;
 static uint8_t g_primLod = 0;
 static int g_curTex1 = 0;
@@ -908,6 +909,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBCu && (w0&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
             else if (op == 0xBCu && (w0&0xFFu)==2u) g_numDirLights = std::max(0, std::min((int)((w1 - 0x80000000u)/32u) - 1, 7));  // G_MW_NUMLIGHT
         }
+        if (op == 0xF9u) g_blendColor = w1;  // G_SETBLENDCOLOR (Banjo-Kazooie: siempre 0,0,0 con alfa 0x80, el umbral del alfa)
         if (op == 0xFAu) { g_primColor = w1; g_primLod = (uint8_t)(w0 & 0xFFu); }  // G_SETPRIMCOLOR (RGBA, LOD)
         else if (op == 0xF8u) g_fogColor = w1;                    // G_SETFOGCOLOR
         else if (op == 0xFBu) g_envColor = w1;                    // G_SETENVCOLOR
