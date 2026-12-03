@@ -195,3 +195,15 @@
 - **Histograma de comandos graficos (Windows, 2-dic-2026)**: `rcp_hle.cpp` vuelca en el registro (`N64_LOG=1`) cada 400 tareas cuantas veces aparece cada codigo de la lista de visualizacion (`OPCODES (ucode ...)`). Banjo-Kazooie usa F3DEX con triangulos, 2 FILLRECT por tarea y `G_SETBLENDCOLOR` (0xF9, 6400 veces), que el HLE no trata; no usa TEXRECT. El cielo negro de su introduccion puede ser correcto o no: sin una captura de referencia no se pudo decidir. Aidyn Chronicles: la funcion del juego que lee del cartucho es asincrona y el descompresor arranca antes de la DMA (los mensajes falsos de `pulseOsEventQueues` adelantan la espera); retrasar 66 ms el primer mensaje falso no cambio nada y se descarto.
 
 - **Ronda 2 del bloque A-B (2-dic-2026)**: `isCompactPiStartDma` (exportador) engancha `osPiStartDma` compilado con marco -0x18 (los argumentos 5..7 se leen de 0x28/0x2C/0x30($sp) tras el marco): Aidyn Chronicles deja de descomprimir ceros, abre el audio y lanza una tarea del RSP, pero un hilo salta a 0x03400008 (LOOKUP sin funcion). A Bug's Life, Army Men Air Combat y Bust-A-Move 99 son otra causa (bucles sobre punteros basura; Air Combat limpia un framebuffer de la tabla 0x800B7934). `G_SETBLENDCOLOR` solo lleva (0,0,0,0x80) en Banjo-Kazooie: no explica el cielo negro. Nuevas ayudas de depuracion de Windows en el registro: `MMIO CALIENTE` (ultimas 8 funciones cuando un hilo supera 30 M de accesos a hardware) y `ACCESO FUERA DE MEMORIA`. Cuidado al probar: la Lupa de Windows activa (por una tecla pulsada) amplia las capturas del script.
+
+---
+
+## Sesión de pruebas en Windows y ajustes locales (02–03 Dic 2026)
+- **Textos 2D y subtítulos nítidos (cp_hle.cpp):** Se añadió rastreo de rectángulos 2D (g_isRect) en G_TEXRECT / G_TEXRECTFLIP para forzar muestreo puntual (GL_NEAREST), dejando nítidos los diálogos de *Zelda: Ocarina of Time* (escena del Árbol Deku con Navi) y demás juegos F3DEX2.
+- **Audio WASAPI en Windows (	emplates/windows/win_platform.cpp):** Búfer de evento ajustado a 350000 (35 ms) en IAudioClient::Initialize para estabilizar la entrega de muestras PCM a 32006 Hz sin cortes al pulsar Start.
+- **Soporte nativo DualSense PS5 en Windows (	emplates/windows/win_entry.cpp):** Añadida lectura vía joyGetPosEx (winmm.dll) como respaldo automático cuando no hay mando XInput conectado, soportando DualSense por USB y Bluetooth (sticks, cruceta, botones principales y botón Create/PS para abrir el menú lateral).
+- **Pendientes anotados para próximas sesiones:**
+  1. Remapeo de controles configurable desde menu_overlay.cpp (guardado por GameID).
+  2. Giroscopio del DualSense PS5 (HID USB  x01 / Bluetooth  x31) configurable en el menú lateral.
+  3. Opciones de calidad gráfica en cp_hle.cpp / menu_overlay.cpp: resolución interna (1x, 2x, 3x, 4x), suavizado de bordes (MSAA 2x/4x) y caché/precarga de shaders (shaders_<GameID>.bin).
+  4. Continuar barrido alfabético G–Z en Windows (.exe) cuando se renueve Claude el sábado al mediodía.

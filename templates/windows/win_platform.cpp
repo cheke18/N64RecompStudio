@@ -331,7 +331,7 @@ aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder* b, AAudioStr
         format.nBlockAlign = 4; format.nAvgBytesPerSec = format.nSamplesPerSec * 4;
         // El sistema convierte la frecuencia del juego (p. ej. 32006 Hz) a la de la tarjeta
         const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        if (FAILED(s->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format, nullptr))) break;
+        if (FAILED(s->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 350000, 0, &format, nullptr))) break;
         s->event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         s->quit = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         if (FAILED(s->client->SetEventHandle(s->event))) break;
