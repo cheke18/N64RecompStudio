@@ -207,3 +207,21 @@
   2. Giroscopio del DualSense PS5 (HID USB  x01 / Bluetooth  x31) configurable en el menú lateral.
   3. Opciones de calidad gráfica en cp_hle.cpp / menu_overlay.cpp: resolución interna (1x, 2x, 3x, 4x), suavizado de bordes (MSAA 2x/4x) y caché/precarga de shaders (shaders_<GameID>.bin).
   4. Continuar barrido alfabético G–Z en Windows (.exe) cuando se renueve Claude el sábado al mediodía.
+---
+
+## Sesión de controles, gráficos HD y Mod&TextFinder (03–04 Dic 2026)
+- **Submenú de Controles, Remapeo y Giroscopio DualSense (`menu_overlay.cpp`, `win_main.inc`):**
+  - Añadido submenú *Controles y Mando* en el menú lateral con remapeo interactivo de botones guardado por `GameID` (`controls_<GameID>.cfg`).
+  - Lectura directa HID del DualSense PS5 (USB reporte `0x01` y Bluetooth reporte `0x31`) con visor gráfico en vivo de sticks analógicos y giroscopio/acelerómetro dentro del menú, más apuntado por giroscopio configurable (`Off`, `Siempre`, `Al apuntar`).
+- **Opciones gráficas avanzadas en Windows (`rcp_hle.cpp`, `win_platform.cpp`):**
+  - Añadida resolución interna escalable (`1x Nativa`, `2x`, `3x`, `4x 4K`), suavizado de bordes (`MSAA Off / 2x / 4x`) y precarga/caché de programas GLSL por juego (`shaders_<GameID>.bin`).
+- **Gestor de Texturas HD en el Studio y cargador WIC (`GameSummary.cpp`, `RomPatcher.cpp`, `AndroidExporter.cpp`, `rcp_hle.cpp`):**
+  - Añadida 4.ª columna `TEXTURAS HD` en el Resumen de `N64RecompStudio` leyendo carpetas en `mods/<GAMEID>/Texturas/`, con casillas de selección (`Incluir en el port`) y copia de imágenes `.png/.bmp/.jpg` hacia `assets/hires_texture/` al exportar.
+  - Implementado cargador WIC (`tryLoadHdTexture`) en `rcp_hle.cpp` con registro de diagnóstico en `hires_status.txt`.
+- **N64 `Mod&TextFinder.exe` e integración en el Studio (`ModFinder/ModFinder.cs`, `ModFinder/build.bat`, `src/main.cpp`):**
+  - Herramienta renombrada a `Mod&TextFinder.exe` y enlazada desde un botón directo **`Abrir Mod&TextFinder`** en el panel de pasos de `N64RecompStudio.exe`.
+  - Añadido selector de fuentes de búsqueda (*romhacking.net*, *GBAtemp HD*, *Emulation Wiki Catálogo HD*, *EvilGames Reloaded*), tema **Modo Oscuro / Modo Día** (`DwmSetWindowAttribute` + encabezados personalizados) y traductor en vivo **Español / English**, guardados en `mods/modfinder.ini`.
+- **Pendientes para la sesión del sábado (Claude):**
+  1. Afinar la coincidencia de hashes CRC32 de Rice/GLideN64 en `rcp_hle.cpp` (`tryLoadHdTexture`, especialmente texturas paletizadas `_ciByRGBA.png` como en `GoldenEye_007_HD_Pack_1`) revisando `hires_status.txt`.
+  2. Mantener marcadas las casillas de `TEXTURAS HD` tras compilar en `GameSummary` y añadir soporte opcional para archivos `.hts` comprimidos de GLideN64.
+  3. Continuar el barrido alfabético G–Z de compatibilidad en Windows (`.exe`).

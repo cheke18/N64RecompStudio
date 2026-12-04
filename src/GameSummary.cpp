@@ -122,7 +122,7 @@ namespace
             wrapped(ImGui::GetStyle().Colors[ImGuiCol_TextDisabled],
                     T("No hay ninguno en mods/" + state.header.gameId + "/" + type + "."));
         }
-        const bool cheats = std::strcmp(type, "Trucos") == 0;
+        const bool cheats = std::strcmp(type, "Trucos") == 0; const bool textures = std::strcmp(type, "Texturas") == 0;
         for (size_t m = 0; m < state.mods.size(); ++m)
         {
             const ModEntry& mod = state.mods[m];
@@ -130,7 +130,17 @@ namespace
             ImGui::PushID(static_cast<int>(m));
             wrapped(kBlue, mod.name);
             if (!mod.language.empty()) ImGui::TextDisabled("%s", T("Idioma: " + mod.language));
-            if (cheats)
+            if (textures)
+            {
+                auto it = std::find(state.selectedTextures.begin(), state.selectedTextures.end(), mod.name);
+                bool checked = (it != state.selectedTextures.end());
+                if (ImGui::Checkbox(("Incluir en el port##tex_" + mod.name).c_str(), &checked))
+                {
+                    if (checked && it == state.selectedTextures.end()) state.selectedTextures.push_back(mod.name);
+                    else if (!checked && it != state.selectedTextures.end()) state.selectedTextures.erase(it);
+                }
+            }
+            else if (cheats)
             {
                 const std::string summary = std::to_string(mod.cheats.size()) + (mod.cheats.size() == 1 ? " truco" : " trucos") +
                     (mod.unsupportedCheats ? " (" + std::to_string(mod.unsupportedCheats) + " no admitidos)" : std::string());
@@ -315,7 +325,7 @@ SummaryAction drawSummary(StudioState& state, bool busy)
     ImGui::Separator();
     const float footer = ImGui::GetFrameHeightWithSpacing() * 2.0f + 8.0f;
     const float height = std::max(190.0f, ImGui::GetContentRegionAvail().y - footer);
-    const float column = (ImGui::GetContentRegionAvail().x - spacing * 2.0f) / 3.0f;
+    const float column = (ImGui::GetContentRegionAvail().x - spacing * 3.0f) / 4.0f;
     ImGui::BeginDisabled(busy);
     ImGui::PushID(h.gameId.c_str());  // otro juego empieza con las listas arriba y plegadas
     drawModColumn(state, "Traducciones", "TRADUCCIONES", column, height);
@@ -323,6 +333,8 @@ SummaryAction drawSummary(StudioState& state, bool busy)
     drawModColumn(state, "Hacks", "HACKS", column, height);
     ImGui::SameLine();
     drawModColumn(state, "Trucos", "TRUCOS", column, height);
+    ImGui::SameLine();
+    drawModColumn(state, "Texturas", "TEXTURAS HD", column, height);
     ImGui::PopID();
 
     const int marked = static_cast<int>(std::count(state.selected.begin(), state.selected.end(), 1));

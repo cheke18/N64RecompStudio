@@ -42,6 +42,7 @@ struct StudioState
     std::vector<ModPatch> patches;
     std::vector<char> selected;           // parches marcados (paralelo a `patches`)
     std::vector<std::string> applied;     // parches de la copia cargada
+    std::vector<std::string> selectedTextures; // paquetes de Texturas HD marcados
     std::string apkPath;                  // ultimo APK compilado de este juego
     StageState stages[StageCount] = {};
     Notice notice;

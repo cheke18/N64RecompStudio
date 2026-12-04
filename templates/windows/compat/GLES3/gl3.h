@@ -35,6 +35,15 @@ typedef ptrdiff_t GLintptr;
 #define GL_VERTEX_ARRAY_BINDING 0x85B5
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_RGBA8 0x8058
+#define GL_RENDERBUFFER 0x8D41
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_DEPTH_ATTACHMENT 0x8D00
+#define GL_DEPTH_COMPONENT24 0x81A6
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#define GL_PROGRAM_BINARY_LENGTH 0x8741
+#define GL_PROGRAM_BINARY_RETRIEVABLE_HINT 0x8257
 
 #ifdef __cplusplus
 extern "C" {
@@ -73,6 +82,21 @@ extern void (APIENTRY* glUniform4i)(GLint, GLint, GLint, GLint, GLint);
 extern void (APIENTRY* glUniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat*);
 extern void (APIENTRY* glUseProgram)(GLuint);
 extern void (APIENTRY* glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
+extern void (APIENTRY* glGenFramebuffers)(GLsizei, GLuint*);
+extern void (APIENTRY* glDeleteFramebuffers)(GLsizei, const GLuint*);
+extern void (APIENTRY* glBindFramebuffer)(GLenum, GLuint);
+extern void (APIENTRY* glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+extern void (APIENTRY* glFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
+extern GLenum (APIENTRY* glCheckFramebufferStatus)(GLenum);
+extern void (APIENTRY* glGenRenderbuffers)(GLsizei, GLuint*);
+extern void (APIENTRY* glDeleteRenderbuffers)(GLsizei, const GLuint*);
+extern void (APIENTRY* glBindRenderbuffer)(GLenum, GLuint);
+extern void (APIENTRY* glRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
+extern void (APIENTRY* glRenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+extern void (APIENTRY* glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+extern void (APIENTRY* glProgramParameteri)(GLuint, GLenum, GLint);
+extern void (APIENTRY* glGetProgramBinary)(GLuint, GLsizei, GLsizei*, GLenum*, void*);
+extern void (APIENTRY* glProgramBinary)(GLuint, GLenum, const void*, GLsizei);
 void n64_glShaderSourceCompat(GLuint shader, GLsizei count, const GLchar* const* strings, const GLint* lengths);
 void n64_glClearDepthf(GLfloat depth);
 #ifdef __cplusplus

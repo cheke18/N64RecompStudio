@@ -1,4 +1,4 @@
-﻿#ifndef RCP_HLE_H
+#ifndef RCP_HLE_H
 #define RCP_HLE_H
 
 #include <stdint.h>
@@ -25,6 +25,7 @@ void rcp_hle_trim_textures(void);
 void rcp_hle_set_vi_width(uint32_t width);
 // 0 = imagen 4:3 centrada; 1 = estirada a toda la pantalla
 void rcp_hle_set_stretch(int stretch);
+void rcp_hle_set_quality(int scale, int msaa, int shaderCache, const char* cacheDir);
 // Espera hasta `timeoutMs` a un cuadro distinto de `lastSeq`; devuelve el numero del ultimo entregado
 uint32_t rcp_hle_wait_frame(uint32_t lastSeq, uint32_t timeoutMs);
 

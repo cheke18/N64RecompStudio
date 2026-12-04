@@ -540,6 +540,7 @@ static void loadSaves(const char* dir) {
     formatControllerPak(g_pak.data);  // lo sustituye el archivo guardado, si existe
     g_saveDir = romSaveDir(dir);
     LOGI("Partidas de esta ROM en: %s", g_saveDir.empty() ? "(sin carpeta: no se guardara)" : g_saveDir.c_str());
+    if (!g_saveDir.empty()) menu_set_controls_folder(g_saveDir.c_str());
     // Juegos conocidos con EEPROM de 16 Kbit; el resto se declara de 4 Kbit (se guardan 2 KB en ambos casos)
     static const char* const k16k[] = { "NB7", "NDO", "NFU", "NPD", "NMV", "NMX" };
     for (const char* id : k16k)
@@ -2313,8 +2314,9 @@ static void stateTick() {
 
 static void applySettings() {
     rcp_hle_set_stretch(menu_settings().fullScreen);
+    rcp_hle_set_quality(menu_settings().renderScale, menu_settings().msaaSamples, menu_settings().shaderCache ? 1 : 0, g_saveDir.empty() ? nullptr : g_saveDir.c_str());
     audio_out_set_volume(menu_settings().volume);
-    const int fps = g_supports60.load() ? menu_settings().fpsLimit : 0;  // sin la opcion manda el ritmo del juego
+    const int fps = (g_supports60.load() && g_defaultRetraces.load() <= 2u) ? menu_settings().fpsLimit : 0;
     g_frameRetraces = fps == 30 ? 2u : fps == 60 ? 1u : g_defaultRetraces.load();
     g_padDirty = true;
 }

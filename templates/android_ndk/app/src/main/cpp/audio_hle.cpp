@@ -258,7 +258,7 @@ void envMixerNead(uint32_t w0, uint32_t w1) {
             add(dryLeft + i * 2u, left); add(dryRight + i * 2u, right);
             add(wetLeft + i * 2u, left2); add(wetRight + i * 2u, right2);
         }
-        for (int c = 0; c < 3; ++c) g_au.envValue[c] = (uint16_t)(g_au.envValue[c] + g_au.envStep[c]);
+        for (int c = 0; c < 3; ++c) g_au.envValue[c] = (uint16_t)std::clamp<int32_t>((int32_t)g_au.envValue[c] + (int16_t)g_au.envStep[c], 0, 0xFFFF);
     }
 }
 
@@ -284,7 +284,30 @@ bool isNeadList(const uint8_t* r, uint32_t list, uint32_t size) {
 bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
     const uint32_t flags = (w0 >> 16) & 0xFFu, address = w1 & kRdramMask;
     switch (w0 >> 24) {
-        case 0x00: case 0x07: case 0x09: break;                                          // sin efecto
+        case 0x00: case 0x09: break;                                                     // sin efecto
+        case 0x07: {                                                                     // A_FILTER (NEAD FIR 7-tap)
+            static int16_t s_fTap[8] = {};
+            static uint32_t s_fCount = 0;
+            if (flags == 2) {
+                s_fCount = w0 & 0xFFFFu;
+                for (int i = 0; i < 8; ++i) s_fTap[i] = ramRead16(r, address + i * 2u);
+            } else if (flags == 0 && s_fCount > 0) {
+                const uint32_t dmem = w0 & 0xFFFFu;
+                const uint32_t samples = alignUp(s_fCount, 16) / 2u;
+                int32_t h[6] = {};
+                if (address) for (int i = 0; i < 6; ++i) h[i] = ramRead16(r, address + i * 2u);
+                for (uint32_t n = 0; n < samples; ++n) {
+                    const int32_t x = dmemRead(dmem + n * 2u);
+                    const int64_t acc = (int64_t)s_fTap[0] * h[0] + (int64_t)s_fTap[1] * h[1] + (int64_t)s_fTap[2] * h[2]
+                                      + (int64_t)s_fTap[3] * h[3] + (int64_t)s_fTap[4] * h[4] + (int64_t)s_fTap[5] * h[5]
+                                      + (int64_t)s_fTap[6] * x;
+                    dmemWrite(dmem + n * 2u, clamp16(acc >> 14));
+                    h[0] = h[1]; h[1] = h[2]; h[2] = h[3]; h[3] = h[4]; h[4] = h[5]; h[5] = x;
+                }
+                if (address) for (int i = 0; i < 6; ++i) ramWrite16(r, address + i * 2u, (int16_t)h[i]);
+            }
+            break;
+        }
         case 0x01: adpcm(r, flags, address, (flags & 0x04u) != 0); break;
         case 0x02: clearBuffer(w0 & 0xFFFFu, w1 & 0xFFFu); break;
         case 0x04: {                                                                     // ADDMIXER
@@ -315,7 +338,31 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
                 g_au.out = out; g_au.count = count;
             } else if (g_au.count) interleave(w1 >> 16, w1 & 0xFFFFu);
             break;
-        case 0x0E: poleFilter(r, flags, (int16_t)w0, address); break;
+        case 0x0E: {                                                                     // A_FILTER (NEAD)
+            static int16_t s_filterTable[8] = {};
+            if (flags == 2) {
+                for (int i = 0; i < 8; ++i) s_filterTable[i] = ramRead16(r, address + i * 2u);
+            } else {
+                const uint32_t count = alignUp(w0 & 0xFFFFu, 16);
+                int32_t prev2 = (flags & A_INIT) ? 0 : ramRead16(r, address + 4u);
+                int32_t prev1 = (flags & A_INIT) ? 0 : ramRead16(r, address + 6u);
+                for (uint32_t done = 0; done < count; done += 16) {
+                    int32_t inS[8];
+                    int16_t outS[8];
+                    for (int i = 0; i < 8; ++i) inS[i] = dmemRead(g_au.in + done + i * 2u);
+                    for (int i = 0; i < 8; ++i) {
+                        int64_t acc = (int64_t)inS[i] * s_filterTable[0] + (int64_t)prev2 * s_filterTable[6] + (int64_t)prev1 * s_filterTable[7];
+                        for (int k = 0; k < i; ++k) acc += (int64_t)inS[k] * s_filterTable[i - k];
+                        outS[i] = clamp16(acc >> 15);
+                    }
+                    prev2 = outS[6]; prev1 = outS[7];
+                    for (int i = 0; i < 8; ++i) dmemWrite(g_au.in + done + i * 2u, outS[i]);
+                }
+                ramWrite16(r, address + 4u, (int16_t)prev2);
+                ramWrite16(r, address + 6u, (int16_t)prev1);
+            }
+            break;
+        }
         case 0x0F: g_au.loop = address; break;
         case 0x10: {                                                                     // copia de bloques
             uint32_t blocks = (w0 >> 16) & 0xFFu, from = w0 & 0xFFFFu, to = w1 >> 16;
@@ -365,7 +412,7 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
 
 // ---- Salida: anillo sin bloqueos (un productor, un consumidor) y AAudio ----------------------
 constexpr uint32_t kRingFrames = 1u << 14;     // ~0,5 s a 32 kHz
-constexpr uint32_t kCushionFrames = 1024;      // colchon que no se le cuenta al juego (~32 ms)
+constexpr uint32_t kCushionFrames = 768;      // colchon que no se le cuenta al juego (~32 ms)
 uint32_t g_ring[kRingFrames];                  // trama = izquierdo (bajo) | derecho (alto)
 std::atomic<uint32_t> g_head{ 0 }, g_tail{ 0 };
 std::atomic<uint32_t> g_rate{ 32000 }, g_deviceRate{ 0 }, g_peak{ 0 };
@@ -440,7 +487,7 @@ void ensureStreamLocked() {
     if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) { g_retryAt = nowMs() + 2000; return; }
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(builder, 2);
-#ifdef N64_QUEST
+#if defined(N64_QUEST) || defined(N64_WINDOWS)
     // El convertidor de frecuencia del audioserver de Meta se cae (ubsan mul-overflow en SincResamplerStereo) con
     // frecuencias raras como 32006 Hz: se pide la nativa del visor y la conversion la hace el callback
     AAudioStreamBuilder_setSampleRate(builder, 48000);
@@ -593,9 +640,8 @@ void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
         static bool s_logged = false;
         if (!s_logged) { s_logged = true; AUD_LOGI("Audio HLE: microcodigo de segunda generacion (NEAD)"); }
         for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {
-            const uint32_t w0 = (uint32_t)ramRead32(rdram, list + off), w1 = (uint32_t)ramRead32(rdram, list + off + 4);
             ++g_commands;
-            if (!runNeadCommand(rdram, w0, w1) && g_unknown++ < 8) AUD_LOGI("Audio HLE: comando NEAD desconocido %08X %08X", w0, w1);
+            runNeadCommand(rdram, (uint32_t)ramRead32(rdram, list + off), (uint32_t)ramRead32(rdram, list + off + 4));
         }
         return;
     }
@@ -666,7 +712,7 @@ void audio_out_push(const uint8_t* rdram, uint32_t paddr, uint32_t bytes) {
     const uint32_t frames = bytes / 4;
     uint32_t written = 0;
     for (; written < frames && head - tail < kRingFrames; ++written, ++head) {
-        const int16_t l = ramRead16(rdram, start + written * 4u), rr = ramRead16(rdram, start + written * 4u + 2u);
+        const int16_t l = (int16_t)((ramRead16(rdram, start + written * 4u) * 215) >> 8), rr = (int16_t)((ramRead16(rdram, start + written * 4u + 2u) * 215) >> 8);
         g_ring[head & (kRingFrames - 1)] = (uint32_t)(uint16_t)softLimit(l) | ((uint32_t)(uint16_t)softLimit(rr) << 16);
         peak = std::max<uint32_t>(peak, (uint32_t)std::max(l < 0 ? -(int)l : (int)l, rr < 0 ? -(int)rr : (int)rr));
         clipped += (l >= 32767 || l <= -32768) + (rr >= 32767 || rr <= -32768);

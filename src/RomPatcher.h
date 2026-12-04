@@ -7,7 +7,7 @@
 
 class TaskProgress;
 
-// Parches de ROM (IPS, BPS y xdelta / VCDIFF) y lectura de la carpeta de mods que organiza N64ModFinder:
+// Parches de ROM (IPS, BPS y xdelta / VCDIFF) y lectura de la carpeta de mods que organiza Mod&TextFinder:
 // mods/<GAMEID>/<Tipo>/<mod>/mod.txt
 
 // Aplica `patch` a `source` (una ROM en orden big endian, .z64). Si el parche se hizo contra la ROM en otro orden

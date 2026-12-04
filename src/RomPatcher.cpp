@@ -416,7 +416,7 @@ std::vector<ModEntry> scanModEntries(const std::filesystem::path& modsRoot, cons
     std::vector<ModEntry> found;
     if (modsRoot.empty() || gameId.empty()) return found;
     std::error_code ec;
-    for (const char* type : { "Traducciones", "Hacks", "Trucos" })
+    for (const char* type : { "Traducciones", "Hacks", "Trucos", "Texturas" })
     {
         const bool cheats = std::string(type) == "Trucos";
         const size_t first = found.size();

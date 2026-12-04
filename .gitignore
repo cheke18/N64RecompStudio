@@ -21,3 +21,9 @@ imgui.ini
 scratch/
 win_projects/
 win_out/
+mods/*/
+!mods/modfinder.ini
+third_party/
+tools/
+keystore/
+assets/game_logos/

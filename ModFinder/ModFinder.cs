@@ -1,4 +1,4 @@
-// N64 Mod Finder - herramienta aparte de N64RecompStudio.
+// N64 Mod&TextFinder - herramienta aparte de N64RecompStudio.
 // romhacking.net protege sus paginas con un desafio de Cloudflare, asi que el programa
 // no lee ni descarga de la web: abre la busqueda del juego en el navegador, el usuario
 // descarga a su carpeta de Descargas y el programa encuentra alli los parches, decide a
@@ -16,6 +16,8 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 static class Program
@@ -117,8 +119,8 @@ class MainForm : Form
 
     public MainForm()
     {
-        Text = "N64 Mod Finder (romhacking.net)";
-        Width = 1150; Height = 680;
+        Text = "N64 Mod&TextFinder";
+        Width = 1280; Height = 720;
         StartPosition = FormStartPosition.CenterScreen;
 
         rootDir = FindRoot();
@@ -129,13 +131,23 @@ class MainForm : Form
         LoadConfig();
 
         var top = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 38, Padding = new Padding(4) };
-        top.Controls.Add(new Label { Text = "Filtrar:", AutoSize = true, Padding = new Padding(0, 6, 0, 0) });
-        filter.Width = 200; filter.TextChanged += (s, e) => Fill();
+        filterLbl = new Label { Text = "Filtrar:", AutoSize = true, Padding = new Padding(0, 6, 0, 0) }; top.Controls.Add(filterLbl);
+        filter.Width = 150; filter.TextChanged += (s, e) => Fill();
         top.Controls.Add(filter);
-        top.Controls.Add(Btn("Buscar en romhacking.net", OpenSearch));
-        top.Controls.Add(Btn("Buscar mods en Descargas", ScanDownloads));
-        top.Controls.Add(Btn("Abrir carpeta del mod", OpenModFolder));
-        top.Controls.Add(Btn("Recargar", (s, e) => StartIndex()));
+        searchBtn = Btn("Buscar en romhacking.net", OpenSearch); top.Controls.Add(searchBtn);
+                srcBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 185 };
+        srcBox.Items.AddRange(new object[] { "romhacking.net (Mods)", "GBAtemp (Buscar Texturas HD)", "Emulation Wiki (Catálogo HD)", "EvilGames (Packs Reloaded)" });
+        srcBox.SelectedIndex = 0;
+        srcBox.SelectedIndexChanged += (s, e) => { sourceMode = srcBox.SelectedIndex; UpdateSearchButtonText(); };
+        top.Controls.Add(srcBox);
+        scanBtn = Btn("Buscar mods en Descargas", ScanDownloads); top.Controls.Add(scanBtn);
+        folderBtn = Btn("Abrir carpeta del mod", OpenModFolder); top.Controls.Add(folderBtn);
+        reloadBtn = Btn("Recargar", (s, e) => StartIndex()); top.Controls.Add(reloadBtn);
+        themeBtn = Btn(darkMode ? "Modo Día" : "Modo Oscuro", (s, e) => { darkMode = !darkMode; SaveUiConfig(); ApplyTheme(); ApplyLanguage();
+        ApplyLanguage(); });
+        top.Controls.Add(themeBtn);
+        langBtn = Btn(englishMode ? "Español" : "English", (s, e) => { englishMode = !englishMode; SaveUiConfig(); ApplyLanguage(); });
+        top.Controls.Add(langBtn);
 
         list.Dock = DockStyle.Fill; list.View = View.Details; list.FullRowSelect = true; list.HideSelection = false;
         list.Columns.Add("Juego", 330); list.Columns.Add("Game ID", 70); list.Columns.Add("Mods", 50);
@@ -154,10 +166,194 @@ class MainForm : Form
         status.Dock = DockStyle.Bottom; status.Height = 44; status.Padding = new Padding(4);
         Controls.Add(split); Controls.Add(top); Controls.Add(status);
 
+        SetupDarkListHeaders(list); SetupDarkListHeaders(files);
+        ApplyTheme();
+        ApplyLanguage();
         StartIndex();
         StartWatcher();
     }
 
+        bool darkMode = true;
+    Button themeBtn;
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        bool englishMode = false;
+    string lastStatusExtra = "";
+    Label filterLbl;
+    Button searchBtn, scanBtn, folderBtn, reloadBtn, langBtn;
+    ComboBox srcBox;
+
+    void SaveUiConfig()
+    {
+        try
+        {
+            string cfg = Path.Combine(modsDir, "modfinder.ini");
+            var lines = File.Exists(cfg)
+                ? File.ReadAllLines(cfg, Encoding.UTF8).Where(l => !l.TrimStart().StartsWith("tema=") && !l.TrimStart().StartsWith("idioma=")).ToList()
+                : new List<string>();
+            lines.Add("tema=" + (darkMode ? "oscuro" : "dia"));
+            lines.Add("idioma=" + (englishMode ? "en" : "es"));
+            File.WriteAllLines(cfg, lines, Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    void UpdateSearchButtonText()
+    {
+        if (searchBtn == null) return;
+        string[] lblEs = { "Buscar en romhacking.net", "Buscar en GBAtemp HD", "Abrir Emulation Wiki HD", "Abrir EvilGames HD" };
+        string[] lblEn = { "Search on romhacking.net", "Search GBAtemp HD", "Open Emulation Wiki HD", "Open EvilGames HD" };
+        int idx = Math.Max(0, Math.Min(3, sourceMode));
+        searchBtn.Text = englishMode ? lblEn[idx] : lblEs[idx];
+    }
+
+    void ApplyLanguage()
+    {
+        if (filterLbl != null) filterLbl.Text = englishMode ? "Filter:" : "Filtrar:";
+        if (scanBtn != null) scanBtn.Text = englishMode ? "Scan Downloads for mods" : "Buscar mods en Descargas";
+        if (folderBtn != null) folderBtn.Text = englishMode ? "Open mod folder" : "Abrir carpeta del mod";
+        if (reloadBtn != null) reloadBtn.Text = englishMode ? "Reload" : "Recargar";
+        if (themeBtn != null) themeBtn.Text = englishMode ? (darkMode ? "Light Mode" : "Dark Mode") : (darkMode ? "Modo Día" : "Modo Oscuro");
+        if (langBtn != null) langBtn.Text = englishMode ? "Español" : "English";
+
+        if (srcBox != null)
+        {
+            int cur = srcBox.SelectedIndex;
+            srcBox.Items.Clear();
+            if (englishMode)
+                srcBox.Items.AddRange(new object[] { "romhacking.net (Mods)", "GBAtemp (Search HD Textures)", "Emulation Wiki (HD Catalog)", "EvilGames (Reloaded Packs)" });
+            else
+                srcBox.Items.AddRange(new object[] { "romhacking.net (Mods)", "GBAtemp (Buscar Texturas HD)", "Emulation Wiki (Catálogo HD)", "EvilGames (Packs Reloaded)" });
+            srcBox.SelectedIndex = cur >= 0 ? cur : 0;
+        }
+        UpdateSearchButtonText();
+
+        if (list.Columns.Count >= 3) list.Columns[0].Text = englishMode ? "Game" : "Juego";
+        if (files.Columns.Count >= 4)
+        {
+            files.Columns[0].Text = englishMode ? "Type" : "Tipo";
+            files.Columns[2].Text = englishMode ? "Language" : "Idioma";
+            files.Columns[3].Text = englishMode ? "Date" : "Fecha";
+        }
+        ShowFiles();
+        SetStatus(lastStatusExtra);
+    }
+    void SaveThemeConfig()
+    {
+        try
+        {
+            string cfg = Path.Combine(modsDir, "modfinder.ini");
+            var lines = File.Exists(cfg) ? File.ReadAllLines(cfg, Encoding.UTF8).Where(l => !l.TrimStart().StartsWith("tema=")).ToList() : new List<string>();
+            lines.Add("tema=" + (darkMode ? "oscuro" : "dia"));
+            File.WriteAllLines(cfg, lines, Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    void SetupDarkListHeaders(ListView lv)
+    {
+        lv.OwnerDraw = true;
+        lv.DrawColumnHeader += (s, e) =>
+        {
+            Color hdrBg = darkMode ? Color.FromArgb(34, 38, 46) : SystemColors.Control;
+            Color hdrFg = darkMode ? Color.FromArgb(230, 234, 240) : SystemColors.ControlText;
+            Color border = darkMode ? Color.FromArgb(52, 58, 70) : SystemColors.ControlDark;
+            using (var b = new SolidBrush(hdrBg)) e.Graphics.FillRectangle(b, e.Bounds);
+            using (var p = new Pen(border)) e.Graphics.DrawLine(p, e.Bounds.Right - 1, e.Bounds.Top, e.Bounds.Right - 1, e.Bounds.Bottom);
+            TextRenderer.DrawText(e.Graphics, e.Header.Text, lv.Font,
+                new Rectangle(e.Bounds.X + 6, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 8), e.Bounds.Height),
+                hdrFg, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+        };
+        lv.DrawItem += (s, e) => { e.DrawDefault = true; };
+        lv.DrawSubItem += (s, e) => { e.DrawDefault = true; };
+    }
+
+    void ApplyTheme()
+    {
+        if (themeBtn != null) themeBtn.Text = englishMode ? (darkMode ? "Light Mode" : "Dark Mode") : (darkMode ? "Modo Día" : "Modo Oscuro");
+        try
+        {
+            int useDark = darkMode ? 1 : 0;
+            if (DwmSetWindowAttribute(Handle, 20, ref useDark, sizeof(int)) != 0)
+                DwmSetWindowAttribute(Handle, 19, ref useDark, sizeof(int));
+        }
+        catch { }
+
+        Color bgMain  = darkMode ? Color.FromArgb(24, 26, 31) : SystemColors.Control;
+        Color bgPanel = darkMode ? Color.FromArgb(30, 33, 40) : SystemColors.Window;
+        Color bgBtn   = darkMode ? Color.FromArgb(44, 49, 59) : SystemColors.Control;
+        Color bgInput = darkMode ? Color.FromArgb(37, 41, 50) : SystemColors.Window;
+        Color fgMain  = darkMode ? Color.FromArgb(234, 236, 240) : SystemColors.ControlText;
+        Color fgMuted = darkMode ? Color.FromArgb(170, 178, 192) : SystemColors.GrayText;
+        Color brd     = darkMode ? Color.FromArgb(58, 64, 76) : SystemColors.ControlDark;
+
+        BackColor = bgMain;
+        ForeColor = fgMain;
+        status.BackColor = bgMain;
+        status.ForeColor = fgMuted;
+        filesHeader.BackColor = bgMain;
+        filesHeader.ForeColor = fgMain;
+
+        Action<Control> styleCtrl = null;
+        styleCtrl = (c) =>
+        {
+            if (c is FlowLayoutPanel || c is SplitContainer || c is SplitterPanel)
+            {
+                c.BackColor = bgMain;
+                c.ForeColor = fgMain;
+            }
+            else if (c is Button)
+            {
+                var b = (Button)c;
+                b.FlatStyle = FlatStyle.Flat;
+                b.FlatAppearance.BorderColor = brd;
+                b.FlatAppearance.BorderSize = 1;
+                b.BackColor = bgBtn;
+                b.ForeColor = fgMain;
+            }
+            else if (c is TextBox || c is ComboBox)
+            {
+                c.BackColor = bgInput;
+                c.ForeColor = fgMain;
+            }
+            else if (c is ListView)
+            {
+                var lv = (ListView)c;
+                lv.BackColor = bgPanel;
+                lv.ForeColor = fgMain;
+                lv.BorderStyle = BorderStyle.FixedSingle;
+                lv.Invalidate();
+            }
+            else if (c is Label && c != status)
+            {
+                c.ForeColor = fgMain;
+            }
+            foreach (Control child in c.Controls) styleCtrl(child);
+        };
+        styleCtrl(this);
+        Invalidate(true);
+    }
+    int sourceMode = 0;
+
+    static string EvilGamesUrlFor(RomInfo g)
+    {
+        string baseE = "https://" + "evilgames.eu" + "/texture-packs";
+        string id = (g.Id ?? "").ToUpperInvariant();
+        string t  = (g.Title ?? "").ToLowerInvariant();
+        if (id.StartsWith("NGE") || t.Contains("goldeneye")) return baseE + "/ge007-hd.htm";
+        if (id.StartsWith("CZL") || t.Contains("ocarina"))   return baseE + "/oot-reloaded.htm";
+        if (id.StartsWith("NZS") || t.Contains("majora"))    return baseE + "/mm-reloaded.htm";
+        if (id.StartsWith("NSM") || t.Contains("mario 64"))  return baseE + "/sm64-reloaded.htm";
+        if (id.StartsWith("NKT") || t.Contains("mario kart"))return baseE + "/mk64-reloaded.htm";
+        if (id.StartsWith("NBK") || t.Contains("kazooie"))   return baseE + "/bk-reloaded.htm";
+        if (id.StartsWith("NB7") || t.Contains("tooie"))     return baseE + "/bt-reloaded.htm";
+        if (id.StartsWith("NAL") || t.Contains("smash"))     return baseE + "/ssb-reloaded.htm";
+        if (id.StartsWith("NT3") || t.Contains("turok 3"))   return baseE + "/turok3-reloaded.htm";
+        if (id.StartsWith("NRE") || t.Contains("resident"))  return baseE + "/re2-reloaded.htm";
+        return baseE + ".htm";
+    }
     Button Btn(string t, EventHandler h) { var b = new Button { Text = t, AutoSize = true }; b.Click += h; return b; }
 
     static string FindRoot()
@@ -176,7 +372,7 @@ class MainForm : Form
         if (!File.Exists(cfg))
         {
             File.WriteAllText(cfg,
-                "; Configuracion de N64 Mod Finder\r\n" +
+                "; Configuracion de N64 Mod&TextFinder\r\n" +
                 "; url: plantilla de busqueda, {q} se sustituye por el nombre del juego\r\n" +
                 "url=" + urlTemplate + "\r\n" +
                 "; descargas: carpeta donde el navegador guarda los archivos\r\n" +
@@ -189,7 +385,7 @@ class MainForm : Form
             if (line.StartsWith(";") || i < 0) continue;
             string k = line.Substring(0, i).Trim().ToLowerInvariant(), v = line.Substring(i + 1).Trim();
             if (k == "url" && v.Contains("{q}")) urlTemplate = v;
-            if (k == "descargas" && v.Length > 0) downloadsDir = v;
+            if (k == "descargas" && v.Length > 0) downloadsDir = v; if (k == "tema") darkMode = (v.ToLowerInvariant() != "dia"); if (k == "idioma") englishMode = (v.ToLowerInvariant() == "en");
         }
     }
 
@@ -309,6 +505,24 @@ class MainForm : Form
 
     void SetStatus(string extra)
     {
+        lastStatusExtra = extra ?? "";
+        if (englishMode)
+        {
+            string ex = lastStatusExtra
+                   .Replace("Listo.", "Ready.")
+                   .Replace("Game ID compartidos por varias ROMs (comparten carpeta de mods).", "Game IDs shared across multiple ROMs (share mod folder).")
+                   .Replace("Leyendo Game ID y CRC32 de ", "Reading Game ID & CRC32 for ")
+                   .Replace(" ROMs (solo la primera vez)...", " ROMs (first time only)...")
+                   .Replace("Leyendo ROMs: ", "Reading ROMs: ")
+                   .Replace("Buscando ", "Searching ")
+                   .Replace(". Lo que descargues en 30 min ira a ", ". Anything downloaded in the next 30 min goes to ")
+                   .Replace(" archivo(s) instalados en mods\\.", " file(s) installed in mods\\.")
+                   .Replace("Nuevo archivo en Descargas: ", "New file in Downloads: ")
+                   .Replace(" (usa \"Buscar mods en Descargas\" para asignarlo)", " (click \"Scan Downloads for mods\" to assign it)");
+            status.Text = games.Count + " ROMs in " + romsDir + "  |  Mods in " + modsDir + "\\<GAMEID>" +
+                          "  |  Downloads: " + downloadsDir + "\r\n" + ex;
+            return;
+        }
         status.Text = games.Count + " ROMs en " + romsDir + "  |  Mods en " + modsDir + "\\<GAMEID>" +
                       "  |  Descargas: " + downloadsDir + "\r\n" + (extra ?? "");
     }
@@ -350,12 +564,12 @@ class MainForm : Form
     {
         var g = Selected(false);
         files.BeginUpdate(); files.Items.Clear();
-        if (g == null) filesHeader.Text = "Selecciona un juego";
+        if (g == null) filesHeader.Text = englishMode ? "Select a game" : "Selecciona un juego";
         else
         {
             string dir = ModDir(g);
             var es = ModEntries(dir).ToList();
-            filesHeader.Text = g.Title + ": " + es.Count + " mods en mods\\" + Path.GetFileName(dir) +
+            filesHeader.Text = g.Title + ": " + es.Count + (englishMode ? " mods in mods\\" : " mods en mods\\") + Path.GetFileName(dir) +
                                (g.Crc.Length == 8 ? "   (CRC32 ROM " + g.Crc + ")" : "");
             foreach (var x in es.OrderBy(x => Array.IndexOf(TypeDirs, x.Parent.Name)).ThenBy(x => x.Name))
                 files.Items.Add(new ListViewItem(new[] { x.Parent.Name, x.Name, ModInfo(x, "idioma"), x.LastWriteTime.ToString("g") }) { Tag = x.FullName });
@@ -386,8 +600,24 @@ class MainForm : Form
     {
         var g = Selected(); if (g == null) return;
         lastSearch = g; lastSearchAt = DateTime.Now;
-        OpenUrl(urlTemplate.Replace("{q}", Uri.EscapeDataString(g.Title)));
-        SetStatus("Buscando \"" + g.Title + "\". Lo que descargues en los proximos 30 min ira a mods\\" + Path.GetFileName(ModDir(g)) + ".");
+        string cleanName = Regex.Replace(g.Title, @"^\d+\s*-\s*", "").Trim();
+        string q = Uri.EscapeDataString(cleanName);
+        string targetUrl = urlTemplate.Replace("{q}", q);
+        string srcName = "romhacking.net";
+        if (sourceMode == 1) {
+            targetUrl = "https://" + "gbatemp.net" + "/search/search?keywords=" + q + "+texture+pack&t=post&c[child_nodes]=1&c[nodes][0]=20&c[title_only]=1&o=relevance";
+            srcName = "GBAtemp Texturas HD";
+        } else if (sourceMode == 2) {
+            char first = string.IsNullOrEmpty(cleanName) ? 'A' : char.ToUpperInvariant(cleanName[0]);
+            string anchor = (first >= 'A' && first <= 'Z') ? ("#" + first) : "";
+            targetUrl = "https://" + "://gametechwiki.com" + "/index.php/List_of_N64_HD_texture_packs" + anchor;
+            srcName = "Emulation Wiki Catálogo HD";
+        } else if (sourceMode == 3) {
+            targetUrl = EvilGamesUrlFor(g);
+            srcName = "EvilGames HD";
+        }
+        OpenUrl(targetUrl);
+        SetStatus("Buscando \"" + cleanName + "\" (" + srcName + "). Lo que descargues en 30 min ira a mods\\" + Path.GetFileName(ModDir(g)) + ".");
     }
 
     void OpenModFolder(object s, EventArgs e)

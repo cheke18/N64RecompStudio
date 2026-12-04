@@ -28,6 +28,7 @@ set(ENGINE_SOURCES
     src/rsp_lle.cpp
     src/gameshark.cpp
     src/win_platform.cpp
+    src/dualsense_hid.cpp
 )
 
 set(RESOURCES "")
@@ -35,10 +36,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/game.rc")
     set(RESOURCES game.rc)
 endif()
 
-add_executable(game WIN32 ${ENGINE_SOURCES} ${RECOMP_SOURCES} ${RESOURCES})
+set(IMGUI_SOURCES
+    src/imgui/imgui.cpp
+    src/imgui/imgui_draw.cpp
+    src/imgui/imgui_tables.cpp
+    src/imgui/imgui_widgets.cpp
+    src/imgui/imgui_impl_win32.cpp
+    src/imgui/imgui_impl_opengl3.cpp
+)
+
+add_executable(game WIN32 ${ENGINE_SOURCES} ${IMGUI_SOURCES} ${RECOMP_SOURCES} ${RESOURCES})
 set_target_properties(game PROPERTIES OUTPUT_NAME "${GAME_ID}")
 
-target_include_directories(game PRIVATE src src/recomp src/compat)
+target_include_directories(game PRIVATE src src/imgui src/recomp src/compat)
 target_compile_definitions(game PRIVATE N64_WINDOWS=1 NDEBUG _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 
 # El motor de C++ recibe lo que Android da por supuesto (POSIX, atributos de clang) con un archivo incluido a la fuerza

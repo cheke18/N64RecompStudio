@@ -1,4 +1,4 @@
-﻿#define NOMINMAX
+#define NOMINMAX
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -547,6 +547,65 @@ static bool analyzeInBackground(const std::string& path, TaskProgress& progress,
 
 // Deja la ROM analizada como la cargada; lo hecho con la anterior (codigo C, proyecto) ya no vale. Con `applied`
 // (copia parcheada) se conserva la lista de mods de la original
+static void syncExistingArtifacts(bool logFound)
+{
+    if (!g_view.loaded) return;
+    const std::filesystem::path exeDir = getExeDir();
+    const std::string id = sanitizeId(g_view.header.gameId);
+    std::error_code ec;
+
+    const std::filesystem::path recompDir = exeDir / "recomp_out" / id;
+    if (std::filesystem::exists(recompDir / "funcs.h", ec))
+    {
+        g_recompDir = recompDir.string();
+        g_view.stages[StageRecompile] = StageState::Done;
+        if (g_view.recompiled.functions == 0)
+        {
+            g_view.recompiled.functions = g_view.detected;
+            g_view.recompiled.compiled = g_view.detected;
+        }
+        if (logFound) appendLog("Detectado codigo C previo en: " + g_recompDir, LogCategory::RecompileC);
+    }
+    else
+    {
+        g_recompDir.clear();
+        g_view.stages[StageRecompile] = StageState::Pending;
+    }
+
+    const std::filesystem::path projDir = (g_target == ExportTarget::Windows)
+        ? (exeDir / "win_projects" / id)
+        : (exeDir / "android_projects" / (id + (g_target == ExportTarget::Quest ? "_Quest" : "")));
+
+    if (!g_recompDir.empty() && std::filesystem::exists(projDir / "CMakeLists.txt", ec))
+    {
+        g_androidProjectDir = projDir.string();
+        g_exportedTarget = g_target;
+        g_view.stages[StageExport] = StageState::Done;
+        if (logFound) appendLog("Detectado proyecto exportado en: " + g_androidProjectDir, LogCategory::ExportAndroid);
+    }
+    else
+    {
+        g_androidProjectDir.clear();
+        g_view.stages[StageExport] = StageState::Pending;
+    }
+
+    const std::filesystem::path outBin = (g_target == ExportTarget::Windows)
+        ? (exeDir / "win_out" / id / (id + ".exe"))
+        : (exeDir / "apk_out" / (id + (g_target == ExportTarget::Quest ? "_Quest.apk" : ".apk")));
+
+    if (!g_androidProjectDir.empty() && std::filesystem::exists(outBin, ec))
+    {
+        g_view.apkPath = outBin.string();
+        g_view.stages[StageApk] = StageState::Done;
+        if (logFound) appendLog("Detectado ejecutable/APK previo en: " + g_view.apkPath, LogCategory::BuildApk);
+    }
+    else
+    {
+        g_view.apkPath.clear();
+        g_view.stages[StageApk] = StageState::Pending;
+    }
+}
+
 static void publishAnalysis(const Analysis& result, const std::string& path, const std::vector<std::string>& applied)
 {
     g_analyzer = result.analyzer;
@@ -590,6 +649,9 @@ static void publishAnalysis(const Analysis& result, const std::string& path, con
     appendLogsBatch(result.analyzer->getDetectionLog(), LogCategory::RomLoad);
     if (!g_view.patches.empty())
         appendLog("Mods: " + std::to_string(g_view.patches.size()) + " parches en mods/" + g_originalId + "/ (Traducciones y Hacks).", LogCategory::RomLoad);
+    if (!g_romPath.empty())
+        writeConfig(std::filesystem::path(getExeDir()) / "studio_config.ini", "ultima_rom", g_romPath);
+    syncExistingArtifacts(true);
 }
 
 // Analiza la ROM original (`applied` vacio) o vuelve a analizar el archivo ya cargado
@@ -777,7 +839,7 @@ static void startExportAndroid()
     startTask(target == ExportTarget::Windows ? "Exportando el proyecto Windows" : "Exportando el proyecto Android", StageExport, [=](TaskProgress& progress) -> TaskRunner::Done {
         auto logs = std::make_shared<StringList>();
         auto cover = std::make_shared<ExportCoverage>();
-        const bool ok = exportAndroidProject(tplDir, source, out, header, *logs, &progress, cover.get(), target);
+        const bool ok = (setSelectedHdTextures(g_view.selectedTextures), exportAndroidProject(tplDir, source, out, header, *logs, &progress, cover.get(), target));
         const bool cancelled = !ok && progress.cancelled();
         return [=]() {
             appendLogsBatch(*logs, LogCategory::ExportAndroid);
@@ -950,6 +1012,22 @@ static void drawActionsPanel(HWND hwnd)
     }
     ImGui::Spacing();
     ImGui::TextWrapped("%s", T("2. Mods (opcional): márcalos en la pestaña Resumen."));
+    if (colorButton(N64Button::Blue, "Abrir Mod&TextFinder", 30))
+    {
+        const std::filesystem::path exeDir = getExeDir();
+        const std::filesystem::path candidates[] = {
+            exeDir / "ModFinder" / "Mod&TextFinder.exe",
+            exeDir.parent_path() / "ModFinder" / "Mod&TextFinder.exe",
+            exeDir.parent_path().parent_path() / "ModFinder" / "Mod&TextFinder.exe"
+        };
+        std::filesystem::path found;
+        std::error_code ec;
+        for (const auto& p : candidates) { if (std::filesystem::exists(p, ec)) { found = p; break; } }
+        if (!found.empty())
+            ShellExecuteW(hwnd, L"open", found.wstring().c_str(), nullptr, found.parent_path().wstring().c_str(), SW_SHOWNORMAL);
+        else
+            setNotice(Notice::Warning, "No se encontro Mod&TextFinder.exe", "Verifica que este en la carpeta ModFinder\\.");
+    }
     ImGui::Spacing();
     ImGui::BeginDisabled(!g_view.loaded);
     if (colorButton(N64Button::Green, L("3. Recompilar ROM a Código C").c_str(), 34)) startRecompile();
@@ -974,11 +1052,8 @@ static void drawActionsPanel(HWND hwnd)
                     g_target = option;
                     if (!writeConfig(std::filesystem::path(getExeDir()) / "studio_config.ini", "destino", kTargetKeys[i]))
                         appendLog("ERROR: No se pudo guardar studio_config.ini", LogCategory::ErrorMsg);
-                    // El proyecto exportado y el APK eran de otro destino: hay que volver a exportar
-                    g_androidProjectDir.clear();
-                    g_view.apkPath.clear();
                     g_view.coverage = {};
-                    resetStagesAfter(StageRecompile);
+                    syncExistingArtifacts(true);
                     startToolCheck();
                 }
             }

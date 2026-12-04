@@ -127,6 +127,21 @@ void (APIENTRY* glUniform4i)(GLint, GLint, GLint, GLint, GLint);
 void (APIENTRY* glUniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat*);
 void (APIENTRY* glUseProgram)(GLuint);
 void (APIENTRY* glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
+void (APIENTRY* glGenFramebuffers)(GLsizei, GLuint*);
+void (APIENTRY* glDeleteFramebuffers)(GLsizei, const GLuint*);
+void (APIENTRY* glBindFramebuffer)(GLenum, GLuint);
+void (APIENTRY* glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+void (APIENTRY* glFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
+GLenum (APIENTRY* glCheckFramebufferStatus)(GLenum);
+void (APIENTRY* glGenRenderbuffers)(GLsizei, GLuint*);
+void (APIENTRY* glDeleteRenderbuffers)(GLsizei, const GLuint*);
+void (APIENTRY* glBindRenderbuffer)(GLenum, GLuint);
+void (APIENTRY* glRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
+void (APIENTRY* glRenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+void (APIENTRY* glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+void (APIENTRY* glProgramParameteri)(GLuint, GLenum, GLint);
+void (APIENTRY* glGetProgramBinary)(GLuint, GLsizei, GLsizei*, GLenum*, void*);
+void (APIENTRY* glProgramBinary)(GLuint, GLenum, const void*, GLsizei);
 }
 typedef void (APIENTRY* PFNGLCLEARDEPTHPROC)(double);
 
@@ -163,6 +178,13 @@ static bool loadGlFunctions() {
     LOADGL(glGetProgramInfoLog); LOADGL(glGetShaderInfoLog); LOADGL(glGetShaderiv); LOADGL(glGetUniformLocation);
     LOADGL(glLinkProgram); LOADGL(glUniform1f); LOADGL(glUniform1i); LOADGL(glUniform4f); LOADGL(glUniform4fv);
     LOADGL(glUniform4i); LOADGL(glUniformMatrix4fv); LOADGL(glUseProgram); LOADGL(glVertexAttribPointer);
+    LOADGL(glGenFramebuffers); LOADGL(glDeleteFramebuffers); LOADGL(glBindFramebuffer);
+    LOADGL(glFramebufferTexture2D); LOADGL(glFramebufferRenderbuffer); LOADGL(glCheckFramebufferStatus);
+    LOADGL(glGenRenderbuffers); LOADGL(glDeleteRenderbuffers); LOADGL(glBindRenderbuffer);
+    LOADGL(glRenderbufferStorage); LOADGL(glRenderbufferStorageMultisample); LOADGL(glBlitFramebuffer);
+    glProgramParameteri = reinterpret_cast<decltype(glProgramParameteri)>(wglGetProcAddress("glProgramParameteri"));
+    glGetProgramBinary = reinterpret_cast<decltype(glGetProgramBinary)>(wglGetProcAddress("glGetProgramBinary"));
+    glProgramBinary = reinterpret_cast<decltype(glProgramBinary)>(wglGetProcAddress("glProgramBinary"));
 #undef LOADGL
     n64_glShaderSource = reinterpret_cast<decltype(n64_glShaderSource)>(load("glShaderSource"));
     return ok;
@@ -331,7 +353,7 @@ aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder* b, AAudioStr
         format.nBlockAlign = 4; format.nAvgBytesPerSec = format.nSamplesPerSec * 4;
         // El sistema convierte la frecuencia del juego (p. ej. 32006 Hz) a la de la tarjeta
         const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        if (FAILED(s->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 350000, 0, &format, nullptr))) break;
+        if (FAILED(s->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 750000, 0, &format, nullptr))) break;
         s->event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         s->quit = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         if (FAILED(s->client->SetEventHandle(s->event))) break;

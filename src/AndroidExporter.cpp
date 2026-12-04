@@ -1256,8 +1256,11 @@ namespace
 
     // Del proyecto con estructura de Android (la que genera exportAndroidProject) al de Windows: src/, assets/ y
     // CMakeLists.txt. Es el mismo motor: solo cambian la plantilla de CMake y la capa de plataforma (templates/windows)
-    bool finalizeWindowsProject(const std::string& templateDir, const std::string& projectDir, const RomHeader& header,
-                                std::vector<std::string>& logs)
+    static std::vector<std::string> g_selectedHdTextures;
+}
+void setSelectedHdTextures(const std::vector<std::string>& packs) { g_selectedHdTextures = packs; }
+namespace {
+bool finalizeWindowsProject(const std::string& templateDir, const std::string& projectDir, const RomHeader& header, std::vector<std::string>& logs)
     {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -1287,10 +1290,34 @@ namespace
         if (ec) { logs.push_back("ERROR: No se pudo copiar CMakeLists.txt de Windows: " + ec.message()); return false; }
         fs::copy(overlay / "compat", out / "src" / "compat", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
         if (ec) { logs.push_back("ERROR: No se pudo copiar la capa de compatibilidad: " + ec.message()); return false; }
-        for (const char* name : { "win_platform.cpp", "win_main.inc" })
+        if (fs::exists(overlay / "imgui", ec)) fs::copy(overlay / "imgui", out / "src" / "imgui", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        for (const char* name : { "win_platform.cpp", "win_main.inc", "dualsense_hid.h", "dualsense_hid.cpp", "imgui_menu.inc" })
+        {
+        }
+        for (const char* name : { "win_platform.cpp", "win_main.inc", "dualsense_hid.h", "dualsense_hid.cpp", "imgui_menu.inc" })
         {
             fs::copy_file(overlay / name, out / "src" / name, fs::copy_options::overwrite_existing, ec);
             if (ec) { logs.push_back(std::string("ERROR: No se pudo copiar ") + name + ": " + ec.message()); return false; }
+        }
+        const fs::path hdModsDir = findModsRoot(templateDir) / header.gameId / "Texturas";
+        if (fs::exists(hdModsDir, ec) && !g_selectedHdTextures.empty()) {
+            const fs::path dstHd = out / "assets" / "hires_texture";
+            fs::create_directories(dstHd, ec);
+            int hdCount = 0;
+            for (const std::string& packName : g_selectedHdTextures) {
+                const fs::path packDir = hdModsDir / packName;
+                if (!fs::exists(packDir, ec)) continue;
+                for (const auto& entry : fs::recursive_directory_iterator(packDir, ec)) {
+                    if (!entry.is_regular_file()) continue;
+                    std::string ext = entry.path().extension().string();
+                    for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+                    if (ext == ".png" || ext == ".bmp" || ext == ".jpg") {
+                        fs::copy_file(entry.path(), dstHd / entry.path().filename(), fs::copy_options::overwrite_existing, ec);
+                        ++hdCount;
+                    }
+                }
+            }
+            if (hdCount > 0) logs.push_back("Texturas HD incluidas en el port (" + std::to_string(g_selectedHdTextures.size()) + " pack(s)): " + std::to_string(hdCount) + " archivos.");
         }
         const fs::path logo = findGameLogo(templateDir, header.gameId);
         if (!logo.empty()) writeGameIcon(logo, out, logs);
@@ -2490,7 +2517,7 @@ bool buildWindowsExe(const std::string& projectDirArg, const std::string& outDir
     output.clear();
     taskStep(task, "Compilando el juego con MSVC (Release)", 0.05f, 1.0f);
     logs.push_back("Compilando con MSVC (Release): " + std::to_string(sources) + " archivos de juego");
-    code = runLogged("\"" + cmake + "\" --build \"" + build.string() + "\" --config Release", projectDir, task, collect);
+    const unsigned jobs = std::max(1u, std::thread::hardware_concurrency() * 85u / 100u); code = runLogged("\"" + cmake + "\" --build \"" + build.string() + "\" --config Release --parallel " + std::to_string(jobs) + " -- /p:CL_MPCount=" + std::to_string(jobs), projectDir, task, collect);
     if (code != 0) return fail("La compilacion con MSVC fallo", code);
 
     const fs::path exe = build / "Release" / (id + ".exe");

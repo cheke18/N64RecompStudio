@@ -59,6 +59,7 @@ bool buildWindowsExe(
     TaskProgress* task = nullptr);
 
 // cmake.exe (PATH, o Archivos de programa) y el Visual Studio con las herramientas de C++ (vacio si faltan)
+void setSelectedHdTextures(const std::vector<std::string>& packs);
 std::string findCmakeExe();
 std::string findVisualStudioCpp();
 

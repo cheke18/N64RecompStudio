@@ -8,6 +8,11 @@
 #include <atomic>
 #include <algorithm>
 #include <unordered_map>
+#ifdef N64_WINDOWS
+#include <windows.h>
+#include <wincodec.h>
+#include <filesystem>
+#endif
 #include <string>
 #include <set>
 #include <chrono>
@@ -206,7 +211,20 @@ extern "C" uint32_t rcp_hle_color_image(void) { return g_colorImg; }  // la llam
 static std::atomic<bool> g_stretch{ false };
 static std::atomic<uint32_t> g_screenWidth{ 320u };
 extern "C" void rcp_hle_set_vi_width(uint32_t width) { g_screenWidth.store(width); }
+static std::atomic<int> g_renderScale{ 3 }, g_msaaSamples{ 2 }, g_shaderCache{ 1 };
+static std::string g_shaderCacheDir;
+static std::mutex g_shaderCacheMutex;
+
 extern "C" void rcp_hle_set_stretch(int stretch) { g_stretch.store(stretch != 0); }
+extern "C" void rcp_hle_set_quality(int scale, int msaa, int shaderCache, const char* cacheDir) {
+    g_renderScale.store(std::clamp(scale, 1, 12));
+    g_msaaSamples.store((msaa == 2 || msaa == 4) ? msaa : 0);
+    g_shaderCache.store(shaderCache != 0 ? 1 : 0);
+    if (cacheDir && *cacheDir) {
+        std::lock_guard<std::mutex> lk(g_shaderCacheMutex);
+        g_shaderCacheDir = cacheDir;
+    }
+}
 extern "C" void rcp_hle_gl_lost(void) { g_glLost.store(true); }
 extern "C" void rcp_hle_trim_textures(void) { g_trimRequested.store(true); }
 
@@ -449,6 +467,108 @@ static inline uint32_t from5551(uint16_t c) {
     return rgba32((r<<3)|(r>>2), (g<<3)|(g>>2), (b<<3)|(b>>2), (c&1u) ? 255u : 0u);
 }
 
+namespace {
+uint32_t riceCrc32Raw(const uint8_t* data, size_t len, bool invertOut) {
+    static uint32_t tbl[256]{};
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            tbl[i] = c;
+        }
+        init = true;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) crc = tbl[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    return invertOut ? (crc ^ 0xFFFFFFFFu) : crc;
+}
+
+bool tryLoadHdTexture(const std::vector<uint32_t>& candidateHashes, TexImage& outImg) {
+#ifdef N64_WINDOWS
+    static bool s_indexed = false;
+    static std::unordered_map<uint32_t, std::wstring> s_hdMap;
+    static std::atomic<int> s_loadedCount{ 0 };
+    if (!s_indexed) {
+        s_indexed = true;
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::filesystem::path exeDir = std::filesystem::path(exePath).parent_path();
+        std::filesystem::path dir = exeDir / L"assets" / L"hires_texture";
+        std::error_code ec;
+        if (std::filesystem::exists(dir, ec)) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+                if (!entry.is_regular_file()) continue;
+                std::string stem = entry.path().stem().string();
+                for (size_t i = 0; i + 8 <= stem.size(); ++i) {
+                    bool hexOk = true;
+                    for (int k = 0; k < 8; ++k) {
+                        char ch = stem[i + k];
+                        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) { hexOk = false; break; }
+                    }
+                    if (hexOk && (i == 0 || stem[i - 1] == '#' || stem[i - 1] == '_')) {
+                        uint32_t h = (uint32_t)std::strtoul(stem.substr(i, 8).c_str(), nullptr, 16);
+                        if (h != 0) s_hdMap[h] = entry.path().wstring();
+                    }
+                }
+            }
+        }
+        FILE* f = _wfopen((exeDir / L"hires_status.txt").c_str(), L"w");
+        if (f) {
+            std::fprintf(f, "Texturas HD indexadas en assets/hires_texture: %zu\n", s_hdMap.size());
+            std::fclose(f);
+        }
+    }
+    if (s_hdMap.empty()) return false;
+
+    const std::wstring* foundPath = nullptr;
+    uint32_t matchedHash = 0;
+    for (uint32_t h : candidateHashes) {
+        if (!h) continue;
+        auto it = s_hdMap.find(h);
+        if (it != s_hdMap.end()) { foundPath = &it->second; matchedHash = h; break; }
+    }
+    if (!foundPath) return false;
+
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* fac = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac))) || !fac) return false;
+    bool ok = false;
+    IWICBitmapDecoder* dec = nullptr;
+    if (SUCCEEDED(fac->CreateDecoderFromFilename(foundPath->c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) && dec) {
+        IWICBitmapFrameDecode* frame = nullptr;
+        if (SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
+            UINT w = 0, h = 0; frame->GetSize(&w, &h);
+            IWICFormatConverter* conv = nullptr;
+            if (w > 0 && h > 0 && w <= 4096 && h <= 4096 &&
+                SUCCEEDED(fac->CreateFormatConverter(&conv)) && conv &&
+                SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.f, WICBitmapPaletteTypeCustom))) {
+                std::vector<uint32_t> px((size_t)w * h);
+                if (SUCCEEDED(conv->CopyPixels(nullptr, w * 4, (UINT)(px.size() * 4), reinterpret_cast<BYTE*>(px.data())))) {
+                    outImg.w = (int)w; outImg.h = (int)h; outImg.linear = 1;
+                    outImg.rgba = std::move(px);
+                    ok = true;
+                    int cnt = ++s_loadedCount;
+                    if (cnt == 1 || (cnt % 25) == 0) {
+                        wchar_t exePath[MAX_PATH]{};
+                        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+                        FILE* f = _wfopen((std::filesystem::path(exePath).parent_path() / L"hires_status.txt").c_str(), L"a");
+                        if (f) { std::fprintf(f, "Cargadas %d texturas HD en vivo (ultima: %08X -> %ux%u)\n", cnt, matchedHash, w, h); std::fclose(f); }
+                    }
+                }
+            }
+            if (conv) conv->Release();
+            frame->Release();
+        }
+        dec->Release();
+    }
+    fac->Release();
+    return ok;
+#else
+    (void)candidateHashes; (void)outImg; return false;
+#endif
+}
+} // namespace
 static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x) {
     auto byteAt = [](uint32_t p) -> uint32_t { return g_tmem[p & 4095u]; };
     uint32_t v = 0;
@@ -457,42 +577,42 @@ static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x) {
     else if (t.siz == 2) v = (byteAt(row + x*2) << 8) | byteAt(row + x*2 + 1);
     else return rgba32(byteAt(row + x*4), byteAt(row + x*4 + 1), byteAt(row + x*4 + 2), byteAt(row + x*4 + 3));
     switch (t.fmt) {
-        case 2: {  // CI4 / CI8 con paleta RGBA16 o IA16
+        case 2: {
             const uint16_t c = g_tlut[(t.siz == 0 ? t.palette * 16u + v : v) & 255u];
             if (tlutType() == 3u) return rgba32(c >> 8, c >> 8, c >> 8, c & 255u);
             return from5551(c);
         }
-        case 3: {  // IA4 / IA8 / IA16
+        case 3: {
             if (t.siz == 0) { uint32_t i = (v >> 1) * 255u / 7u; return rgba32(i, i, i, (v & 1u) ? 255u : 0u); }
             if (t.siz == 1) { uint32_t i = (v >> 4) * 17u; return rgba32(i, i, i, (v & 15u) * 17u); }
             return rgba32(v >> 8, v >> 8, v >> 8, v & 255u);
         }
-        case 4: { uint32_t i = (t.siz == 0) ? v * 17u : (v & 255u); return rgba32(i, i, i, i); }  // I4 / I8
-        default:  // RGBA16
+        case 4: {
+            if (t.siz == 0) { uint32_t i = v * 17u; return rgba32(i, i, i, i); }
+            return rgba32(v, v, v, v);
+        }
+        default: {
             if (t.siz == 2) return from5551((uint16_t)v);
-            { uint32_t i = (t.siz == 0) ? v * 17u : v; return rgba32(i, i, i, i); }
+            return v;
+        }
     }
 }
 
-// Devuelve indice+1 de la textura de un tile, decodificandola solo si su contenido no esta en cache
-// Texeles que recorre un rectangulo 2D (para no repetir la textura en sus bordes)
 struct TexSpan { float s0, s1, t0, t1; };
 static int resolveTexture(int tile, bool point = false, const TexSpan* span = nullptr) {
-    const TileDesc& t = g_tiles[tile];
-    int tw = ((int)t.lrs - (int)t.uls) / 4 + 1, th = ((int)t.lrt - (int)t.ult) / 4 + 1;
-    const TexAxis as = texAxis(std::max(tw, 1), t.masks, t.cms), at = texAxis(std::max(th, 1), t.maskt, t.cmt);
-    int w = std::min(std::max(as.size, 1), 1024), h = std::min(std::max(at.size, 1), 1024);
-    const int srcW = as.mask ? std::min(w, 1 << as.mask) : w;  // texeles que realmente se leen de TMEM
-    int srcH = at.mask ? std::min(h, 1 << at.mask) : h;
+    const TileDesc& t = g_tiles[tile & 7];
+    int srcW = std::max(1, ((int)t.lrs - (int)t.uls) / 4 + 1);
+    int srcH = std::max(1, ((int)t.lrt - (int)t.ult) / 4 + 1);
+    const TexAxis as = texAxis(srcW, t.masks, t.cms), at = texAxis(srcH, t.maskt, t.cmt);
+    int w = as.size, h = at.size;
     const uint32_t rowBytes = (((uint32_t)srcW << t.siz) + 1u) >> 1;
     uint32_t stride = t.line * (t.siz == 3 ? 16u : 8u);
     if (stride == 0) stride = (rowBytes + 7u) & ~7u;
-    if (srcW * srcH > 128 * 128) {  // no cabe en TMEM
+    if (srcW * srcH > 128 * 128) {
         srcH = std::max(1, std::min(srcH, (int)(4096u / std::max(1u, stride))));
         if (!at.mask) h = srcH;
     }
     g_texW = (float)w; g_texH = (float)h;
-    // Si el rectangulo no sale de la textura, se recorta: un fragmento justo en el borde no salta al lado opuesto
     uint8_t wrapS = as.wrap, wrapT = at.wrap;
     if (span && std::min(span->s0, span->s1) > -0.5f && std::max(span->s0, span->s1) < w + 0.5f) wrapS = 2;
     if (span && std::min(span->t0, span->t1) > -0.5f && std::max(span->t0, span->t1) < h + 0.5f) wrapT = 2;
@@ -511,12 +631,57 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     }
     auto hit = g_texCache.find(key);
     if (hit != g_texCache.end()) { g_textures[hit->second - 1].lastFrame = g_parseFrame; return hit->second; }
-    if (g_texFree.empty() && g_textures.size() >= MAX_TEXTURES) return 0;  // el descarte entre cuadros lo resuelve
+    if (g_texFree.empty() && g_textures.size() >= MAX_TEXTURES) return 0;
 
     TexImage img{ w, h, wrapS, wrapT, linear, std::vector<uint32_t>((size_t)w * h), key, ++g_texVersion, g_parseFrame };
-    for (int y = 0; !(y >= h); ++y) {
-        const uint32_t row = t.tmem * 8u + (uint32_t)texIndex(at, y) * stride;
-        for (int x = 0; !(x >= w); ++x) img.rgba[(size_t)y * w + x] = decodeTexel(t, row, texIndex(as, x));
+
+    const uint32_t alignedBytes = (rowBytes + 3u) & ~3u;
+    const uint32_t loadBytes = std::max(alignedBytes, stride);
+    std::vector<uint8_t> tmemBE((size_t)srcH * alignedBytes, 0);
+    std::vector<uint8_t> tmemUnswapBE((size_t)srcH * alignedBytes, 0);
+    std::vector<uint8_t> tmemUnswapLE((size_t)srcH * alignedBytes, 0);
+    for (int y = 0; !(y >= srcH); ++y) {
+        const uint32_t rowBase = t.tmem * 8u + (uint32_t)y * stride;
+        for (uint32_t x = 0; !(x >= alignedBytes); ++x) {
+            uint8_t bRaw = (x < rowBytes) ? g_tmem[(rowBase + x) & 4095u] : 0;
+            uint32_t sx = (y & 1) ? (x ^ 4u) : x;
+            uint8_t bUnswap = (sx < rowBytes) ? g_tmem[(rowBase + sx) & 4095u] : 0;
+            tmemBE[(size_t)y * alignedBytes + x] = bRaw;
+            tmemUnswapBE[(size_t)y * alignedBytes + x] = bUnswap;
+            uint32_t leX = x ^ 3u;
+            uint32_t leSx = (y & 1) ? (leX ^ 4u) : leX;
+            tmemUnswapLE[(size_t)y * alignedBytes + x] = (leSx < rowBytes) ? g_tmem[(rowBase + leSx) & 4095u] : 0;
+        }
+    }
+
+    std::vector<uint32_t> hashes;
+    hashes.push_back(riceCrc32Raw(tmemUnswapLE.data(), tmemUnswapLE.size(), false));
+    hashes.push_back(riceCrc32Raw(tmemUnswapLE.data(), tmemUnswapLE.size(), true));
+    hashes.push_back(riceCrc32Raw(tmemUnswapBE.data(), tmemUnswapBE.size(), false));
+    hashes.push_back(riceCrc32Raw(tmemUnswapBE.data(), tmemUnswapBE.size(), true));
+    hashes.push_back(riceCrc32Raw(tmemBE.data(), tmemBE.size(), false));
+    hashes.push_back(riceCrc32Raw(tmemBE.data(), tmemBE.size(), true));
+
+    if (t.fmt == 2) {
+        const uint32_t first = (t.siz == 0) ? t.palette * 16u : 0u;
+        const uint32_t n = (t.siz == 0) ? 16u : 256u;
+        std::vector<uint8_t> palBE(n * 2u), palLE(n * 2u);
+        for (uint32_t i = 0; i < n; ++i) {
+            uint16_t c = g_tlut[(first + i) & 255u];
+            palBE[i * 2u] = (uint8_t)(c >> 8);
+            palBE[i * 2u + 1u] = (uint8_t)(c & 0xFFu);
+            palLE[(i * 2u) ^ 2u] = (uint8_t)(c & 0xFFu);
+            palLE[((i * 2u) + 1u) ^ 2u] = (uint8_t)(c >> 8);
+        }
+        hashes.push_back(riceCrc32Raw(palLE.data(), palLE.size(), false));
+        hashes.push_back(riceCrc32Raw(palBE.data(), palBE.size(), false));
+    }
+
+    if (!tryLoadHdTexture(hashes, img)) {
+        for (int y = 0; !(y >= h); ++y) {
+            const uint32_t row = t.tmem * 8u + (uint32_t)texIndex(at, y) * stride;
+            for (int x = 0; !(x >= w); ++x) img.rgba[(size_t)y * w + x] = decodeTexel(t, row, texIndex(as, x));
+        }
     }
     int id;
     g_texBytes += img.rgba.size() * 4u;
@@ -526,12 +691,8 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
         else { id = g_texFree.back(); g_texFree.pop_back(); g_textures[id - 1] = std::move(img); }
     }
     g_texCache[key] = id;
-    if (!(id > 24)) RCP_LOGI("RCP TEX #%d fmt=%u siz=%u %dx%d wrap=%u/%u tmem=0x%03X", id, t.fmt, t.siz, w, h, wrapS, wrapT, t.tmem * 8u);
     return id;
 }
-
-// Entre cuadros: si la cache pasa del limite, libera las texturas que llevan mas tiempo sin usarse. Las de los
-// dos ultimos cuadros se conservan (el hilo de render puede estar dibujandolas)
 static void trimTextureCache() {
     const bool forced = g_trimRequested.exchange(false);
     if (!forced && g_texBytes <= TEXTURE_BUDGET && g_texCache.size() < MAX_TEXTURES - 256) return;
@@ -1045,10 +1206,12 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static uint32_t s_uploadedSeq = 0, s_evictions = 0;
     static GLsizeiptr s_vboCap = 0;
     static GLuint s_whiteTex = 0;
+    static GLuint s_drawFbo = 0, s_colorRbo = 0, s_depthRbo = 0, s_resFbo = 0, s_resTex = 0;
+    static int s_fboW = 0; static uint32_t s_fboRenderedSeq = 0;
     static GLint uTex = -1, uCc = -1, uAc = -1, uCc2 = -1, uAc2 = -1, uCycle = -1, uPrim = -1, uEnv = -1, uAlphaTest = -1;
     static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1;
     if (g_glLost.exchange(false)) {  // contexto EGL nuevo: los objetos anteriores ya no existen
-        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
+        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
         s_glTex.clear(); s_glVersion.clear(); s_whiteTex = 0;
     }
     GLint prevVao = 0; glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
@@ -1153,12 +1316,52 @@ void main(){
     }
     if (s_batches.empty()) { glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0); return; }
     float asp = (float)viewportW / (float)viewportH, tAsp = 4.f / 3.f;
-    int vw = (asp > tAsp) ? (int)(viewportH * tAsp) : viewportW, vh = (asp > tAsp) ? viewportH : (int)(viewportW / tAsp);
-    if (g_stretch.load()) { vw = viewportW; vh = viewportH; }  // pantalla completa: la imagen 4:3 estirada
-    const int vx = (viewportW - vw) / 2, vy = (viewportH - vh) / 2;
+    int dstW = (asp > tAsp) ? (int)(viewportH * tAsp) : viewportW, dstH = (asp > tAsp) ? viewportH : (int)(viewportW / tAsp);
+    if (g_stretch.load()) { dstW = viewportW; dstH = viewportH; }
+    const int dstX = (viewportW - dstW) / 2, dstY = (viewportH - dstH) / 2;
+
+    
+    static int s_fboH = 0, s_fboMsaa = -1;
+    const int scale = g_renderScale.load(), reqMsaa = g_msaaSamples.load();
+    const int fbW = 320 * scale, fbH = 240 * scale;
+
+    if (s_drawFbo && (s_fboW != fbW || s_fboH != fbH || s_fboMsaa != reqMsaa)) {
+        glDeleteFramebuffers(1, &s_drawFbo); s_drawFbo = 0;
+        if (s_colorRbo) { glDeleteRenderbuffers(1, &s_colorRbo); s_colorRbo = 0; }
+        if (s_depthRbo) { glDeleteRenderbuffers(1, &s_depthRbo); s_depthRbo = 0; }
+        if (s_resFbo) { glDeleteFramebuffers(1, &s_resFbo); s_resFbo = 0; }
+        if (s_resTex) { glDeleteRenderbuffers(1, &s_resTex); s_resTex = 0; }
+    }
+    if (!s_drawFbo && glGenFramebuffers) {
+        glGenFramebuffers(1, &s_drawFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_drawFbo);
+        glGenRenderbuffers(1, &s_colorRbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, s_colorRbo);
+        if (reqMsaa > 0 && glRenderbufferStorageMultisample)
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, reqMsaa, GL_RGBA8, fbW, fbH);
+        else
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, fbW, fbH);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s_colorRbo);
+
+        glGenRenderbuffers(1, &s_depthRbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, s_depthRbo);
+        if (reqMsaa > 0 && glRenderbufferStorageMultisample)
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, reqMsaa, GL_DEPTH_COMPONENT24, fbW, fbH);
+        else
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, fbW, fbH);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s_depthRbo);
+        s_fboW = fbW; s_fboH = fbH; s_fboMsaa = reqMsaa;
+    }
+
+    const bool useFbo = (s_drawFbo != 0);
+    const int vw = useFbo ? fbW : dstW, vh = useFbo ? fbH : dstH;
+    const int vx = useFbo ? 0 : dstX, vy = useFbo ? 0 : dstY;
+    glBindFramebuffer(GL_FRAMEBUFFER, useFbo ? s_drawFbo : 0);
     glViewport(vx, vy, vw, vh);
     glUseProgram(g_rcpProg);
-    glDepthMask(GL_TRUE); glClearDepthf(1.f); glClear(GL_DEPTH_BUFFER_BIT);
+    glDepthMask(GL_TRUE); glClearDepthf(1.f);
+    if (useFbo) { glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); }
+    else glClear(GL_DEPTH_BUFFER_BIT);
     glFrontFace(GL_CCW); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     auto color = [](GLint loc, uint32_t c) { glUniform4f(loc, ((c>>24)&255u)/255.f, ((c>>16)&255u)/255.f, ((c>>8)&255u)/255.f, (c&255u)/255.f); };
     // Solo se cambia en GL lo que difiere del lote anterior
@@ -1212,6 +1415,52 @@ void main(){
     glDisable(GL_POLYGON_OFFSET_FILL); glDisable(GL_SCISSOR_TEST);
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0); glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
+    if (useFbo && glBlitFramebuffer) {
+        GLuint readFbo = s_drawFbo;
+        if (reqMsaa > 0) {
+            if (!s_resFbo) {
+                glGenFramebuffers(1, &s_resFbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, s_resFbo);
+                glGenRenderbuffers(1, &s_resTex);
+                glBindRenderbuffer(GL_RENDERBUFFER, s_resTex);
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, fbW, fbH);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s_resTex);
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, s_drawFbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_resFbo);
+            glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            readFbo = s_resFbo;
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, fbW, fbH, dstX, dstY, dstX + dstW, dstY + dstH, GL_COLOR_BUFFER_BIT, (fbW >= dstW || scale == 1) ? GL_NEAREST : GL_LINEAR);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    if (useFbo && glBlitFramebuffer) {
+        GLuint readFbo = s_drawFbo;
+        if (reqMsaa > 0) {
+            if (!s_resFbo) {
+                glGenFramebuffers(1, &s_resFbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, s_resFbo);
+                glGenRenderbuffers(1, &s_resTex);
+                glBindRenderbuffer(GL_RENDERBUFFER, s_resTex);
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, fbW, fbH);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s_resTex);
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, s_drawFbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_resFbo);
+            glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            readFbo = s_resFbo;
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, fbW, fbH, dstX, dstY, dstX + dstW, dstY + dstH, GL_COLOR_BUFFER_BIT, (fbW >= dstW || scale == 1) ? GL_NEAREST : GL_LINEAR);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
     glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0);
     glViewport(0, 0, viewportW, viewportH);
 }
