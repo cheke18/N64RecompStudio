@@ -863,24 +863,39 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     const bool linear = g_isRect ? false : (linearFilter() && cyc != 2u && !(std::fabs(dsdx) == 1.f && std::fabs(dtdy) == 1.f));
     const TileDesc& t = g_tiles[tile];
     const float ss = shiftScale(t.shifts), ts = shiftScale(t.shiftt);
+    const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2);
+    float tex0W = 1.f, tex0H = 1.f, tex1W = 1.f, tex1H = 1.f;
     if (cyc == 2u || combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
         const float alongEnd = flip ? y1 - y0 : x1 - x0, acrossEnd = flip ? x1 - x0 : y1 - y0;
+        if (two) {
+            st.tex1 = resolveTexture((tile + 1) & 7, !linear);
+            tex1W = g_texW; tex1H = g_texH;
+        }
         const TexSpan span{ s0 * ss - t.uls / 4.f, (s0 + dsdx * alongEnd) * ss - t.uls / 4.f,
                             t0 * ts - t.ult / 4.f, (t0 + dtdy * acrossEnd) * ts - t.ult / 4.f };
         st.tex = resolveTexture(tile, !linear, &span);
+        tex0W = g_texW; tex0H = g_texH;
         g_texDirty = true;                   // los triangulos vuelven a resolver su propio tile
     }
+    const TileDesc& t1 = g_tiles[(tile + 1) & 7];
+    const float ss1 = shiftScale(t1.shifts), ts1 = shiftScale(t1.shiftt);
     // La N64 muestrea en la esquina del pixel y GL en su centro
     const float offS = linear ? 0.5f - 0.5f * dsdx : 0.f, offT = linear ? 0.5f - 0.5f * dtdy : 0.f;
     g_stats.rects++;
     pushRect(f, st, x0, y0, x1, y1, [&](float x, float y) {
         const float along = flip ? y - y0 : x - x0, across = flip ? x - x0 : y - y0;
-        float u = 0.f, v = 0.f;
+        float u = 0.f, v = 0.f, u1 = 0.f, v1 = 0.f;
         if (st.tex) {
-            u = ((s0 + dsdx * along) * ss - t.uls / 4.f + offS) / g_texW;
-            v = ((t0 + dtdy * across) * ts - t.ult / 4.f + offT) / g_texH;
+            u = ((s0 + dsdx * along) * ss - t.uls / 4.f + offS) / tex0W;
+            v = ((t0 + dtdy * across) * ts - t.ult / 4.f + offT) / tex0H;
         }
-        return screenVertex(x, y, 1.f, 1.f, 1.f, u, v);
+        if (st.tex1) {
+            u1 = ((s0 + dsdx * along) * ss1 - t1.uls / 4.f + offS) / tex1W;
+            v1 = ((t0 + dtdy * across) * ts1 - t1.ult / 4.f + offT) / tex1H;
+        }
+        GlVertex q = screenVertex(x, y, 1.f, 1.f, 1.f, u, v);
+        q.u1 = u1; q.v1 = v1;
+        return q;
     });
 }
 
@@ -1067,7 +1082,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 if (idx>=0x86u && !(idx>0x94u)) loadLight(rdram, resolveAddr(w1), (int)(idx-0x86u)/2);
                 else if (idx == 0x84u || idx == 0x82u) loadVector(rdram, resolveAddr(w1), g_lookat[idx == 0x84u ? 0 : 1]); }
             else if (op == 0xBAu) { uint32_t sft = (w0>>8)&0xFFu, len = w0&0xFFu;  // G_SETOTHERMODE_H
-                if (sft < 32u && len > 0u && len < 32u) { uint32_t m = ((1u<<len)-1u) << sft; g_otherH = (g_otherH & ~m) | (w1 & m); g_texDirty = true; } }
+                if (sft < 32u && len > 0u && !(len > 32u)) { uint32_t m = (len >= 32u ? 0xFFFFFFFFu : ((1u<<len)-1u)) << sft; g_otherH = (g_otherH & ~m) | (w1 & m); g_texDirty = true; } }
             else if (op == 0xBCu && (w0&0xFFu)==10u) setLightColor((w0>>8)&0xFFFFu, 32u, w1);  // G_MW_LIGHTCOL
             else if (op == 0xBCu && (w0&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
             else if (op == 0xBCu && (w0&0xFFu)==2u) g_numDirLights = std::max(0, std::min((int)((w1 - 0x80000000u)/32u) - 1, 7));  // G_MW_NUMLIGHT
@@ -1226,7 +1241,7 @@ uniform sampler2D uTex; uniform sampler2D uTex1; uniform int uTwo; uniform int u
 uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest;
 vec4 t; vec4 t1; vec4 comb;
 vec3 src(int i){ if(i==0) return comb.rgb; if(i==1) return t.rgb; if(i==2) return t1.rgb; if(i==3) return uPrim.rgb; if(i==4) return vC.rgb; if(i==5) return uEnv.rgb; return vec3(0.0); }
-vec3 mulSrc(int i){ if(i<6) return src(i); if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==14) return vec3(uLod); return vec3(0.0); }
+vec3 mulSrc(int i){ if(i<6) return src(i); if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==13||i==14) return vec3(uLod); return vec3(0.0); }
 float asrc(int i){ if(i==0) return comb.a; if(i==1) return t.a; if(i==2) return t1.a; if(i==3) return uPrim.a; if(i==4) return vC.a; if(i==5) return uEnv.a; if(i==6) return 1.0; return 0.0; }
 vec4 combine(ivec4 cc, ivec4 ac){
   vec3 a = cc.x==6 ? vec3(1.0) : (cc.x<6 ? src(cc.x) : vec3(0.0));
@@ -1379,7 +1394,12 @@ void main(){
             glScissor(vx + x0, vy + vh - y1, std::max(0, x1 - x0), std::max(0, y1 - y0));  // GL cuenta desde abajo
         }
         if (!prev || s.depthTest != prev->depthTest) { if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
-        if (!prev || s.depthCmp != prev->depthCmp) glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
+        if (!prev || s.depthCmp != prev->depthCmp) {
+            glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
+#ifdef N64_WINDOWS
+            if (s.depthCmp) glDisable(0x864Fu); else glEnable(0x864Fu);  // GL_DEPTH_CLAMP: evita recortar el cielo lejano sin Z-cmp
+#endif
+        }
         if (!prev || s.depthWrite != prev->depthWrite) glDepthMask(s.depthWrite ? GL_TRUE : GL_FALSE);
         if (!prev || s.decal != prev->decal) { if (s.decal) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL); }
         if (!prev || s.cull != prev->cull) { if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE); }
@@ -1413,6 +1433,9 @@ void main(){
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
     glDisable(GL_POLYGON_OFFSET_FILL); glDisable(GL_SCISSOR_TEST);
+#ifdef N64_WINDOWS
+    glDisable(0x864Fu);
+#endif
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0); glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
     if (useFbo && glBlitFramebuffer) {

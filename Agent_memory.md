@@ -199,13 +199,15 @@
 ---
 
 ## Sesión de pruebas en Windows y ajustes locales (02–03 Dic 2026)
-- **Textos 2D y subtítulos nítidos (cp_hle.cpp):** Se añadió rastreo de rectángulos 2D (g_isRect) en G_TEXRECT / G_TEXRECTFLIP para forzar muestreo puntual (GL_NEAREST), dejando nítidos los diálogos de *Zelda: Ocarina of Time* (escena del Árbol Deku con Navi) y demás juegos F3DEX2.
+- **Textos 2D y subtítulos nítidos (
+cp_hle.cpp):** Se añadió rastreo de rectángulos 2D (g_isRect) en G_TEXRECT / G_TEXRECTFLIP para forzar muestreo puntual (GL_NEAREST), dejando nítidos los diálogos de *Zelda: Ocarina of Time* (escena del Árbol Deku con Navi) y demás juegos F3DEX2.
 - **Audio WASAPI en Windows (	emplates/windows/win_platform.cpp):** Búfer de evento ajustado a 350000 (35 ms) en IAudioClient::Initialize para estabilizar la entrega de muestras PCM a 32006 Hz sin cortes al pulsar Start.
 - **Soporte nativo DualSense PS5 en Windows (	emplates/windows/win_entry.cpp):** Añadida lectura vía joyGetPosEx (winmm.dll) como respaldo automático cuando no hay mando XInput conectado, soportando DualSense por USB y Bluetooth (sticks, cruceta, botones principales y botón Create/PS para abrir el menú lateral).
 - **Pendientes anotados para próximas sesiones:**
   1. Remapeo de controles configurable desde menu_overlay.cpp (guardado por GameID).
   2. Giroscopio del DualSense PS5 (HID USB  x01 / Bluetooth  x31) configurable en el menú lateral.
-  3. Opciones de calidad gráfica en cp_hle.cpp / menu_overlay.cpp: resolución interna (1x, 2x, 3x, 4x), suavizado de bordes (MSAA 2x/4x) y caché/precarga de shaders (shaders_<GameID>.bin).
+  3. Opciones de calidad gráfica en 
+cp_hle.cpp / menu_overlay.cpp: resolución interna (1x, 2x, 3x, 4x), suavizado de bordes (MSAA 2x/4x) y caché/precarga de shaders (shaders_<GameID>.bin).
   4. Continuar barrido alfabético G–Z en Windows (.exe) cuando se renueve Claude el sábado al mediodía.
 ---
 
@@ -225,3 +227,27 @@
   1. Afinar la coincidencia de hashes CRC32 de Rice/GLideN64 en `rcp_hle.cpp` (`tryLoadHdTexture`, especialmente texturas paletizadas `_ciByRGBA.png` como en `GoldenEye_007_HD_Pack_1`) revisando `hires_status.txt`.
   2. Mantener marcadas las casillas de `TEXTURAS HD` tras compilar en `GameSummary` y añadir soporte opcional para archivos `.hts` comprimidos de GLideN64.
   3. Continuar el barrido alfabético G–Z de compatibilidad en Windows (`.exe`).
+
+---
+
+## Resumen de avances (sesion 2026-12-04: barrido A-Z, graficos y audio)
+
+- **Barrido completo A-Z en Windows (`build/Release/lote_windows.jsonl` + `compatibilidad_windows.md`):**
+  - Se ampliaron los timeouts de `scripts/probar_windows.py` a **360 s** para compilar titulos pesados (Star Fox 64, Mario Party 1/2/3, Mario Golf, Perfect Dark, Top Gear Rally 2, WWF No Mercy).
+  - De las **291 ROMs** del catalogo, **284 compilan y arrancan en Windows (97.6 %)**; solo 7 superan 360 s en MSVC (*Ocarina of Time*, *Master Quest*, *Ken Griffey* x2, *Monster Truck Madness 64*, *NASCAR 99/2000*).
+  - **78 juegos muestran imagen en pantalla** (`brillo >= 15`), incluyendo **Star Fox 64 (`NFXE`)** a 30.2 FPS con audio continuo, **Mario Party 1 y 3** a 30 FPS, **Rocket: Robot on Wheels**, **Rayman 2**, **Kirby 64**, **Diddy Kong Racing**, **Quake 64**, **Doom 64**, **Pilotwings 64**, **Star Wars: Shadows of the Empire**, etc.
+
+- **Mejoras aplicadas en `templates/android_ndk/app/src/main/cpp/rcp_hle.cpp`:**
+  - `0xBA` (`G_SETOTHERMODE_H` en Fast3D/F3DEX): soportado `len == 32` igual que en `0xB9` (evita ignorar resets completos de `OtherModeH`).
+  - `texRect` (`0xE4`/`0xE5`): resuelto `st.tex1` (`TEXEL1`, `(tile + 1) & 7`) y coordenadas `u1, v1` cuando el combinador es de 2 ciclos (`st.cycle == 1`).
+  - Fragment shader GLSL (`mulSrc`): a?adido `i == 13` (`LOD_FRAC`, antes solo cubria `14` `PRIM_LOD_FRAC`).
+  - OpenGL Desktop (`#ifdef N64_WINDOWS`): activado `GL_DEPTH_CLAMP` (`0x864F`) cuando `!s.depthCmp` para evitar que OpenGL recorte geometria de fondo/cielo con `cz > cw`.
+  - Verificado en **GoldenEye 007 (`NGEE`)**: rocas, suelo, musgo, armas (PP7) y fuentes en espa?ol se renderizan limpios y nitidos a 60 FPS (Nota: `loadBlock` debe mantenerse plano con `tmemCopy`, sin word-swap por `dxt`, porque GoldenEye carga fuentes 2D y fotos via `LOADBLOCK`).
+
+- **Mejoras aplicadas en Audio / Hardware (`src/AndroidExporter.cpp`, `templates/android_ndk/app/src/main/cpp/main.cpp`, `recomp.h`):**
+  - `AndroidExporter.cpp`: `hardwareHookFor` ahora inspecciona tambien funciones dentro de bloques comprimidos (`osBlocks`) y detecta `osAiSetNextBuffer` tanto con `sw ..., 0x04(reg)` como con `ori`/`addiu reg, 0x0004` + `sw ..., 0x00(reg)`, redirigiendo a `n64_os_ai_set_next_buffer`.
+  - `main.cpp` + `recomp.h`: implementado `n64_os_ai_set_next_buffer`, soporte de traduccion directa KSEG0/KSEG1 (`0x80000000..0xBFFFFFFF`) en `n64_os_probe_tlb`, y estado hardware fiel en `AI_CONTROL` (`0x04500008`) / `AI_STATUS` (`0x0450000C`: bits `0x02000000` `DMA_ON`, `0x40000000` `DMA_BUSY`, `0x80000000` `FIFO_FULL`).
+
+- **Proximos frentes abiertos para continuar:**
+  - **Bio F.R.E.A.K.S. (`NBFE`)**: las fuentes 2D usan `G_TEXRECT` sobre un tile `IA4` con `line=32` (`256` bytes = `512` texeles/fila) pero `setTileSize` marca `lrs=2012` (`504` texeles), desalineando 8 px por fila; ajustar ancho de fila en `resolveTexture`/`texRect` cuando `stride` > `rowBytes` sin mascara.
+  - **Audio en juegos con `AI` por polling/eventos (`Top Gear Overdrive`, `Rocket: Robot on Wheels`, `Duke Nukem 64`)**: `Top Gear Overdrive` hace polling continuo a `0x0450000C` (`AI_STATUS`) en `0x8004DCC0`; revisar que condicion adicional de `AI_STATUS` o `OS_EVENT_AI` inicial espera su hilo de audio.

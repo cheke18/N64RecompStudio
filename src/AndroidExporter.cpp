@@ -350,7 +350,8 @@ namespace
     const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom,
                                 const std::set<std::string>& libultra)
     {
-        if (fname.size() < 13 || isGameBlockFunction(fname, libultra)) return nullptr;
+        if (fname.size() < 13) return nullptr;
+        (void)libultra;
         const bool inBlock = fname.rfind("func_", 0) == 0 && fname.size() > 13;
         const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + (inBlock ? 5 : fname.size() - 8), nullptr, 16));
         size_t start = 0;
@@ -358,8 +359,8 @@ namespace
             if (vram >= s.vram && vram - s.vram < s.size) { start = static_cast<size_t>(s.rom) + (vram - s.vram); break; }
         if (start == 0) return nullptr;
 
-        bool writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false, dacRate = false;
-        uint32_t aiRegisters = 0;  // registros que contienen la base de la interfaz de audio (0xA4500000)
+        bool writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false, dacRate = false, aiDram = false, aiLen = false;
+        uint32_t aiRegisters = 0, aiLenRegisters = 0;  // registros con base 0xA4500000 y con offset 0x0004 (AI_LEN)
         size_t farthest = start;   // salto condicional hacia delante mas lejano: un `jr ra` anterior no es el final
         for (size_t off = start; off + 4 <= rom.size() && off < start + 128 * 4; off += 4)
         {
@@ -378,7 +379,18 @@ namespace
             }
             else if (op == 0x23 && ((insn >> 21) & 0x1Fu) == 29 && (insn & 0xFFFFu) == 0x10) stackArg = true;
             else if (op == 0x0F && (insn & 0xFFFFu) == 0xA450u) aiRegisters |= 1u << rt;   // lui reg, 0xA450
-            else if (op == 0x2B && (aiRegisters & (1u << ((insn >> 21) & 0x1Fu))) && (insn & 0xFFFFu) == 0x10) dacRate = true;
+            else if ((op == 0x0D || op == 0x09) && (aiRegisters & (1u << ((insn >> 21) & 0x1Fu))) && (insn & 0xFFFFu) == 0x0004u) aiLenRegisters |= 1u << rt;  // ori reg, reg, 0x0004
+            else if (op == 0x2B) {
+                const uint32_t base = (insn >> 21) & 0x1Fu;
+                const uint32_t regOff = insn & 0xFFFFu;
+                if (aiRegisters & (1u << base)) {
+                    if (regOff == 0x00u) aiDram = true;
+                    else if (regOff == 0x04u) aiLen = true;
+                    else if (regOff == 0x10u) dacRate = true;
+                } else if ((aiLenRegisters & (1u << base)) && regOff == 0x00u) {
+                    aiLen = true;
+                }
+            }
             else if ((op == 0x05 || op == 0x15) && (insn & 0x8000u)) loops = true;     // bne / bnel hacia atras
             if (op == 0x01 || (op >= 0x04 && op <= 0x07) || (op >= 0x14 && op <= 0x17))
             {
@@ -389,6 +401,7 @@ namespace
             if (insn == 0x03E00008u && off >= farthest) break;
         }
         if (dacRate) return "n64_os_ai_set_frequency";
+        if (aiDram && aiLen) return "n64_os_ai_set_next_buffer";
         if (probes) return "n64_os_probe_tlb";
         if (!writes) return nullptr;
         if (pageMask && stackArg) return "n64_os_map_tlb";

@@ -71,12 +71,14 @@ def save_result(r):
 
 
 def run(command, timeout, cwd=ROOT):
+    p = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        p = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
-        return p.returncode, (p.stdout + p.stderr).decode("utf-8", "replace")
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
-        return -999, "TIEMPO AGOTADO (%d s)" % timeout
-
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        out, _ = p.communicate()
+        return -999, out.decode("utf-8", "replace") + "\nTIEMPO AGOTADO (%d s)" % timeout
 
 def build(rom, gid, name):
     """Deja win_out/_lote/<name>/<ID>.exe y borra el proyecto. Devuelve (resultado parcial, ruta del exe o None)."""
@@ -89,7 +91,7 @@ def build(rom, gid, name):
     started = time.time()
     try:
         code, text = run([CLI, "--rom", rom, "--plantilla", TEMPLATE, "--recomp", os.path.join(base, "rec"),
-                          "--proyecto", os.path.join(base, "prj"), "--destino", "windows", "--exe", out], 2400)
+                          "--proyecto", os.path.join(base, "prj"), "--destino", "windows", "--exe", out], 360)
         result = re.search(r"^RESULTADO (.*)$", text, re.M)
         fields = dict(re.findall(r"(\w+)=(\S+)", result.group(1))) if result else {}
         title = re.search(r"^JUEGO .*titulo=(.*)$", text, re.M)

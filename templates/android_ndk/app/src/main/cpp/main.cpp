@@ -1313,7 +1313,9 @@ extern "C" void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx) {
 
 extern "C" void n64_os_probe_tlb(uint8_t* rdram, recomp_context* ctx) {  // direccion fisica, o -1
     (void)rdram;
-    ctx->r2 = (int64_t)(int32_t)n64_tlb_lookup((uint32_t)ctx->r4);
+    const uint32_t vaddr = (uint32_t)ctx->r4;
+    if (vaddr >= 0x80000000u && vaddr < 0xC0000000u) { ctx->r2 = (int64_t)(int32_t)(vaddr & 0x1FFFFFFFu); return; }
+    ctx->r2 = (int64_t)(int32_t)n64_tlb_lookup(vaddr);
 }
 
 extern "C" void n64_mmio_init(const uint8_t* romData, size_t romSize, uint8_t* rdram) {
@@ -1326,7 +1328,7 @@ static uint32_t videoClock() {
     const bool pal = g_romCopy.size() > 0x3E && g_romCopy[0x3E] != 0 && std::strchr("DFIPSUXY", g_romCopy[0x3E]) != nullptr;
     return pal ? 49656530u : 48681812u;
 }
-static std::atomic<uint32_t> g_aiRate{ 0 };
+static std::atomic<uint32_t> g_aiRate{ 0 }, g_aiControl{ 0 };
 static void setAudioRate(uint32_t hz) { g_aiRate = hz; audio_out_set_rate(hz); LOGI("AI: frecuencia %u Hz", hz); }
 
 extern "C" void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx) {  // (Hz) -> frecuencia real
@@ -1335,6 +1337,19 @@ extern "C" void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx) {  
     const uint32_t divider = std::max(1u, (videoClock() + wanted / 2) / wanted);
     setAudioRate(videoClock() / divider);
     ctx->r2 = (int32_t)(videoClock() / divider);
+}
+
+extern "C" void n64_os_ai_set_next_buffer(uint8_t* rdram, recomp_context* ctx) {  // (buf, size) -> 0 o -1 si la cola esta llena
+    (void)rdram;
+    const uint32_t vaddr = (uint32_t)ctx->r4;
+    const uint32_t len = (uint32_t)ctx->r5 & 0x3FFF8u;
+    if (audio_out_pending_bytes() >= 32768u) { ctx->r2 = -1; return; }
+    if (len > 0u) {
+        const uint32_t paddr = (vaddr >= 0x80000000u && vaddr < 0xC0000000u) ? (vaddr & 0x007FFFFFu) : (n64_tlb_lookup(vaddr) & 0x007FFFFFu);
+        audio_out_push(g_rdram, paddr, len);
+        scheduleAiInterrupt(len, g_aiRate);
+    }
+    ctx->r2 = 0;
 }
 
 extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
@@ -1356,7 +1371,14 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     if (paddr >= 0x04000000u && paddr < 0x04001000u) return rcp_hle_read_dmem(paddr);
     if (paddr == 0x04040010u) return 0x0001; // SP_STATUS_HALT (tarea RCP lista)
     if (paddr == 0x04500004u) return audio_out_pending_bytes();  // AI_LEN
-    if (paddr == 0x0410000Cu || paddr == 0x0450000Cu || paddr == 0x04600010u || paddr == 0x04800018u) return 0;
+    if (paddr == 0x0450000Cu) {  // AI_STATUS: DMA_ON (bit 25), DMA_BUSY (bit 30), FIFO_FULL (bit 31)
+        uint32_t st = g_aiControl.load() ? 0x02000000u : 0u;
+        const uint32_t pending = audio_out_pending_bytes();
+        if (pending > 0u) st |= 0x40000000u;
+        if (pending >= 16384u) st |= 0x80000000u;
+        return st;
+    }
+    if (paddr == 0x0410000Cu || paddr == 0x04600010u || paddr == 0x04800018u) return 0;
     if (paddr >= 0x10000000u && paddr < 0x1FC00000u) {
         uint32_t romOff = paddr - 0x10000000u;
         if (romOff + 4 <= g_romCopy.size()) return readBE32(g_romCopy.data() + romOff);
@@ -1404,6 +1426,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     static uint32_t s_aiDramAddr = 0;
     if (paddr == 0x04500000u) { s_aiDramAddr = val & 0x00FFFFF8u; return; }
     if (paddr == 0x04500004u) { audio_out_push(g_rdram, s_aiDramAddr, val & 0x3FFF8u); scheduleAiInterrupt(val & 0x3FFF8u, g_aiRate); return; }
+    if (paddr == 0x04500008u) { g_aiControl = val & 1u; return; }
     if (paddr == 0x04500010u) {  // AI_DACRATE: frecuencia = reloj de video / (valor + 1)
         setAudioRate(videoClock() / ((val & 0x3FFFu) + 1u)); return;
     }
