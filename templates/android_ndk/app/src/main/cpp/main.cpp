@@ -911,7 +911,14 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     }
     if (flag == 1) {
         std::lock_guard<std::mutex> lk(g_mqMutex);
-        if (g_blockingQueues.insert(mq).second) LOGI("osRecvMesg BLOCKING en mq=0x%08X", mq);
+        if (g_blockingQueues.insert(mq).second) {
+#ifdef N64_WINDOWS
+            LOGI("osRecvMesg BLOCKING en mq=0x%08X (tid=%u); ultimas funciones: %08X %08X %08X %08X", mq, tl_threadId,
+                 tl_recentFn[(tl_recentPos - 1) & 7u], tl_recentFn[(tl_recentPos - 2) & 7u], tl_recentFn[(tl_recentPos - 3) & 7u], tl_recentFn[(tl_recentPos - 4) & 7u]);
+#else
+            LOGI("osRecvMesg BLOCKING en mq=0x%08X", mq);
+#endif
+        }
     }
     // Una cola puede vivir en la pila: solo es valido escribir en ella mientras su duenio espera
     struct WaitScope {
@@ -1245,7 +1252,14 @@ extern "C" void n64_log_jalr(uint32_t vram, int found) {
     // Llamada indirecta a una direccion sin funcion recompilada ni codigo que interpretar: registrar una vez
     if (!found) {
         static std::mutex s_mu; static std::set<uint32_t> s_missing; std::lock_guard<std::mutex> lk(s_mu);
-        if (s_missing.size() < 64 && s_missing.insert(vram).second) LOGE("LOOKUP sin funcion: 0x%08X (tid=%u)", vram, tl_threadId);
+        if (s_missing.size() < 64 && s_missing.insert(vram).second) {
+#ifdef N64_WINDOWS
+            LOGE("LOOKUP sin funcion: 0x%08X (tid=%u); ultimas funciones: %08X %08X %08X %08X", vram, tl_threadId,
+                 tl_recentFn[(tl_recentPos - 1) & 7u], tl_recentFn[(tl_recentPos - 2) & 7u], tl_recentFn[(tl_recentPos - 3) & 7u], tl_recentFn[(tl_recentPos - 4) & 7u]);
+#else
+            LOGE("LOOKUP sin funcion: 0x%08X (tid=%u)", vram, tl_threadId);
+#endif
+        }
     }
     static int s_j = 0;
     if (g_isSm64 && g_dmaCount.load() >= 22 && s_j < 20) { ++s_j;
@@ -1498,12 +1512,38 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             }
             return false;
         };
+        // Rutina que programa la TLB (mtc0 + tlbwi, el osMapTLB de Acclaim: Armorines, Turok 2 / 3, Shadow Man, South Park,
+        // Re-Volt...): no es el bootproc. El arranque la llama con (indice, mascara, direccion virtual, pagina par) y salta
+        // con jalr / jr a una direccion virtual que esa pagina traduce a la RAM
+        auto isTlbMapper = [&](uint32_t target) {
+            if (target < loadAddr) return false;
+            const size_t at = 0x1000 + (size_t)(target - loadAddr);
+            for (size_t i = 0; i < 64 && at + i * 4 + 4 <= (size_t)size; ++i) {
+                const uint32_t insn = readBE32(buf + at + i * 4);
+                if (insn == 0x42000002u) return true;   // tlbwi
+                if (insn == 0x03E00008u) return false;  // jr ra: fin de la rutina
+            }
+            return false;
+        };
+        struct { bool seen = false; uint32_t mask = 0, vaddr = 0, even = 0; } mapper;
         for (size_t i = 0; i < 64 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
             uint32_t insn = readBE32(buf + 0x1000 + i * 4);
             uint32_t op = insn >> 26;
             uint32_t rs = (insn >> 21) & 0x1Fu;
             uint32_t rt = (insn >> 16) & 0x1Fu;
             uint16_t imm = (uint16_t)(insn & 0xFFFFu);
+            if (op == 0x03u && isTlbMapper((loadAddr & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2))) {
+                mapper.seen = true; mapper.mask = regs.at(5); mapper.vaddr = regs.at(6); mapper.even = regs.at(7);
+                continue;
+            }
+            if (mapper.seen && op == 0u && ((insn & 0x3Fu) == 0x09u || ((insn & 0x3Fu) == 0x08u && rs != 31u))) {  // jalr / jr
+                const uint32_t t = regs.at(rs), vbase = mapper.vaddr & ~0x1FFFu, page = ((mapper.mask >> 13) + 1u) << 12;
+                if (t >= vbase && t - vbase < page * 2u && mapper.even != 0xFFFFFFFFu && (t - vbase) + mapper.even < 0x00800000u) {
+                    g_entryPoint = 0x80000000u | ((t - vbase) + mapper.even); g_entryViaInterp = true;
+                    LOGI("BOOTPROC (TLB 0x%08X -> RAM) = 0x%08X", t, g_entryPoint);
+                    break;
+                }
+            }
             if (op == 0x0Fu && rt > 0) regs.at(rt) = (uint32_t)imm << 16;
             else if ((op == 0x08u || op == 0x09u) && rt > 0) regs.at(rt) = regs.at(rs) + (int32_t)(int16_t)imm;
             else if (op == 0x0Du && rt > 0) regs.at(rt) = regs.at(rs) | (uint32_t)imm;
@@ -1540,15 +1580,26 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             std::vector<uint32_t> hopRegs(32, 0);
             bool usesTlb = false;
             uint32_t target = 0;
+            uint32_t cp0[32] = {};
             for (size_t i = 0; i < 64 && start + i * 4 + 4 <= (size_t)size; ++i) {
                 const uint32_t insn = readBE32(buf + start + i * 4);
                 const uint32_t op = insn >> 26, rs = (insn >> 21) & 0x1Fu, rt = (insn >> 16) & 0x1Fu;
                 const uint16_t imm = (uint16_t)(insn & 0xFFFFu);
+                if (op == 0x10u && rs == 4u) cp0[(insn >> 11) & 0x1Fu] = hopRegs.at(rt);  // mtc0
                 if (insn == 0x42000002u) usesTlb = true;  // tlbwi
                 else if (op == 0x0Fu && rt > 0) hopRegs.at(rt) = (uint32_t)imm << 16;
                 else if ((op == 0x08u || op == 0x09u) && rt > 0) hopRegs.at(rt) = hopRegs.at(rs) + (int32_t)(int16_t)imm;
                 else if (op == 0x0Du && rt > 0) hopRegs.at(rt) = hopRegs.at(rs) | (uint32_t)imm;
                 else if (op == 0u && (insn & 0x3Fu) == 0x08u) { target = hopRegs.at(rs); break; }
+            }
+            if (usesTlb && !isCodeAddress(target)) {
+                // Pagina par de EntryHi / PageMask / EntryLo0 (Conker salta a 0x10001050, que es la RAM desde 0)
+                const uint32_t vbase = cp0[10] & ~0x1FFFu, page = ((cp0[5] >> 13) + 1u) << 12, phys = (target - vbase) + ((cp0[2] >> 6) << 12);
+                if (cp0[10] != 0 && target >= vbase && target - vbase < page * 2u && phys >= 0x400u && phys < 0x00800000u) {
+                    LOGI("Bootproc con TLB: 0x%08X se traduce a RAM 0x%08X", target, 0x80000000u | phys);
+                    target = 0x80000000u | phys;
+                    g_entryViaInterp = true;
+                }
             }
             if (!usesTlb || !isCodeAddress(target)) break;
             LOGI("Bootproc con TLB: sigue en 0x%08X", target);
@@ -1632,6 +1683,13 @@ static void cpuThreadMain() {
 
     recomp_func_t* entryFn = get_function((int32_t)g_entryPoint);
     if (g_entryViaInterp) entryFn = LOOKUP_FUNC(g_entryPoint);  // sin funcion recompilada: el interprete
+    // La tabla devuelve la funcion vacia para una direccion sin funcion (1080 Snowboarding: N64Recomp empieza la del bootproc
+    // dos instrucciones despues): el interprete ejecuta entonces el codigo del cartucho
+    else if (entryFn && entryFn == get_function(0)) {
+        entryFn = LOOKUP_FUNC(g_entryPoint);
+        if (entryFn == get_function(0)) entryFn = nullptr;
+        else LOGI("Bootproc 0x%08X sin funcion recompilada: se interpreta", g_entryPoint);
+    }
     g_cpuRunning = true;
     savestate::threadBegin(0, &ctx);
     if (N64_SIGSETJMP() == 0) {
@@ -1640,12 +1698,14 @@ static void cpuThreadMain() {
             LOGI("Ejecutando bootproc recompilado en 0x%08X", g_entryPoint);
             entryFn(g_rdram, &ctx);
         } else {
+            bool ranBootCall = false;
             for (const auto& bc : g_bootCalls) {
                 recomp_func_t* fn = get_function((int32_t)bc.target);
                 if (fn) {
                     ctx.r4 = (int32_t)bc.a0; ctx.r5 = (int32_t)bc.a1;
                     ctx.r6 = (int32_t)bc.a2; ctx.r7 = (int32_t)bc.a3;
                     LOGI("BootCall -> 0x%08X (a2=0x%08X)", bc.target, bc.a2);
+                    ranBootCall = true;
                     fn(g_rdram, &ctx);
                 }
             }
@@ -1665,7 +1725,15 @@ static void cpuThreadMain() {
             }            if (!ranAny) {
                 for (uint32_t a = 0x80000450u; a < 0x80400000u; a += 4) {
                     recomp_func_t* f = get_function((int32_t)a);
-                    if (f) { g_entryPoint = a; LOGI("Fallback entry -> 0x%08X", a); f(g_rdram, &ctx); break; }
+                    if (f) { g_entryPoint = a; LOGI("Fallback entry -> 0x%08X", a); ranAny = true; f(g_rdram, &ctx); break; }
+                }
+            }
+            // Nada se recompilo en el arranque (N64Recomp empezo la funcion algunas instrucciones despues del bootproc, como
+            // en 1080 Snowboarding): el interprete ejecuta el codigo del cartucho desde su punto de entrada
+            if (!ranAny && !ranBootCall) {
+                if (recomp_func_t* ifn = LOOKUP_FUNC(g_entryPoint)) {
+                    LOGI("Bootproc sin funcion recompilada: se interpreta desde 0x%08X", g_entryPoint);
+                    ifn(g_rdram, &ctx);
                 }
             }
         }

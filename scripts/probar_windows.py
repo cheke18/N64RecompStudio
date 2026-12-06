@@ -157,6 +157,16 @@ def log_summary(folder):
     info["arranque"] = boot[:2]
     info["hilos"] = sum(1 for l in lines if l.startswith("osCreateThread"))
     info["interprete"] = sum(1 for l in lines if l.startswith("Interprete"))
+    # primera linea de cada clase de alerta (agrupar por firma de atasco sin repetir la prueba)
+    alerts = {}
+    for l in lines:
+        for kind in ("LOOKUP sin funcion", "Interprete:", "Planificador:", "ACCESO FUERA", "MMIO CALIENTE", "Excepcion", "ADVERTENCIA"):
+            if l.startswith(kind) and kind not in alerts:
+                alerts[kind] = re.sub(r"\s+", " ", l)[:200]
+    if alerts:
+        info["alertas"] = alerts
+    dmas = [l for l in lines if l.startswith("osPiStartDma #")]
+    info["pi_dma"] = len(dmas)
     return info
 
 
@@ -203,7 +213,11 @@ def main():
     parser.add_argument("--segundos", type=int, default=22)
     parser.add_argument("--ids", default="", help="solo estos identificadores de juego, separados por comas")
     parser.add_argument("--rehacer", action="store_true")
+    parser.add_argument("--plantilla", default="", help="carpeta de plantilla alternativa (instantanea)")
     ARGS = parser.parse_args()
+    if ARGS.plantilla:
+        global TEMPLATE
+        TEMPLATE = os.path.abspath(ARGS.plantilla)
 
     os.makedirs(WORK, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
