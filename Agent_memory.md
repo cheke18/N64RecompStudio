@@ -349,3 +349,12 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - **Regresion**: GoldenEye 59,2, Mario Kart 64 29,5, Star Fox 64 30,0, SM64 30,0, todos con audio.
 - **Resultados del lote** (25 s): sin cambios; Worms y Courtside siguen en `imagen` con fps 0.
 - **Siguiente**: instrumentar `n64_os_recv_mesg` (clave del hilo, `t_interruptsOff`, detach si/no) en NBA Live 99; si el hilo mantiene el turno al bloquearse, ceder el turno siempre que se bloquee en osRecvMesg (la consola real tambien cambia de hilo aunque las interrupciones esten apagadas).
+
+---
+
+## Sesion 2026-12-06 (noche): Frente 2-B - South Park compila y Harvest Moon 64 compila
+
+- **South Park (NDTE)**: el fallo de MSVC `C2094 L_804001BC/L_804001D0` era un salto condicional (`beq`) cuyo destino cae mas alla del final deducido de `func_803ff810_c1` (size 0x950): N64Recomp lo emite como `goto` sin definir la etiqueta ni avisar. `RecompilerEngine.cpp`: nuevo `undefinedLabelTarget(body)`; si el cuerpo recuperado tiene `goto L_x` sin `L_x:` mas alla del final, se descarta y se alarga la funcion con `extendToBranchTarget` (log sintetico `Unhandled branch ... to 0x<destino>`) hasta el `jr ra` que lo cubre. Resultado: compila, 599 cuadros dibujados en 25 s, audio 22 kHz, **20 FPS con audio continuo** en el barrido.
+- **Harvest Moon 64 (NYWE)**: la recompilacion tarda ~10 s; el cuello eran los 13 MB de `funcs_large.c` en un solo `cl.exe` con /O1 (>12 min, 784 s de CPU). `funcs_large.c` se escribe ahora en trozos de ~600 KB cortados entre funciones (`funcs_large.c`, `funcs_large_1..17.c`), y `templates/windows/CMakeLists.txt` compila `src/recomp/funcs_large*.c` con `/Od`. Con solo trocear pero /O1 la compilacion seguia en 1068 s; con `/Od` los 18 trozos compilan en ~2-5 s. (Posible coste de FPS en funciones enormes recuperadas; GoldenEye, que tambien las usa, sigue en 58,8 FPS.)
+- **Harvest Moon 64 ejecuta pero no avanza**: `entry=0x80025C50`, `dma=0`, `mmio=55`, `draws=0`, AI a 2971 Hz: se detiene al principio (lastR SI_STATUS). Pendiente de diagnostico (probablemente rutina de arranque con CIC/PIF).
+- **Regresion**: GoldenEye 58,8, Mario Kart 64 30,0, Star Fox 64 30,0, SM64 30,1, todos con audio.

@@ -76,6 +76,12 @@ target_compile_options(game PRIVATE
     /W1
 )
 
+# Las funciones enormes recuperadas (funcs_large*.c, p. ej. 13 MB en Harvest Moon 64) tardan >15 min con /O1: sin optimizar compilan en segundos
+file(GLOB LARGE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/funcs_large*.c")
+if(LARGE_SOURCES)
+    set_source_files_properties(${LARGE_SOURCES} PROPERTIES COMPILE_OPTIONS "/Od")
+endif()
+
 # Solo el motor de C++ lleva el archivo de compatibilidad incluido a la fuerza (el C recompilado ya es portable)
 set_source_files_properties(${ENGINE_SOURCES} PROPERTIES COMPILE_OPTIONS "/FIcompat/win_compat.h")
 

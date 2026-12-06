@@ -491,6 +491,23 @@ namespace
         return true;
     }
 
+    // Salto condicional a una etiqueta que la funcion no define (N64Recomp lo emite sin avisar cuando el destino queda
+    // fuera del final deducido: South Park). Devuelve el destino mas lejano, o 0 si todas estan definidas
+    uint32_t undefinedLabelTarget(const std::string& body)
+    {
+        uint32_t farthest = 0;
+        for (size_t at = body.find("goto L_"); at != std::string::npos; at = body.find("goto L_", at + 7))
+        {
+            const size_t end = body.find(';', at);
+            if (end == std::string::npos) break;
+            const std::string label = body.substr(at + 5, end - at - 5);
+            if (body.find("\n" + label + ":") != std::string::npos) continue;
+            const uint32_t target = static_cast<uint32_t>(std::strtoul(label.c_str() + 2, nullptr, 16));
+            if (target > farthest) farthest = target;
+        }
+        return farthest;
+    }
+
     // Genera funcs_large.c con las funciones que la pasada principal omitio: por tamano o porque su final se dedujo
     // antes de tiempo (un retorno temprano) y les quedan saltos fuera
     void recoverOversizedFunctions(const RomAnalyzer& analyzer, const std::filesystem::path& outDir,
@@ -588,10 +605,16 @@ namespace
                     runHidden(exe, dir / "config.toml", dir, 200000, task);
                     for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
                         if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
+                    uint32_t orphan = 0;
+                    if (!body.empty() && (orphan = undefinedLabelTarget(body)) > e.vram + longer.size)
+                        body.clear();  // salto fuera de la funcion sin etiqueta: se alarga hasta el `jr ra` que lo cubre
+                    else orphan = 0;
                     if (!body.empty() || attempt) break;
                     std::ifstream imageIn(recompRomPath(analyzer, outDir), std::ios::binary);  // binario: readFile quita los CR
                     const std::vector<uint8_t> image((std::istreambuf_iterator<char>(imageIn)), std::istreambuf_iterator<char>());
-                    if (!extendToBranchTarget(longer, readFile(dir / "stdout.log"), image)) break;
+                    char fake[96];
+                    std::snprintf(fake, sizeof(fake), "Unhandled branch in %s at 0x0 to 0x%X", e.name.c_str(), orphan);
+                    if (!extendToBranchTarget(longer, orphan ? std::string(fake) : readFile(dir / "stdout.log"), image)) break;
                     writeSubset(longer, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
                 }
             }
@@ -608,10 +631,26 @@ namespace
         {
             const std::string signature = "(uint8_t* rdram, recomp_context* ctx);\n";
             referenced.insert(recovered.begin(), recovered.end());
-            std::ofstream out(outDir / "funcs_large.c", std::ios::binary | std::ios::trunc);
-            out << "#include \"recomp.h\"\n\n";
-            for (const std::string& name : referenced) out << "void " << name << signature;
-            out << "\n" << bodies;
+            // Trozos de ~600 KB cortados entre funciones: un solo .c de 13 MB (Harvest Moon 64) tardaba mas de 12 minutos en MSVC;
+            // asi /MP los reparte entre nucleos
+            std::string largeHeader = "#include \"recomp.h\"\n\n";
+            for (const std::string& name : referenced) largeHeader += "void " + name + signature;
+            largeHeader += "\n";
+            const size_t chunkBytes = 600u * 1024u;
+            size_t from = 0, part = 0;
+            do
+            {
+                size_t to = (std::min)(bodies.size(), from + chunkBytes);
+                if (to < bodies.size())
+                {
+                    const size_t cut = bodies.find("\nRECOMP_FUNC ", to);
+                    to = cut == std::string::npos ? bodies.size() : cut + 1;
+                }
+                std::ofstream out(outDir / (part ? "funcs_large_" + std::to_string(part) + ".c" : std::string("funcs_large.c")), std::ios::binary | std::ios::trunc);
+                out << largeHeader << bodies.substr(from, to - from);
+                from = to;
+                ++part;
+            } while (from < bodies.size());
 
             // Declararlas tambien en funcs.h, que la pasada principal no incluyo
             std::string header = readFile(outDir / "funcs.h");
