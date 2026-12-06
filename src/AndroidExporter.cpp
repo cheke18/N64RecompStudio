@@ -299,7 +299,11 @@ namespace
             const size_t found = code.substr(from, at - from).rfind(label);
             if (found == std::string::npos) continue;  // salto hacia delante (o bucle largo)
             const std::string body = code.substr(from + found, at - from - found);
-            if (body.find("RECOMP_FUNC") != std::string::npos || body.find("(rdram, ctx)") != std::string::npos ||
+            // Las llamadas indirectas (`jalr` a un puntero de devolucion de llamada que suele valer 0) no impiden el relevo:
+            // la funcion no se llama siempre (reposo del hilo principal de Hot Wheels)
+            auto occurrences = [&body](const char* what) { size_t n = 0; for (size_t i = body.find(what); i != std::string::npos; i = body.find(what, i + 1)) ++n; return n; };
+            const bool onlyIndirectCalls = occurrences("(rdram, ctx)") == occurrences("LOOKUP_FUNC(");
+            if (body.find("RECOMP_FUNC") != std::string::npos || !onlyIndirectCalls ||
                 !std::regex_search(body, load) || std::regex_search(body, store)) continue;
             const std::string call = "n64_spin_yield(); ";
             code.insert(at, call);
