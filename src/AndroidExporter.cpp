@@ -360,7 +360,8 @@ namespace
         if (start == 0) return nullptr;
 
         bool rangeLoop = false, writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false, dacRate = false, aiDram = false, aiLen = false;
-        uint32_t aiRegisters = 0, aiLenRegisters = 0;  // registros con base 0xA4500000 y con offset 0x0004 (AI_LEN)
+        int aiOff[32];  // desplazamiento sobre 0xA4500000 que lleva cada registro (-1: otro valor)
+        for (int& v : aiOff) v = -1;
         size_t farthest = start;   // salto condicional hacia delante mas lejano: un `jr ra` anterior no es el final
         for (size_t off = start; off + 4 <= rom.size() && off < start + 128 * 4; off += 4)
         {
@@ -378,18 +379,14 @@ namespace
                 if (reg == 0 && rt == 4) indexFromA0 = true;
             }
             else if (op == 0x23 && ((insn >> 21) & 0x1Fu) == 29 && (insn & 0xFFFFu) == 0x10) stackArg = true;
-            else if (op == 0x0F && (insn & 0xFFFFu) == 0xA450u) { aiRegisters |= 1u << rt; aiLenRegisters &= ~(1u << rt); }  // lui reg, 0xA450
-            else if ((op == 0x0D || op == 0x09) && (aiRegisters & (1u << ((insn >> 21) & 0x1Fu))) && (insn & 0xFFFFu) == 0x0004u) aiLenRegisters |= 1u << rt;  // ori reg, reg, 0x0004
-            else if (op == 0x2B) {
-                const uint32_t base = (insn >> 21) & 0x1Fu;
-                const uint32_t regOff = insn & 0xFFFFu;
-                if (aiLenRegisters & (1u << base)) {  // registro ya desplazado a AI_LEN (lui + ori 4): tiene prioridad sobre su base
-                    if (regOff == 0x00u) aiLen = true;
-                } else if (aiRegisters & (1u << base)) {
-                    if (regOff == 0x00u) aiDram = true;
-                    else if (regOff == 0x04u) aiLen = true;
-                    else if (regOff == 0x10u) dacRate = true;
-                }
+            else if (op == 0x0F) aiOff[rt] = (insn & 0xFFFFu) == 0xA450u ? 0 : -1;       // lui reg, 0xA450: base de los registros AI
+            else if ((op == 0x0D || op == 0x09) && aiOff[(insn >> 21) & 0x1Fu] >= 0)     // ori / addiu reg, base, desplazamiento
+                aiOff[rt] = op == 0x0D ? (aiOff[(insn >> 21) & 0x1Fu] | static_cast<int>(insn & 0xFFFFu)) : (aiOff[(insn >> 21) & 0x1Fu] + static_cast<int16_t>(insn & 0xFFFFu));
+            else if (op == 0x2B && aiOff[(insn >> 21) & 0x1Fu] >= 0) {
+                const int regOff = aiOff[(insn >> 21) & 0x1Fu] + static_cast<int16_t>(insn & 0xFFFFu);  // desplazamiento efectivo en AI
+                if (regOff == 0x00) aiDram = true;
+                else if (regOff == 0x04) aiLen = true;
+                else if (regOff == 0x10) dacRate = true;
             }
             else if ((op == 0x05 || op == 0x15) && (insn & 0x8000u))                   // bne / bnel hacia atras
             {
