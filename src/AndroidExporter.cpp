@@ -2036,10 +2036,23 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         const std::map<std::string, FunctionSignature> signatures = readSignatures(
             std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes);
 
+        // Codigo enlazado en 0x00200000 + RAM (Acclaim): el analizador presenta la seccion principal 2 MiB por encima de donde
+        // IPL3 la deja. Las funciones se llaman por esa direccion; su contenido esta en la RAM, `vramShift` mas abajo
+        uint32_t vramShift = 0;
+        if (!romSections.empty() && romSections.front().vram > header.loadAddress &&
+            romSections.front().vram - header.loadAddress >= 0x100000u && romSections.front().vram - header.loadAddress < 0x00800000u &&
+            (romSections.front().vram - header.loadAddress) % 0x10000u == 0)
+            vramShift = romSections.front().vram - header.loadAddress;
+        char shiftText[32];
+        std::snprintf(shiftText, sizeof(shiftText), "0x%Xu", vramShift);
+        const std::string physical = vramShift ? std::string("((vram - ") + shiftText + ") & 0x007FFFFFu)" : std::string("(vram & 0x007FFFFFu)");
+        if (vramShift) logs.push_back(std::string("Codigo enlazado a 2 MiB de su sitio en RAM (desfase ") + shiftText + ")");
+
         std::ofstream tblOut(recompDir / "func_table.c", std::ios::trunc);
         if (tblOut.is_open())
         {
             tblOut << "#include <stddef.h>\n#include <stdint.h>\n#include \"recomp.h\"\n#include \"funcs.h\"\n\n";
+            tblOut << "const uint32_t n64_vram_shift = " << shiftText << ";  // direccion de las funciones menos la de su codigo en RAM\n\n";
             for (const auto& kv : entries)
             {
                 tblOut << "extern void " << kv.second << "(uint8_t* rdram, recomp_context* ctx);\n";
@@ -2073,13 +2086,13 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 }
                 tblOut << "};\n";
                 tblOut << "static recomp_func_t* overlay_lookup(uint32_t vram) {\n"
-                          "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + (vram & 0x007FFFFFu));\n"
+                          "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + " + physical + ");\n"
                           "    const size_t count = sizeof(kOverlays) / sizeof(kOverlays[0]);\n"
                           "    size_t lo = 0, hi = count;  // primer candidato de la direccion (tabla ordenada)\n"
                           "    while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (kOverlays[mid].vram < vram) lo = mid + 1; else hi = mid; }\n"
                           "    for (size_t i = lo; i < count && kOverlays[i].vram == vram; ++i) {\n"
                           "        const OverlayEntry* e = &kOverlays[i];\n"
-                          "        if (!e->words || (vram & 0x007FFFFFu) + e->words * 4u > 0x00800000u) continue;\n"
+                          "        if (!e->words || " + physical + " + e->words * 4u > 0x00800000u) continue;\n"
                           "        const uint32_t samples = e->words < 64u ? e->words : 64u;\n"
                           "        uint32_t hash = 2166136261u;\n"
                           "        for (uint32_t s = 0; s < samples; ++s) hash = (hash ^ code[(uint64_t)e->words * s / samples]) * 16777619u;\n"
@@ -2108,6 +2121,8 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
             // Codigo que se ejecuta en 0x70000000 (GoldenEye, Perfect Dark): el arranque lo pide por su direccion KSEG0
             if (!entries.empty() && entries.front().first < 0x80000000u)
                 tblOut << "    if (target >= 0x80000000u && target < 0x80800000u) return get_function((int32_t)(target - 0x10000000u));\n";
+            // Direcciones virtuales 0x002xxxxx del codigo enlazado con TLB: su clave en la tabla es la KSEG0 que lleva el desfase
+            if (vramShift) tblOut << "    if (target >= 0x400u && target < 0x00800000u) return get_function((int32_t)(target | 0x80000000u));\n";
             tblOut << "    return " << notFound << ";\n";
             tblOut << "}\n";
             // Interprete de respaldo: con codigo cargado en ejecucion, una direccion de la tabla puede contener ya otra cosa
@@ -2130,8 +2145,8 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                       "    while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (kFuncTable[mid].vram < vram) lo = mid + 1; else hi = mid; }\n"
                       "    if (lo >= sizeof(kFuncTable) / sizeof(kFuncTable[0]) || kFuncTable[lo].vram != vram || !kFuncTable[lo].fn) return 1;\n"
                       "    const FuncCheck* c = &kFuncChecks[lo];\n"
-                      "    if (!c->words || (vram & 0x007FFFFFu) + c->words * 4u > 0x00800000u) return 1;\n"
-                      "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + (vram & 0x007FFFFFu));\n"
+                      "    if (!c->words || " + physical + " + c->words * 4u > 0x00800000u) return 1;\n"
+                      "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + " + physical + ");\n"
                       "    const uint32_t samples = c->words < 64u ? c->words : 64u;\n"
                       "    uint32_t hash = 2166136261u;\n"
                       "    for (uint32_t s = 0; s < samples; ++s) hash = (hash ^ code[(uint64_t)c->words * s / samples]) * 16777619u;\n"

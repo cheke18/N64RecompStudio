@@ -290,3 +290,16 @@ cp_hle.cpp / menu_overlay.cpp: resolución interna (1x, 2x, 3x, 4x), suavizado d
   - **Killer Instinct Gold (NFEE/KI)**: 7 hilos, 8 `osPiStartDma`, mando HLE, 1444 tareas de audio; `draws=0`.
   - **Conker (NFUE)**: de "hilo sin crear" a hilos 1/3/21/0, 3 `osPiStartDma`; se detiene en `jal 0x85007830` en 0x80001404: el juego **reubica sus propias instrucciones en RAM** (bucle xor `0x8039CCCA` + suma de `s0` en 0x800013BC) y el C estatico conserva el `jal` sin reubicar. Pendiente: aplicar esas relocaciones al recompilar o interpretar ese tramo.
 - **Regresion** (`probar_windows.py --ids NSME,NGEE,NFXE,NKTE`): SM64 29,3 FPS, GoldenEye 59,0, Star Fox 64 30,0 y Mario Kart 64 29,5, los cuatro con imagen y audio continuo.
+
+---
+
+## Sesion 2026-12-06: Frente 2 - codigo Acclaim enlazado en 0x00200000 + RAM (parcial)
+
+- **Problema**: Armorines, Turok 2/3 y South Park enlazan su codigo en la direccion virtual `0x00200000 + RAM` y lo traen con `osMapTLB`. El analizador lo veia en `0x80000000 + RAM`, los `jal` no coincidian con los prologos y la cobertura era baja (Armorines 1454/2220 funciones).
+- **Analizador** (`src/RomAnalyzer.cpp`, `detectCodeSections`): bloque `tlbLinked` que desplaza la seccion de codigo a la VRAM enlazada (+0x200000). Armorines pasa a 4024/4030 funciones; Turok 2: 4731 funciones, `sin_cubrir=0`.
+- **Exportador** (`src/AndroidExporter.cpp`): calcula `vramShift`, emite `const uint32_t n64_vram_shift` en `func_table.c`, lee la RAM fisica con el desplazamiento y `get_function` pliega las direcciones virtuales `[0x400,0x800000)` a `0x80xxxxxx`.
+- **Runtime**: `main.cpp` suma el desplazamiento a bootproc y a la ruta de salto `cp0`, deja las entradas de hilo en virtual (`0x002xxxxx`, las resuelve la tabla o el interprete por la TLB) y `isCodeAddress` acepta `[0x450,0x800000)`. `mips_interp.cpp`: `looksLikeCode` y `n64_interp_call` / `n64_resolve_lookup` normalizan `0x802xxxxx -> 0x002xxxxx` (`virtualCode`) para leer el codigo por la TLB. Antes leia kseg0 (ceros) y ejecutaba basura (falsos `osAiSetFrequency`, saltos a `0x80400000`).
+- **Resultado** (Windows, 25-50 s): Armorines y Turok 2 arrancan, mapean la TLB, crean 8 hilos, cargan el solapamiento `0x004xxxxx` por DMA, inicializan el RCP y registran eventos VI/SP. **Siguen con `draws=0`**: un hilo (pri 16) gira en `AI_STATUS` (`0x0450000C`) dentro de una seccion `osDisableInt/osRestoreInt` y el hilo de pri 254 no se ejecuta. Causa sin determinar; es el mismo punto en ambos juegos (motor Acclaim comun). Turok 3 y South Park no probados.
+- **Regresion**: GoldenEye 58,8 FPS, Mario Kart 64 29,5, Star Fox 64 30,0, SM64 29,3, los cuatro con imagen y audio.
+- **Correccion**: Killer Instinct Gold es NKIE (en el bloque del Frente 1 se citaba otro id).
+- **Siguiente**: volcar el hilo pri 16 al girar en AI_STATUS (que bit espera) y por que el hilo 254 no recibe CPU.

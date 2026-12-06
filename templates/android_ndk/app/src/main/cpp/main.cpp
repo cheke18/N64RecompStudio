@@ -67,6 +67,8 @@ alignas(4096) static uint8_t g_rdram[16 * 1024 * 1024];
 extern "C" uint8_t* n64_rdram_base = g_rdram;  // func_table.c distingue overlays por su codigo en RDRAM
 static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_addr_buf;
 
+// Lo define func_table.c: direccion de las funciones menos la de su codigo en RAM (juegos de Acclaim enlazados en 0x00200000 + RAM)
+extern "C" const uint32_t n64_vram_shift;
 static uint32_t g_entryPoint = 0x80000400u;
 static bool g_entryViaInterp = false;  // el arranque es un trozo de codigo del cartucho sin funcion recompilada: lo ejecuta el interprete
 struct BootCall { uint32_t target; uint32_t a0, a1, a2, a3; };
@@ -232,7 +234,8 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
 
 // Direcciones donde puede haber codigo: KSEG0 o las zonas que GoldenEye y Perfect Dark mapean con la TLB
 static bool isCodeAddress(uint32_t a) {
-    return (a >= 0x80000450u && a < 0x80800000u) || (a >= 0x70000450u && a < 0x70800000u) || (a >= 0x7F000000u && a < 0x7F800000u);
+    return (a >= 0x80000450u && a < 0x80800000u) || (a >= 0x70000450u && a < 0x70800000u) || (a >= 0x7F000000u && a < 0x7F800000u) ||
+           (n64_vram_shift && a >= 0x450u && a < 0x00800000u);
 }
 
 static std::mutex g_mqMutex;  // colas de mensajes y planificador
@@ -241,7 +244,8 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
     (void)rdram;
     // Juegos enlazados en una direccion virtual que la TLB mapea sobre la RAM (Conker: 0x10001050 -> 0x80001050): el
     // hilo arranca en la direccion de KSEG0 que corresponde, que es donde esta el codigo
-    if (entry < 0x80000000u && g_n64TlbUsed != 0) {
+    // virtual 0x002xxxxx (codigo enlazado con TLB, Acclaim): se conserva; la tabla la resuelve y el interprete la lee por la TLB
+    if (!n64_vram_shift && entry < 0x80000000u && g_n64TlbUsed != 0) {
         const uint32_t mapped = n64_tlb_lookup(entry);
         if (mapped != 0xFFFFFFFFu && mapped < 0x00800000u) entry = 0x80000000u | mapped;
     }
@@ -1566,6 +1570,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                 const uint32_t t = regs.at(rs), vbase = mapper.vaddr & ~0x1FFFu, page = ((mapper.mask >> 13) + 1u) << 12;
                 if (t >= vbase && t - vbase < page * 2u && mapper.even != 0xFFFFFFFFu && (t - vbase) + mapper.even < 0x00800000u) {
                     g_entryPoint = 0x80000000u | ((t - vbase) + mapper.even); g_entryViaInterp = true;
+                    if (n64_vram_shift) { g_entryPoint += n64_vram_shift; g_entryViaInterp = false; }  // la funcion se llama por su direccion virtual
                     LOGI("BOOTPROC (TLB 0x%08X -> RAM) = 0x%08X", t, g_entryPoint);
                     // La rutina de mapeo que se salta tambien dejaba la pagina en la TLB: los punteros virtuales del juego
                     // (entradas de hilos, tablas de funciones) la necesitan. Se supone la pagina impar a continuacion de la par
@@ -1628,6 +1633,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                     LOGI("Bootproc con TLB: 0x%08X se traduce a RAM 0x%08X", target, 0x80000000u | phys);
                     target = 0x80000000u | phys;
                     g_entryViaInterp = true;
+                    if (n64_vram_shift) { target += n64_vram_shift; g_entryViaInterp = false; }
                     // Lo que el arranque dejo en la TLB (EntryHi / PageMask / EntryLo0 y 1) sigue valiendo mientras corre el juego:
                     // sus punteros virtuales (entradas de hilos) se resuelven con ella
                     setTlbEntry(0, cp0[5], cp0[10] & ~0x1FFFu, (cp0[2] >> 6) << 12, (cp0[3] & 2u) ? (cp0[3] >> 6) << 12 : 0xFFFFFFFFu);

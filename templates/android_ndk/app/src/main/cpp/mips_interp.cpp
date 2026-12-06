@@ -29,6 +29,7 @@ void n64_on_os_get_thread(uint8_t*, recomp_context*); void n64_on_os_disable_int
 void n64_on_os_set_event_mesg(uint8_t*, recomp_context*); void n64_on_os_vi_set_event(uint8_t*, recomp_context*); void n64_on_send_display_list(uint8_t*, recomp_context*);
 void n64_os_cont_init(uint8_t*, recomp_context*); void n64_os_cont_start_read_data(uint8_t*, recomp_context*); void n64_os_cont_get_read_data(uint8_t*, recomp_context*);
 extern uint8_t* n64_rdram_base;
+extern const uint32_t n64_vram_shift;  // func_table.c: juegos enlazados en 0x00200000 + RAM (direcciones virtuales 0x002xxxxx)
 // Lo define func_table.c: 0 si las instrucciones en RDRAM ya no son las de la funcion recompilada en `vram`
 int n64_function_matches(uint32_t vram) __attribute__((weak));
 }
@@ -84,7 +85,7 @@ inline bool fetch(const uint8_t* rdram, uint32_t pc, uint32_t& insn) {
 
 // true si en `vram` hay algo que puede ser el comienzo de una rutina
 bool looksLikeCode(const uint8_t* rdram, uint32_t vram) {
-    if (vram < 0x80000400u && !(vram >= 0x70000400u && vram < 0x7F800000u)) return false;
+    if (vram < 0x80000400u && !(vram >= 0x70000400u && vram < 0x7F800000u) && !(n64_vram_shift && vram >= 0x400u && vram < 0x00800000u)) return false;
     if (vram >= 0x80800000u) return false;
     uint32_t insn = 0;
     if (!fetch(rdram, vram, insn) || insn == 0u) return false;
@@ -557,7 +558,14 @@ void runPending(uint8_t* rdram, recomp_context* ctx) { n64_interp_call(rdram, ct
 
 }  // namespace
 
+// Juegos enlazados en 0x00200000 + RAM (Acclaim): el codigo recompilado se nombra 0x802xxxxx pero vive en la direccion
+// virtual 0x002xxxxx, que la TLB lleva a RAM. El interprete lo lee por la direccion virtual
+static inline uint32_t virtualCode(uint32_t v) {
+    return (n64_vram_shift && v >= 0x80200000u && v < 0x80800000u) ? (v & 0x7FFFFFFFu) : v;
+}
+
 extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
+    vram = virtualCode(vram);
     if (logOnce(vram)) INTERP_LOGI("Interprete: codigo sin recompilar en 0x%08X", vram);
     n64_trace_func(vram);
     if (applyLibultraHook(rdram, ctx, vram) == 2) return;
@@ -569,11 +577,12 @@ extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vr
 extern "C" recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn) {
     const bool found = fn && fn != noopFunction() &&
         (!g_dynamicCode.load(std::memory_order_relaxed) || !n64_function_matches || n64_function_matches(vram));
-    const bool code = !found && looksLikeCode(n64_rdram_base, vram);
+    const uint32_t at = virtualCode(vram);
+    const bool code = !found && looksLikeCode(n64_rdram_base, at);
     n64_log_jalr(vram, found || code);
     if (found) return fn;
     if (!code) return noopFunction();
-    t_pendingTarget = vram;
+    t_pendingTarget = at;
     return runPending;
 }
 

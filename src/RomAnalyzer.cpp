@@ -280,7 +280,32 @@ namespace
         primary.vram = loadAddress;
         size_t mainEnd = 0x1000;
         size_t next = 0;
-        for (; next < clusters.size(); ++next)
+        // Acclaim (Armorines, Turok 2 y 3, South Park...): el codigo que IPL3 copia esta enlazado en 0x00200000 + RAM y el
+        // arranque lo mapea con la TLB sobre la RAM. Sus `jal` apuntan 2 MiB por encima de donde queda: la seccion se presenta
+        // en 0x80200400 y el runtime traduce las direcciones virtuales 0x002xxxxx a esa clave (func_table.c: n64_vram_shift).
+        // Solo con CIC conocido y muchos destinos coincidentes en el primer MiB; el primer grupo (libultra) puede no reunir votos
+        bool tlbLinked = false;
+        if (cic != 0)
+        {
+            uint32_t linked = 0, direct = 0;
+            for (const Cluster& c : clusters)
+            {
+                if (c.start >= 0x101000) break;
+                const Vote v = voteBase(rom, c.start, c.textEnd);
+                if (!confident(v)) continue;
+                const uint32_t base = v.base - static_cast<uint32_t>(c.start - 0x1000);
+                if (base == loadAddress + 0x200000u) linked += v.votes;
+                else if (base == loadAddress) direct += v.votes;
+            }
+            if (linked >= 100 && direct == 0)
+            {
+                tlbLinked = true;
+                primary.vram = loadAddress + 0x200000u;
+                primary.votes = linked;
+                primary.secondVotes = 0;
+            }
+        }
+        for (; next < clusters.size() && !tlbLinked; ++next)
         {
             const Cluster& c = clusters[next];
             const Vote v = voteBase(rom, c.start, c.textEnd);
