@@ -304,7 +304,7 @@ namespace
             auto occurrences = [&body](const char* what) { size_t n = 0; for (size_t i = body.find(what); i != std::string::npos; i = body.find(what, i + 1)) ++n; return n; };
             const bool onlyIndirectCalls = occurrences("(rdram, ctx)") == occurrences("LOOKUP_FUNC(");
             if (body.find("RECOMP_FUNC") != std::string::npos || !onlyIndirectCalls ||
-                !std::regex_search(body, load) || std::regex_search(body, store)) continue;
+                std::regex_search(body, store)) continue;  // sin cargas tambien (reposo `j a; a: j b; b: j a` del hilo principal de EA)
             const std::string call = "n64_spin_yield(); ";
             code.insert(at, call);
             at += call.size();

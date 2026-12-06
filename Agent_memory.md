@@ -338,3 +338,14 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - **KI Gold (NKIE)**: ahora con audio (22 k) pero `draws` bajos y 1,39 M de muestras descartadas; **Tetrisphere (NTPE)**: 39 M descartadas (el audio se produce sin freno: su `osAiSetNextBuffer`/AI_LEN no respeta la cola llena; revisar si devuelve -1 y el juego reintenta en bucle).
 - **Regresion**: GoldenEye 59,2, Mario Kart 64 29,9, Star Fox 64 30,0, SM64 30,1, Armorines 22,6; todos con imagen y audio.
 - **Siguiente**: (1) volcar en Hot Wheels quien consume `0x8014D304` y `0x143740` (direcciones de hilo/entry en `osCreateThread` del log); (2) Tetrisphere: limitar el audio producido (AI_LEN pendiente) ya que descarta 39 M; (3) mismo diagnostico de colas llenas en WinBack, Rogue Squadron y Vigilante 8 2nd.
+
+---
+
+## Sesion 2026-12-06 (noche): Frente 3 - grupo "bloqueados tras DMA" (diagnostico, sin desbloqueos)
+
+- **Muestra**: EA (NBA Live 99/2000, NHL 99, WCW Mayhem, Mortal Kombat Trilogy, Monopoly) y Hot Wheels comparten firma: 1-5 cuadros, 7-11 hilos, hilos de pri 123/254 con la cola llena (8 de 8, 5 de 5) que no reciben turno, un hilo de baja pri "CORRIENDO" y avisos `Planificador: el hilo X no entrega el turno`. **No es un problema de eventos** (osSetEventMesg / osViSetEvent enganchados) sino de planificador: un hilo con el turno no llega a un punto de relevo.
+- **Hallazgo 1 (corregido, `addSpinYields`)**: el reposo del hilo principal de EA es `L_954: j L_964; L_964: j L_954` (solo saltos, sin cargas): el bucle exigia al menos una carga y no recibia `n64_spin_yield()`. Ahora basta con que no haya almacenamientos ni llamadas directas (ya se admitian las indirectas). Quita el aviso del hilo `0x00F880`, pero NBA Live 99 sigue en 1 cuadro.
+- **Hallazgo 2 (abierto)**: en NBA Live 99 el hilo `0x203D00` (entry `0x800FE74C`, pri 90, bucle `osRecvMesg` sobre `0x801CF6FC`) figura como "listo / CORRIENDO" con la cola vacia y la ultima funcion trazada es `__osDisableInt` (`0x80002690`): se queda con el turno aunque espera un mensaje. `gsched::detach` no cede si `t_interruptsOff` es verdadero; hay que comprobar si ese hilo llega al `osRecvMesg` con las interrupciones marcadas como apagadas (desequilibrio disable/restore tras `osSetIntMask` de `0x800E3B50`-like, o un `ret` de `__osRestoreInt` con a0 sin bit 0). Forzar `t_interruptsOff=false` siempre NO lo arregla en NBA Live 99 (probado en copia): hay otra espera que no libera el turno.
+- **Regresion**: GoldenEye 59,2, Mario Kart 64 29,5, Star Fox 64 30,0, SM64 30,0, todos con audio.
+- **Resultados del lote** (25 s): sin cambios; Worms y Courtside siguen en `imagen` con fps 0.
+- **Siguiente**: instrumentar `n64_os_recv_mesg` (clave del hilo, `t_interruptsOff`, detach si/no) en NBA Live 99; si el hilo mantiene el turno al bloquearse, ceder el turno siempre que se bloquee en osRecvMesg (la consola real tambien cambia de hilo aunque las interrupciones esten apagadas).
