@@ -9,6 +9,7 @@
 #include <set>
 
 #include "n64_mmio.h"
+#include "libultra_sig.h"
 
 #define INTERP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 #define INTERP_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "N64RecompPort", __VA_ARGS__)
@@ -18,6 +19,15 @@ void n64_trace_func(uint32_t vram);
 void n64_spin_yield(void);
 void n64_os_get_count(uint8_t* rdram, recomp_context* ctx);
 void n64_log_jalr(uint32_t vram, int found);
+// Ganchos de libultra del runtime (main.cpp) a los que apunta el reconocedor por firma (libultra_sig.h)
+void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp);
+void n64_os_recv_mesg(uint8_t*, recomp_context*); void n64_os_send_mesg(uint8_t*, recomp_context*); void n64_os_jam_mesg(uint8_t*, recomp_context*);
+void n64_os_pi_start_dma(uint8_t*, recomp_context*); void n64_os_set_timer(uint8_t*, recomp_context*);
+void n64_os_start_thread(uint8_t*, recomp_context*); void n64_os_set_thread_pri(uint8_t*, recomp_context*);
+void n64_os_stop_thread(uint8_t*, recomp_context*); void n64_os_destroy_thread(uint8_t*, recomp_context*); void n64_os_yield_thread(uint8_t*, recomp_context*);
+void n64_on_os_get_thread(uint8_t*, recomp_context*); void n64_on_os_disable_int(uint8_t*, recomp_context*); void n64_on_os_restore_int(uint8_t*, recomp_context*);
+void n64_on_os_set_event_mesg(uint8_t*, recomp_context*); void n64_on_os_vi_set_event(uint8_t*, recomp_context*); void n64_on_send_display_list(uint8_t*, recomp_context*);
+void n64_os_cont_init(uint8_t*, recomp_context*); void n64_os_cont_start_read_data(uint8_t*, recomp_context*); void n64_os_cont_get_read_data(uint8_t*, recomp_context*);
 extern uint8_t* n64_rdram_base;
 // Lo define func_table.c: 0 si las instrucciones en RDRAM ya no son las de la funcion recompilada en `vram`
 int n64_function_matches(uint32_t vram) __attribute__((weak));
@@ -82,6 +92,56 @@ bool looksLikeCode(const uint8_t* rdram, uint32_t vram) {
     return op != 18 && op != 19 && op != 28 && op != 29 && op != 30 && op != 31 && op != 50 && op != 54 && op != 58 && op != 62;
 }
 
+// ---- libultra reconocida por firma en la RDRAM (ver libultra_sig.h) ------------------------------------------------
+using HookFn = void (*)(uint8_t*, recomp_context*);
+struct HookName { const char* name; HookFn fn; };
+const HookName kHooks[] = {
+    { "n64_os_recv_mesg", n64_os_recv_mesg }, { "n64_os_send_mesg", n64_os_send_mesg }, { "n64_os_jam_mesg", n64_os_jam_mesg },
+    { "n64_os_pi_start_dma", n64_os_pi_start_dma }, { "n64_os_set_timer", n64_os_set_timer }, { "n64_os_start_thread", n64_os_start_thread },
+    { "n64_os_set_thread_pri", n64_os_set_thread_pri }, { "n64_os_stop_thread", n64_os_stop_thread },
+    { "n64_os_destroy_thread", n64_os_destroy_thread }, { "n64_os_yield_thread", n64_os_yield_thread },
+    { "n64_on_os_get_thread", n64_on_os_get_thread }, { "n64_on_os_disable_int", n64_on_os_disable_int },
+    { "n64_on_os_restore_int", n64_on_os_restore_int }, { "n64_on_os_set_event_mesg", n64_on_os_set_event_mesg },
+    { "n64_on_os_vi_set_event", n64_on_os_vi_set_event }, { "n64_on_send_display_list", n64_on_send_display_list },
+    { "n64_os_cont_init", n64_os_cont_init }, { "n64_os_cont_start_read_data", n64_os_cont_start_read_data },
+    { "n64_os_cont_get_read_data", n64_os_cont_get_read_data },
+};
+
+struct SigEntry { uint32_t vram = 0, check = 0; HookFn fn = nullptr; bool createThread = false, replaces = false, valid = false; };
+constexpr size_t kSigCache = 4096;
+thread_local SigEntry t_sig[kSigCache];
+
+// 0 = nada que hacer, 1 = el gancho solo observo (sigue el codigo del juego), 2 = el gancho sustituyo a la funcion
+int applyLibultraHook(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
+    if (vram < 0x80000400u || vram >= 0x80800000u) return 0;
+    uint32_t check = 2166136261u;
+    for (uint32_t i = 0; i < 12; ++i) {
+        uint32_t w = 0;
+        if (!fetch(rdram, vram + i * 4u, w)) break;
+        check = (check ^ w) * 16777619u;
+    }
+    SigEntry& e = t_sig[(vram >> 2) & (kSigCache - 1)];
+    if (!(e.valid && e.vram == vram && e.check == check)) {
+        e = SigEntry{};
+        e.valid = true; e.vram = vram; e.check = check;
+        const n64sig::Match m = n64sig::classify([rdram](uint32_t pc, uint32_t& w) { return fetch(rdram, pc, w); }, vram);
+        if (m.name) {
+            e.replaces = m.replaces;
+            if (std::strcmp(m.name, "n64_on_os_create_thread") == 0) e.createThread = true;
+            else for (const HookName& h : kHooks) if (std::strcmp(h.name, m.name) == 0) e.fn = h.fn;
+            if (e.fn || e.createThread) INTERP_LOGI("Libultra por firma: %s en 0x%08X (%s)", m.name, vram, m.replaces ? "sustituye" : "observa");
+        }
+    }
+    if (e.createThread) {
+        n64_on_os_create_thread(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7,
+                                (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));
+        return 1;
+    }
+    if (!e.fn) return 0;
+    e.fn(rdram, ctx);
+    return e.replaces ? 2 : 1;
+}
+
 enum class Flow { Next, Jump, Call, Branch, Skip, Syscall, Eret, Bad };
 
 class Cpu {
@@ -135,6 +195,8 @@ public:
                         fn(rdram, ctx);
                         // La funcion vuelve a donde diga `ra`: puede haberlo cambiado (el cargador de overlays lo hace)
                         pc = link == 31 ? (uint32_t)r[31] : pc + 8;
+                    } else if (applyLibultraHook(rdram, ctx, target) == 2) {
+                        pc = link == 31 ? (uint32_t)r[31] : pc + 8;
                     } else {
                         n64_trace_func(target);
                         pc = target;
@@ -145,6 +207,8 @@ public:
                     if (fn) {  // salto de cola: al volver se retorna a quien nos llamo
                         if (depth < kMaxDepth) t_frames[depth].pc = pc;
                         fn(rdram, ctx);
+                        pc = (uint32_t)r[31];
+                    } else if (!isReturn && applyLibultraHook(rdram, ctx, target) == 2) {
                         pc = (uint32_t)r[31];
                     } else {
                         if (target <= pc && (++loops & 63u) == 0u) n64_spin_yield();
@@ -496,6 +560,7 @@ void runPending(uint8_t* rdram, recomp_context* ctx) { n64_interp_call(rdram, ct
 extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
     if (logOnce(vram)) INTERP_LOGI("Interprete: codigo sin recompilar en 0x%08X", vram);
     n64_trace_func(vram);
+    if (applyLibultraHook(rdram, ctx, vram) == 2) return;
     Cpu(rdram, ctx).run(vram);
 }
 

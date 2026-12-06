@@ -214,7 +214,11 @@ def main():
     parser.add_argument("--ids", default="", help="solo estos identificadores de juego, separados por comas")
     parser.add_argument("--rehacer", action="store_true")
     parser.add_argument("--plantilla", default="", help="carpeta de plantilla alternativa (instantanea)")
+    parser.add_argument("--cli", default="", help="N64RecompCli.exe alternativo (copia congelada de build/Release)")
     ARGS = parser.parse_args()
+    if ARGS.cli:
+        global CLI
+        CLI = os.path.abspath(ARGS.cli)
     if ARGS.plantilla:
         global TEMPLATE
         TEMPLATE = os.path.abspath(ARGS.plantilla)

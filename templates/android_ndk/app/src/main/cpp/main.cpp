@@ -239,7 +239,13 @@ static std::mutex g_mqMutex;  // colas de mensajes y planificador
 
 extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
     (void)rdram;
-    if (!isCodeAddress(entry)) return;
+    // Juegos enlazados en una direccion virtual que la TLB mapea sobre la RAM (Conker: 0x10001050 -> 0x80001050): el
+    // hilo arranca en la direccion de KSEG0 que corresponde, que es donde esta el codigo
+    if (entry < 0x80000000u && g_n64TlbUsed != 0) {
+        const uint32_t mapped = n64_tlb_lookup(entry);
+        if (mapped != 0xFFFFFFFFu && mapped < 0x00800000u) entry = 0x80000000u | mapped;
+    }
+    if (!isCodeAddress(entry)) { LOGI("osCreateThread ignorado: entry=0x%08X (TLB %u paginas)", entry, g_n64TlbUsed); return; }
     {
         std::lock_guard<std::mutex> lk(g_osThreadMutex);
         auto& slot = g_osThreads[tAddr & 0x007FFFFFu];
@@ -1326,8 +1332,21 @@ extern "C" void n64_os_unmap_tlb(uint8_t* rdram, recomp_context* ctx) {
     if (index < N64_TLB_PAGES / 2) g_n64TlbPages[index * 2].size = g_n64TlbPages[index * 2 + 1].size = 0;
 }
 
+extern "C" void n64_os_unmap_tlb_range(uint8_t* rdram, recomp_context* ctx) {  // (primera, ultima) entradas, ambas incluidas
+    (void)rdram;
+    const uint32_t first = (uint32_t)ctx->r4, last = (uint32_t)ctx->r5;
+    for (uint32_t index = first; index <= last && index < N64_TLB_PAGES / 2; ++index)
+        g_n64TlbPages[index * 2].size = g_n64TlbPages[index * 2 + 1].size = 0;
+}
+
 extern "C" void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram; (void)ctx;
+#ifdef N64_WINDOWS
+    LOGI("osUnmapTLBAll (%u paginas); ultimas funciones: %08X %08X %08X %08X", g_n64TlbUsed, tl_recentFn[(tl_recentPos - 1) & 7u],
+         tl_recentFn[(tl_recentPos - 2) & 7u], tl_recentFn[(tl_recentPos - 3) & 7u], tl_recentFn[(tl_recentPos - 4) & 7u]);
+#else
+    LOGI("osUnmapTLBAll (%u paginas)", g_n64TlbUsed);
+#endif
     g_n64TlbUsed = 0;
     std::memset(g_n64TlbPages, 0, sizeof(g_n64TlbPages));
 }
@@ -1548,6 +1567,9 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                 if (t >= vbase && t - vbase < page * 2u && mapper.even != 0xFFFFFFFFu && (t - vbase) + mapper.even < 0x00800000u) {
                     g_entryPoint = 0x80000000u | ((t - vbase) + mapper.even); g_entryViaInterp = true;
                     LOGI("BOOTPROC (TLB 0x%08X -> RAM) = 0x%08X", t, g_entryPoint);
+                    // La rutina de mapeo que se salta tambien dejaba la pagina en la TLB: los punteros virtuales del juego
+                    // (entradas de hilos, tablas de funciones) la necesitan. Se supone la pagina impar a continuacion de la par
+                    setTlbEntry(0, mapper.mask, mapper.vaddr, mapper.even, mapper.even + ((((mapper.mask | 0x1FFFu) + 1u) >> 1)));
                     break;
                 }
             }
@@ -1606,6 +1628,9 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                     LOGI("Bootproc con TLB: 0x%08X se traduce a RAM 0x%08X", target, 0x80000000u | phys);
                     target = 0x80000000u | phys;
                     g_entryViaInterp = true;
+                    // Lo que el arranque dejo en la TLB (EntryHi / PageMask / EntryLo0 y 1) sigue valiendo mientras corre el juego:
+                    // sus punteros virtuales (entradas de hilos) se resuelven con ella
+                    setTlbEntry(0, cp0[5], cp0[10] & ~0x1FFFu, (cp0[2] >> 6) << 12, (cp0[3] & 2u) ? (cp0[3] >> 6) << 12 : 0xFFFFFFFFu);
                 }
             }
             if (!usesTlb || !isCodeAddress(target)) break;
@@ -1652,6 +1677,8 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         setWord(0x308u, 0xB0000000u);                          // osRomBase
         setWord(0x30Cu, 0u);                                   // osResetType: encendido en frio
         setWord(0x318u, 0x00800000u);                          // osMemSize: 8 MiB (con Expansion Pak)
+        // El CIC del cartucho (6101..6106): Conker (6105) no arranca su hilo principal si no lo lee en 0x80000310
+        if (cic >= 6101 && cic <= 6106) setWord(0x310u, (uint32_t)cic);
         // El IPL3 del CIC 6105 deja estas marcas. Donkey Kong 64 las comprueba: sin la primera se cuelga al arrancar
         // y sin la segunda deja de liberar memoria y se queda en un bucle a los pocos segundos
         if (cic == 6105) { setWord(0x2FE1C0u, 0xAD170014u); setWord(0x2E8u, 0xC86E2000u); }

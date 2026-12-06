@@ -238,6 +238,20 @@ void watchdog() {
     const Clock::time_point now = Clock::now();
     if (now - s_last > std::chrono::milliseconds(100)) g_preemptSince = now;  // hubo una parada (segundo plano)
     s_last = now;
+    {   // diagnostico: estado de cada hilo del juego cada 4 s (8 veces), para ver quien espera a quien
+        static Clock::time_point s_dump = now;
+        static int s_dumps = 0;
+        if (s_dumps < 8 && now - s_dump > std::chrono::seconds(4)) {
+            s_dump = now; ++s_dumps;
+            static const char* const kinds[] = { "listo", "Recv", "Send", "Sleep", "Host" };
+            for (const Thread* t : g_threads) {
+                if (t->dead) continue;
+                __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", "HILOS #%d: 0x%06X pri=%d %s%s cola=0x%06X (ocupados %d de %d) %s", s_dumps, t->key, priority(t),
+                                    kinds[(int)t->wait], t->stopped ? " (parado)" : "", t->queue & 0x7FFFFFu, word((t->queue & 0x7FFFFFu) + 8u),
+                                    word((t->queue & 0x7FFFFFu) + 16u), g_running.load() == t ? "CORRIENDO" : "");
+            }
+        }
+    }
     if (!g_running) { schedule(); return; }
     if (!g_preempt.load() || now - g_preemptSince < std::chrono::milliseconds(100)) return;
     const Thread* next = best(g_running);

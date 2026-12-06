@@ -676,6 +676,21 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
         static uint64_t s_statusAt = 0;
         if (perfNowNs() - s_statusAt >= 2000000000ull) {
             s_statusAt = perfNowNs();
+            // Diagnostico: N64_DUMP=<dir>[,<dir>...] vuelca 96 instrucciones de la RDRAM en esas direcciones (una vez)
+            if (const char* dump = std::getenv("N64_DUMP")) {
+                static bool s_dumped = false;
+                static int s_ticks = 0;
+                if (!s_dumped && ++s_ticks >= 3) {
+                    s_dumped = true;
+                    for (const char* at = dump; *at;) {
+                        char* end = nullptr;
+                        const uint32_t base = (uint32_t)std::strtoul(at, &end, 16);
+                        for (uint32_t i = 0; i < 96; ++i) LOGI("DUMP %08X: %08X", base + i * 4, (uint32_t)n64_mem_read32(g_rdram, base + i * 4));
+                        at = (*end == ',') ? end + 1 : end;
+                        if (end == at && *at) break;
+                    }
+                }
+            }
             LOGI("STATUS: entry=0x%08X cpuRun=%d fault=%d dma=%u mmio=%u sp=%u draws=%u lastFn=0x%08X lastR=0x%08X lastW=0x%08X",
                  g_entryPoint, (int)g_cpuRunning.load(), (int)g_cpuFaulted.load(), g_dmaCount.load(), g_mmioOps.load(), g_spTasks.load(),
                  rcp_hle_get_draw_calls(), g_lastFuncCall.load(), g_lastMmioRead.load(), g_lastMmioWrite.load());

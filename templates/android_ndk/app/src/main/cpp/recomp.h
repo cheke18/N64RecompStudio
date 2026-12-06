@@ -468,6 +468,7 @@ void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx);
 void n64_os_map_tlb(uint8_t* rdram, recomp_context* ctx);
 void n64_os_unmap_tlb(uint8_t* rdram, recomp_context* ctx);
 void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx);
+void n64_os_unmap_tlb_range(uint8_t* rdram, recomp_context* ctx);
 void n64_os_probe_tlb(uint8_t* rdram, recomp_context* ctx);
 void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx);
 void n64_os_ai_set_next_buffer(uint8_t* rdram, recomp_context* ctx);

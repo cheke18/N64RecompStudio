@@ -359,7 +359,7 @@ namespace
             if (vram >= s.vram && vram - s.vram < s.size) { start = static_cast<size_t>(s.rom) + (vram - s.vram); break; }
         if (start == 0) return nullptr;
 
-        bool writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false, dacRate = false, aiDram = false, aiLen = false;
+        bool rangeLoop = false, writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false, dacRate = false, aiDram = false, aiLen = false;
         uint32_t aiRegisters = 0, aiLenRegisters = 0;  // registros con base 0xA4500000 y con offset 0x0004 (AI_LEN)
         size_t farthest = start;   // salto condicional hacia delante mas lejano: un `jr ra` anterior no es el final
         for (size_t off = start; off + 4 <= rom.size() && off < start + 128 * 4; off += 4)
@@ -391,7 +391,12 @@ namespace
                     else if (regOff == 0x10u) dacRate = true;
                 }
             }
-            else if ((op == 0x05 || op == 0x15) && (insn & 0x8000u)) loops = true;     // bne / bnel hacia atras
+            else if ((op == 0x05 || op == 0x15) && (insn & 0x8000u))                   // bne / bnel hacia atras
+            {
+                loops = true;
+                const uint32_t a = (insn >> 21) & 0x1Fu;
+                if ((a == 4 && rt == 5) || (a == 5 && rt == 4)) rangeLoop = true;       // cuenta de $a1 a $a0 (Conker)
+            }
             if (op == 0x01 || (op >= 0x04 && op <= 0x07) || (op >= 0x14 && op <= 0x17))
             {
                 const int32_t distance = static_cast<int16_t>(insn & 0xFFFFu);
@@ -405,7 +410,8 @@ namespace
         if (probes) return "n64_os_probe_tlb";
         if (!writes) return nullptr;
         if (pageMask && stackArg) return "n64_os_map_tlb";
-        if (loops) return "n64_os_unmap_tlb_all";
+        // Un bucle de `$a1` a `$a0` (Conker) libera un intervalo de entradas, no todas: la 0 conserva el mapa del arranque
+        if (loops) return rangeLoop ? "n64_os_unmap_tlb_range" : "n64_os_unmap_tlb_all";
         if (indexFromA0 && !pageMask) return "n64_os_unmap_tlb";
         return nullptr;  // p. ej. osMapTLBRdb: solo depuracion
     }
@@ -561,11 +567,11 @@ namespace
         std::smatch m;
         auto has = [&code](const std::string& pattern) { return std::regex_search(code, std::regex(pattern)); };
         replaces = false;
+        // osCreateThread: SR inicial 0xFF03 en el contexto del hilo (a veces armado con lui + ori, como en Conker)
+        if (has(R"((ori|addiu) \$\w+, \$\w+, 0xFF03\n)") && has(R"(sw \$\w+, 0x118\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
+            return "n64_on_os_create_thread";
         // GCC copia los argumentos a registros conservados con `addu`; IDO usa `or`: asi no se mira su libultra
         if (!has(R"(addu \$s\d, \$a0, \$zero\n)")) return nullptr;
-        // osCreateThread: SR inicial 0xFF03 en el contexto del hilo
-        if (has(R"(ori \$\w+, \$zero, 0xFF03\n)") && has(R"(sw \$\w+, 0x118\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
-            return "n64_on_os_create_thread";
         // osSetEventMesg: indexa la tabla de eventos (evento * 8) y guarda cola y mensaje
         if (lines <= 40 && calls == 2 && has(R"(sll \$\w+, \$\w+, 3\n)") && std::regex_search(code, m, std::regex(R"(sw \$\w+, 0x0\(\$(\w+)\)\n)")) &&
             code.find(", 0x4($" + m[1].str() + ")") != std::string::npos && !has("break ") && !has(R"(lhu )"))
