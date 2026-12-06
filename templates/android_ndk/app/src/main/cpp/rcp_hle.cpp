@@ -600,7 +600,10 @@ static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x) {
 
 struct TexSpan { float s0, s1, t0, t1; };
 static int resolveTexture(int tile, bool point = false, const TexSpan* span = nullptr) {
-    const TileDesc& t = g_tiles[tile & 7];
+    TileDesc t = g_tiles[tile & 7];
+    // Con la paleta activada (G_SETOTHERMODE_H, TEXTLUT) la consola pasa por la TLUT todo texel de 4 u 8 bits, diga lo que
+    // diga el formato del tile: Bio F.R.E.A.K.S. dibuja sus letras CI4 con un tile marcado IA4 y salian a trozos
+    if (t.siz <= 1u && tlutType() >= 2u) t.fmt = 2;
     int srcW = std::max(1, ((int)t.lrs - (int)t.uls) / 4 + 1);
     int srcH = std::max(1, ((int)t.lrt - (int)t.ult) / 4 + 1);
     const TexAxis as = texAxis(srcW, t.masks, t.cms), at = texAxis(srcH, t.maskt, t.cmt);

@@ -251,3 +251,13 @@ cp_hle.cpp / menu_overlay.cpp: resolución interna (1x, 2x, 3x, 4x), suavizado d
 - **Proximos frentes abiertos para continuar:**
   - **Bio F.R.E.A.K.S. (`NBFE`)**: las fuentes 2D usan `G_TEXRECT` sobre un tile `IA4` con `line=32` (`256` bytes = `512` texeles/fila) pero `setTileSize` marca `lrs=2012` (`504` texeles), desalineando 8 px por fila; ajustar ancho de fila en `resolveTexture`/`texRect` cuando `stride` > `rowBytes` sin mascara.
   - **Audio en juegos con `AI` por polling/eventos (`Top Gear Overdrive`, `Rocket: Robot on Wheels`, `Duke Nukem 64`)**: `Top Gear Overdrive` hace polling continuo a `0x0450000C` (`AI_STATUS`) en `0x8004DCC0`; revisar que condicion adicional de `AI_STATUS` o `OS_EVENT_AI` inicial espera su hilo de audio.
+
+---
+
+## Sesion 2026-12-05: audio por AI_STATUS y IA4/CI4 (Fase 1)
+
+- **Causa del "polling de AI_STATUS" (Top Gear Overdrive, Rocket: Robot on Wheels)**: `hardwareHookFor` (`AndroidExporter.cpp`) no reconocia `osAiSetNextBuffer` cuando la biblioteca usa `lui a1,0xA450; ori a1,a1,4` y despues `sw len,0(a1)`: el registro estaba tambien en `aiRegisters` y la rama de `aiLenRegisters` no se alcanzaba, asi que quedaba un stub vacio (nunca se escribia AI_LEN, el hilo de audio giraba leyendo `0x0450000C`: 18-30 M de accesos). Ahora `aiLenRegisters` tiene prioridad y un nuevo `lui` lo limpia. Top Gear (22 k muestras/s) y Rocket (22 k) ya abren el audio.
+- **IA4/CI4 (`rcp_hle.cpp`, `resolveTexture`)**: con TLUT activa (`tlutType() >= 2`) un tile de 4/8 bits se trata como CI aunque el tile diga IA (letras de Bio F.R.E.A.K.S.).
+- **Regresion** (probar_windows.py, `--ids`): SM64 29 fps, GoldenEye 59 fps, Star Fox 64 30 fps y Mario Kart 64 30 fps, todos con audio continuo.
+- **Abiertos**: NBFE (Bio F.R.E.A.K.S.) ya no repite el audio de antes: se queda a 0 FPS tras cargar un overlay por PI DMA (`rom=0x945A8C -> 0x800906F0`), 3 tareas de audio y los hilos bloqueados en colas; es una carrera de hilos (alterna entre 30 fps y 0 fps entre ejecuciones). Duke Nukem 64: compila `osAiSetNextBuffer` en C pero nunca arranca su hilo de audio (sin evento AI ni tareas de audio).
+- **Metodo de depuracion**: compilar un solo juego con el CLI en una carpeta temporal, ejecutar con `N64_LOG=1` y leer `n64port.log` (`STATUS`, `MMIO CALIENTE` da las ultimas funciones; buscar la funcion en `prj/src/recomp/funcs_*.c` y `missing_stubs.c` para ver si es un stub vacio).

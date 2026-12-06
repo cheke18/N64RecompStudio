@@ -378,17 +378,17 @@ namespace
                 if (reg == 0 && rt == 4) indexFromA0 = true;
             }
             else if (op == 0x23 && ((insn >> 21) & 0x1Fu) == 29 && (insn & 0xFFFFu) == 0x10) stackArg = true;
-            else if (op == 0x0F && (insn & 0xFFFFu) == 0xA450u) aiRegisters |= 1u << rt;   // lui reg, 0xA450
+            else if (op == 0x0F && (insn & 0xFFFFu) == 0xA450u) { aiRegisters |= 1u << rt; aiLenRegisters &= ~(1u << rt); }  // lui reg, 0xA450
             else if ((op == 0x0D || op == 0x09) && (aiRegisters & (1u << ((insn >> 21) & 0x1Fu))) && (insn & 0xFFFFu) == 0x0004u) aiLenRegisters |= 1u << rt;  // ori reg, reg, 0x0004
             else if (op == 0x2B) {
                 const uint32_t base = (insn >> 21) & 0x1Fu;
                 const uint32_t regOff = insn & 0xFFFFu;
-                if (aiRegisters & (1u << base)) {
+                if (aiLenRegisters & (1u << base)) {  // registro ya desplazado a AI_LEN (lui + ori 4): tiene prioridad sobre su base
+                    if (regOff == 0x00u) aiLen = true;
+                } else if (aiRegisters & (1u << base)) {
                     if (regOff == 0x00u) aiDram = true;
                     else if (regOff == 0x04u) aiLen = true;
                     else if (regOff == 0x10u) dacRate = true;
-                } else if ((aiLenRegisters & (1u << base)) && regOff == 0x00u) {
-                    aiLen = true;
                 }
             }
             else if ((op == 0x05 || op == 0x15) && (insn & 0x8000u)) loops = true;     // bne / bnel hacia atras
