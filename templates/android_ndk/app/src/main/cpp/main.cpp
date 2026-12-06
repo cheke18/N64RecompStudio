@@ -881,8 +881,8 @@ static void postOsEvent(uint8_t* rdram, int event) {
 }
 
 static void updateNativeEventsLocked() {
-    const bool native = g_viEvent.mq != 0 && g_osEvents[OS_EVENT_SP].mq != 0;
-    if (native && !g_nativeEvents.exchange(true)) LOGI("Eventos libultra activos: VI -> 0x%08X, SP -> 0x%08X", g_viEvent.mq, g_osEvents[OS_EVENT_SP].mq);
+    const bool native = (g_viEvent.mq != 0 || g_osEvents[OS_EVENT_VI].mq != 0) && g_osEvents[OS_EVENT_SP].mq != 0;
+    if (native && !g_nativeEvents.exchange(true)) LOGI("Eventos libultra activos: VI -> 0x%08X, SP -> 0x%08X", g_viEvent.mq ? g_viEvent.mq : g_osEvents[OS_EVENT_VI].mq, g_osEvents[OS_EVENT_SP].mq);
 }
 
 extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) {  // (evento, cola, mensaje)
