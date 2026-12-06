@@ -1225,7 +1225,7 @@ extern "C" void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx) {  //
 // __osDisableInt / __osRestoreInt: se siguen ejecutando (llevan el registro Status), pero el planificador necesita
 // saberlo: en la consola nadie quita el turno a un hilo con las interrupciones desactivadas. Resident Evil 2 lanza la
 // tarea grafica dentro de una de esas secciones y apunta despues quien espera su final
-extern "C" void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; (void)ctx; gsched::interrupts(false); }
+extern "C" void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ctx->r2 = gsched::interruptsEnabled() ? 1 : 0; gsched::interrupts(false); }
 extern "C" void n64_on_os_restore_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; gsched::interrupts((ctx->r4 & 1) != 0); }
 
 // osGetThreadPri / osGetThreadId con NULL: "el hilo actual". Sin esto leian __osRunningThread, que aqui nadie

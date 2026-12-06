@@ -610,6 +610,11 @@ namespace
             has(R"(addiu \$\w+, \$zero, 0x1\n)") && has(R"(addiu \$\w+, \$zero, 0x2\n)") && has(R"(addiu \$\w+, \$zero, 0x4\n)") &&
             has(R"(addiu \$\w+, \$zero, 0x8\n)") && !has(R"(sw \$\w+, 0x4\(\$(?!sp)\w+\))"))
             return "n64_os_stop_thread";
+        // osDestroyThread: lee el estado (0x10) sin escribirlo, saca el hilo de la lista de activos (siguiente en 0xC) y,
+        // si es el actual, llama al despachador, que aqui no vuelve (EA / NBA Live 99)
+        if (!state && lines >= 25 && lines <= 70 && calls >= 3 && has(R"(lhu \$\w+, 0x10\(\$)") && !has(R"(slt \$)") && !has("break ") &&
+            has(R"(addiu \$\w+, \$zero, 0x1\n)") && has(R"(lw \$\w+, 0xC\(\$)") && has(R"(sw \$\w+, 0xC\(\$)") && has(R"(bne \$s\d, \$\w+, L_)"))
+            return "n64_os_destroy_thread";
         const bool compares = state && lines >= 25 && calls >= 3 && has(R"(lhu \$\w+, 0x10\(\$)") && has(R"(slt \$\w+, \$\w+, \$\w+\n)") &&
                               has(R"(addiu \$\w+, \$zero, 0x1\n)") && has(R"(addiu \$\w+, \$zero, 0x2\n)") && !has("break ");
         if (!compares) return nullptr;

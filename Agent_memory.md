@@ -369,3 +369,11 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - **Regresion**: GoldenEye 58,8, Mario Kart 64 30,1, Star Fox 64 30,0, SM64 30,1, todos con audio.
 - **Cambios descartados**: `pollSignal` en el relevo de bucles y la peticion de relevo desde el vigilante (`guest_sched.cpp`) no resolvieron nada (los hilos de pri alta ya recibian turno); se dejo el vigilante con la peticion de relevo, inocua.
 - **Leccion**: ante un grupo de juegos que se paran con hilos listos sin turno, mirar primero si salio la linea `Eventos libultra activos` en el log; si no, la firma de `osSetEventMesg`/`osViSetEvent` de ese juego no se reconocio (ver `libultraEventHook`).
+
+## 2026-12-06 - Grupo EA (NBA Live 99): osDestroyThread de libultra-GCC y disable_int que devuelve el estado
+- **Eventos nativos con VI por osSetEventMesg** (commit 26ab6d3): `updateNativeEventsLocked` acepta el evento VI de `g_osEvents[OS_EVENT_VI]` ademas de `g_viEvent`.
+- **Causa de NBA Live 99 con draws=1**: el hilo pri 90 llamaba a `func_80001A20` (osDestroyThread GCC) sobre si mismo; esa variante no tenia gancho (solo existia la de IDO), el original llama al despachador `__osDispatchThread`, que aqui no vuelve, y el hilo se quedaba con el turno sin ejecutar nada mas. Los hilos de pri 123/254 con colas llenas no corrian nunca.
+- **Arreglo**: firma GCC de `n64_os_destroy_thread` en `libultraGccHook` (lee `lhu 0x10` sin escribirlo, enlaza por 0xC, sin `slt` ni `break`, 3+ llamadas, `bne $sN`).
+- **Extra inocuo**: `n64_on_os_disable_int` deja en v0 el estado previo de interrupciones (`gsched::interruptsEnabled()`).
+- **Diagnostico util**: trazas por hilo con una funcion `dbgKey()` temporal solo en `win_projects/_dbg` (nunca en plantillas). Si un hilo "CORRIENDO" no genera llamadas trazadas, esta dentro de una funcion del SO sin gancho (destroy/dispatch).
+- **Resultados 25 s**: NBA Live 99 56 FPS con audio; NBA Live 2000 13 FPS con audio; sin cambio (pantalla negra): NHL 99, WCW Mayhem, MKT, FIFA 98/99/64, Supercross 2000, War Gods (otra causa, por diagnosticar). Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30, todos con audio.

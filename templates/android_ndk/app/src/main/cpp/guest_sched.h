@@ -45,6 +45,7 @@ bool detach(std::unique_lock<std::mutex>& lk);
 void attach(std::unique_lock<std::mutex>& lk);
 void watchdog();      // quita el turno a quien no lo entrega (bucle sin llamadas) para no bloquear el juego
 void preemptPoint();  // toma el mutex
+bool interruptsEnabled();
 void interrupts(bool enabled);  // del hilo actual: desactivadas, conserva el turno
 
 }  // namespace gsched

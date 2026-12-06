@@ -271,6 +271,7 @@ void watchdog() {
     schedule();
 }
 
+bool interruptsEnabled() { return !t_interruptsOff; }
 void interrupts(bool enabled) { t_interruptsOff = !enabled; }
 
 void preemptPoint() {
