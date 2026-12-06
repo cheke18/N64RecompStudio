@@ -1245,7 +1245,14 @@ extern "C" {
     void cop0_status_write(recomp_context* ctx, gpr value) { if (ctx) ctx->status_reg = (uint32_t)value; }
     gpr cop0_status_read(recomp_context* ctx) { return ctx ? (gpr)ctx->status_reg : 0; }
     void switch_error(const char* f, uint32_t v, uint32_t j) { LOGE("switch_error %s 0x%08X 0x%08X", f ? f : "?", v, j); }
+#ifdef N64_WINDOWS
+    void do_break(uint32_t v) {
+        LOGE("do_break 0x%08X (tid=%u); ultimas funciones: %08X %08X %08X %08X", v, tl_threadId,
+             tl_recentFn[(tl_recentPos - 1) & 7u], tl_recentFn[(tl_recentPos - 2) & 7u], tl_recentFn[(tl_recentPos - 3) & 7u], tl_recentFn[(tl_recentPos - 4) & 7u]);
+    }
+#else
     void do_break(uint32_t v) { LOGE("do_break 0x%08X", v); }
+#endif
     // `syscall` dentro de codigo recompilado: es un salto sin retorno, lo atiende el manejador del juego
     void recomp_syscall_handler(uint8_t* r, recomp_context* c, int32_t v) { n64_interp_call(r, c, (uint32_t)v); }
 extern "C" void n64_log_jalr(uint32_t vram, int found) {
