@@ -303,3 +303,17 @@ cp_hle.cpp / menu_overlay.cpp: resolución interna (1x, 2x, 3x, 4x), suavizado d
 - **Regresion**: GoldenEye 58,8 FPS, Mario Kart 64 29,5, Star Fox 64 30,0, SM64 29,3, los cuatro con imagen y audio.
 - **Correccion**: Killer Instinct Gold es NKIE (en el bloque del Frente 1 se citaba otro id).
 - **Siguiente**: volcar el hilo pri 16 al girar en AI_STATUS (que bit espera) y por que el hilo 254 no recibe CPU.
+
+---
+
+## Sesion 2026-12-06: Frente 3 - barrido de los 132 juegos sin dibujo (CLI y plantillas congeladas, 22 s por juego)
+
+Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos aparecen dos veces por ROMs duplicadas):
+- **Juegan (fps>1, 5)**: NEPE Star Wars Racer 60,0 (draws 1120), NV8E Vigilante 8 60,0, NB9E NBA Jam 99 29,9, NFLE Madden NFL 2001 15,0. Antes sin dibujo.
+- **Dibujan pero fps~0 (6)**: NHWE Hot Wheels, NKIE Killer Instinct Gold (1 draw), NRSE Rogue Squadron (40), NTPE Tetrisphere (714), NVGE Vigilante 8 2nd Offense, NWDE WinBack. Dibujan unos pocos cuadros y se paran.
+- **Hilos creados, draws=0, con DMA (~75)**: el mayor grupo. Cargan por PI DMA, registran eventos y bloquean todos los hilos en `osRecvMesg`. Ultimo registro leido: 0x04400010 (VI_CURRENT, 20), 0x0430000C (MI_MASK, 18), 0x04800018 (SI_STATUS, 16), 0x04040010 (SP_STATUS, 12), 0x04500004/0C (AI, 17). Las cuatro esperas (VI, MI, SI, SP) son los puntos a investigar; el patron AI_STATUS es el de Armorines/Turok 2 (Frente 2).
+- **Hilos creados, draws=0, sin DMA (~26)**: NGVE, NDWE, NKEE, CLBE, NMVE, NHME, NWKX, NNME, NSOE, NBIE, NHLE, NH9E, NOBE, NPDE, NPUE, NQ2E, NFQE, NSGE, NSLE, NSQE, NSCE, NTQE, N3TE, NWVE, NWFE: se quedan antes de pedir datos a la ROM.
+- **Sin hilos (18)**: NIJE, N3HE, NCOE, N2ME, NM8E, NAIE, NTME, NTEA (1080), NSZE, NFBE, NQBE, NQCE, NQ9E, NPNE, NRVE, NSDE, NCYE, NNAE: el arranque no llega a `osCreateThread`.
+- **No compilan (2)**: NDTE South Park (MSVC C2094: etiquetas `L_804001BC`/`L_804001D0` sin definir en `funcs_large.c`: saltos de codigo Acclaim desplazado a una funcion que no las contiene; posible fallo del Frente 2 al plegar 0x004xxxxx) y NYWE Harvest Moon 64 (CLI superó 360 s).
+- **Sin avisos de eventos nativos**: 130/130 sin `eventos` -> no es un problema de enganche de `osSetEventMesg`.
+- **Siguiente**: (1) South Park: etiquetas fuera de rango; (2) Harvest Moon: tiempo de recompilacion; (3) volcar los hilos del grupo "con DMA" y mirar que cola espera el pri mas alto; (4) los 18 sin hilos.
