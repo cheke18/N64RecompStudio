@@ -275,6 +275,7 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
 
 #include <set>
 static std::set<uint32_t> g_blockingQueues;   // solo para registrar cada cola una vez
+static std::set<uint32_t> g_silentQueues;  // colas de osSetEventMesg para eventos que no se generan (sin pulsos)
 static std::multiset<uint32_t> g_waitingQueues; // colas con un hilo bloqueado ahora mismo
 
 // ---- Perfilado ligero: una linea PERF cada 5 s ----
@@ -887,7 +888,13 @@ static void updateNativeEventsLocked() {
 extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) {  // (evento, cola, mensaje)
     (void)rdram;
     const uint32_t event = (uint32_t)ctx->r4;
-    if (event >= OS_EVENT_COUNT) return;
+    if (event >= OS_EVENT_COUNT) {
+        // Eventos que este runtime no genera (RDB 18/19...): su cola no debe recibir mensajes inventados, o el hilo que la
+        // atiende (rmon de Harvest Moon, pri 149, lee un puerto de depuracion sin fin) se pone a girar y deja sin CPU al juego
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        g_silentQueues.insert((uint32_t)ctx->r5);
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_mqMutex);
     g_osEvents[event] = { (uint32_t)ctx->r5, (uint32_t)ctx->r6 };
     updateNativeEventsLocked();
@@ -1005,6 +1012,7 @@ static void pulseOsEventQueues(uint8_t* rdram, bool vblank) {
             { g_mqCv.notify_all(); return; }
         const uint64_t now = perfNowNs();
         for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it)) {
+            if (g_silentQueues.count(*it)) continue;
             const auto h = g_queueHistory.find(*it);
             if (h != g_queueHistory.end() && h->second.sentNs && now - h->second.sentNs < 500000000ull) continue;  // tiene remitente real
             if (n64_mem_read32(rdram, (uint64_t)(*it + 0x08u)) <= 0 && enqueueMesgLocked(rdram, *it, 0) == 0) g_queueHistory[*it].pulsed = true;

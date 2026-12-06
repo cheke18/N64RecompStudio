@@ -253,6 +253,13 @@ void watchdog() {
         }
     }
     if (!g_running) { schedule(); return; }
+    // Hay mensajes que llegan sin avisar al planificador (colas que el juego rellena, avisos del runtime): si quien corre
+    // es menos prioritario que un hilo listo, se pide el relevo (Harvest Moon 64, Hot Wheels, EA: hilos de pri 150/254
+    // con un mensaje pendiente que no corrian nunca)
+    if (!g_preempt.load()) {
+        const Thread* ready = best(g_running);
+        if (ready && priority(ready) > priority(g_running)) { g_preemptSince = now; g_preempt = true; }
+    }
     if (!g_preempt.load() || now - g_preemptSince < std::chrono::milliseconds(100)) return;
     const Thread* next = best(g_running);
     if (!next || priority(next) <= priority(g_running)) { g_preempt = false; return; }

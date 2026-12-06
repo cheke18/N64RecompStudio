@@ -574,7 +574,8 @@ namespace
         // GCC copia los argumentos a registros conservados con `addu`; IDO usa `or`: asi no se mira su libultra
         if (!has(R"(addu \$s\d, \$a0, \$zero\n)")) return nullptr;
         // osSetEventMesg: indexa la tabla de eventos (evento * 8) y guarda cola y mensaje
-        if (lines <= 40 && calls == 2 && has(R"(sll \$\w+, \$\w+, 3\n)") && std::regex_search(code, m, std::regex(R"(sw \$\w+, 0x0\(\$(\w+)\)\n)")) &&
+        // (variante con un evento especial, p. ej. 14: una tercera llamada tras una comparacion `bne`: Harvest Moon 64)
+        if (lines <= 50 && (calls == 2 || (calls == 3 && has(R"(bne \$s\d, \$\w+, L_)"))) && has(R"(sll \$\w+, \$\w+, 3\n)") && std::regex_search(code, m, std::regex(R"(sw \$\w+, 0x0\(\$(\w+)\)\n)")) &&
             code.find(", 0x4($" + m[1].str() + ")") != std::string::npos && !has("break ") && !has(R"(lhu )"))
             return "n64_on_os_set_event_mesg";
         // osViSetEvent: cola (0x10), mensaje (0x14) y periodo (0x2) en el contexto de video siguiente
