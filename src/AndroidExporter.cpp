@@ -1685,6 +1685,12 @@ copiedCount++;
                              body.find("sw          $a0, 0x38($sp)") != std::string::npos &&
                              body.find("sw          $a2, 0x40($sp)") != std::string::npos &&
                              body.find("break       7") != std::string::npos &&
+                             // El marco y la division solos no bastan (Cruis'n USA los cumple en una rutina grafica):
+                             // debe leer validCount, first, msgCount y el vector de mensajes de la cola
+                             std::regex_search(body, std::regex(R"(lw\s+\$\w+, 0x8\(\$(?!sp))")) &&
+                             std::regex_search(body, std::regex(R"(lw\s+\$\w+, 0xC\(\$(?!sp))")) &&
+                             std::regex_search(body, std::regex(R"(lw\s+\$\w+, 0x10\(\$(?!sp))")) &&
+                             std::regex_search(body, std::regex(R"(lw\s+\$\w+, 0x14\(\$(?!sp))")) &&
                              body.find("n64_os_send_mesg") == std::string::npos)
                     {
                         std::string hook = "\n    n64_os_send_mesg(rdram, ctx); return;";

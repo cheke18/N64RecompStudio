@@ -208,7 +208,11 @@ inline Match recognise(const detail::Text& t) {
         t.find("break       7") && !t.find("slt         $at") && bodyHas(R"(lw\s+\$\w+, 0x8\(\$)") && bodyHas(R"(lw\s+\$\w+, 0xC\(\$)") &&
         bodyHas(R"(lw\s+\$\w+, 0x10\(\$)") && bodyHas(R"(lw\s+\$\w+, 0x14\(\$)"))
         return replace("n64_os_recv_mesg");
-    if (t.find("addiu       $sp, $sp, -0x38") && t.find("sw          $a0, 0x38($sp)") && t.find("sw          $a2, 0x40($sp)") && t.find("break       7"))
+    // El marco y el `break 7` solos no bastan (un descifrado XOR de Banjo-Tooie los cumple): ademas debe leer
+    // validCount, first, msgCount y el vector de mensajes de la cola
+    if (t.find("addiu       $sp, $sp, -0x38") && t.find("sw          $a0, 0x38($sp)") && t.find("sw          $a2, 0x40($sp)") && t.find("break       7") &&
+        bodyHas(R"(lw\s+\$\w+, 0x8\(\$(?!sp))") && bodyHas(R"(lw\s+\$\w+, 0xC\(\$(?!sp))") &&
+        bodyHas(R"(lw\s+\$\w+, 0x10\(\$(?!sp))") && bodyHas(R"(lw\s+\$\w+, 0x14\(\$(?!sp))"))
         return replace("n64_os_send_mesg");
 
     // ---- send_display_list: spTask->state = 0 y envia MESG_START_GFX_SPTASK (0x67)

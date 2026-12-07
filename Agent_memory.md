@@ -455,3 +455,15 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - Arreglo (`main.cpp`): emular solo si `size != 0 && size < 0x40`; con 0, `audio_hle_run_task` vuelve enseguida.
 - Resultado: Doom 64 (U) 30,1 y DOOM64.V64 30,0. Resident Evil 2 (audio emulado) sigue con imagen y 22 kHz.
 - Regresion: SM64 30; GoldenEye 59/59; Star Fox 30; Mario Kart 29,5.
+
+## 2026-12-07 — FIFA 99: causa del congelado a los 15 s (diagnosticado, sin arreglar; no es regresion)
+- Sintoma: 45-50 FPS y luego 0; el hilo del gestor PI (pri 150) gira sobre su cola 0x8001B428 llena de basura.
+- Causa de fondo: sus secciones `.ovl_*` salen de la instantanea del emulador de arranque (`addBootSnapshotSections`). Despues el juego carga OTRO modulo en 0x800E08A0 (misma cabecera `FIFA 99 USA`, otro codigo: coinciden 278 de 74616 palabras) y las llamadas directas de c1 (`jal` 0x800EB658) caen a mitad de funciones de la instantanea y pisan memoria.
+- Arreglo pendiente: las llamadas entre secciones de la instantanea deben comprobar el codigo en RDRAM (`n64_function_matches`) y caer al interprete si no coincide, o capturar tambien el segundo modulo.
+
+## 2026-12-07 — Banjo-Tooie vuelve a 20 FPS (firma demasiado floja de osSendMesg)
+- Sintoma: pantalla de ruido y 0 FPS desde 14549e9 (biseccion con `version.sh`).
+- Causa: la firma de `osSendMesg` (marco -0x38, guarda a0/a2, `break 7`) tambien la cumple una rutina de descifrado XOR en 0x803168C8; al sustituirla, el juego descomprimia basura sin fin.
+- Arreglo (`libultra_sig.h` y `AndroidExporter.cpp`): ademas debe leer 0x8, 0xC, 0x10 y 0x14 de la cola (con base distinta de sp).
+- En los proyectos ya generados: 5 `osSendMesg` legitimos siguen reconocidos; la unica excluida era un falso positivo (rutina grafica de Cruis'n USA, que sigue sin funcionar por otra causa).
+- Regresion: Banjo-Tooie 19,9; SM64 30; GoldenEye 59/59; Star Fox 29,5; Mario Kart 30,1.
