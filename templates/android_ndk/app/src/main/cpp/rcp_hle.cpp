@@ -213,6 +213,8 @@ extern "C" uint32_t rcp_hle_color_image(void) { return g_colorImg; }  // la llam
 static std::atomic<bool> g_stretch{ false };
 static std::atomic<uint32_t> g_screenWidth{ 320u };
 extern "C" void rcp_hle_set_vi_width(uint32_t width) { g_screenWidth.store(width); }
+static std::atomic<bool> g_viHalfHeight{ false };
+extern "C" void rcp_hle_set_vi_half_height(int half) { g_viHalfHeight.store(half != 0); }
 static std::atomic<int> g_renderScale{ 3 }, g_msaaSamples{ 2 }, g_shaderCache{ 1 };
 static std::string g_shaderCacheDir;
 static std::mutex g_shaderCacheMutex;
@@ -1149,7 +1151,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             const uint32_t width = (w0 & 0xFFFu) + 1u;
             g_colorWidth = width;
             if (g_colorImg != g_lastDepthImg) g_lastColorImg = g_colorImg;
-            if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) { g_screenW = (float)width; g_screenH = g_screenW * 0.75f; }
+            if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) { g_screenW = (float)width; g_screenH = (width == 640u && g_viHalfHeight.load()) ? 240.f : g_screenW * 0.75f; }
         }
         else if (op == 0xFEu) g_lastDepthImg = g_depthImg = resolveAddr(w1);  // G_SETZIMG
         else if (op == 0xF6u) {

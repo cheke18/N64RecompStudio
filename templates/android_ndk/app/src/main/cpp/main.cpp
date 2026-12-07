@@ -82,6 +82,14 @@ static std::atomic<uint32_t> g_viWidth{ 320u };
 // Formato (bits 0-1 de VI_STATUS: 2 = 16 bits, 3 = 32), ventana visible y escalas: para el cuadro de la CPU
 static std::atomic<uint32_t> g_viStatus{ 2u }, g_viHStart{ 0x006C02ECu }, g_viVStart{ 0x002501FFu };
 static std::atomic<uint32_t> g_viXScale{ 0x200u }, g_viYScale{ 0x400u };
+static std::atomic<uint32_t> g_viRawWidth{ 320u };  // incluye los anchos dobles de los modos entrelazados
+// Lineas del framebuffer que saca el VI: con 640 de ancho y solo ~237 la pantalla es 640x240, no 640x480
+static void updateViHeight() {
+    const uint32_t v = g_viVStart.load(), scale = g_viYScale.load() & 0xFFFu;
+    const uint32_t start = (v >> 16) & 0x3FFu, end = v & 0x3FFu;
+    const uint32_t lines = end > start ? ((end - start) / 2u * scale) >> 10 : 0u;
+    rcp_hle_set_vi_half_height(g_viRawWidth.load() == 640u && lines > 0u && lines <= 300u);
+}
 static std::atomic<uint32_t> g_dmaCount{ 0 };
 static std::atomic<uint32_t> g_mmioOps{ 0 };
 static std::atomic<uint32_t> g_lastMmioRead{ 0 };
@@ -1509,12 +1517,13 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     if (paddr == 0x04500010u) {  // AI_DACRATE: frecuencia = reloj de video / (valor + 1)
         setAudioRate(videoClock() / ((val & 0x3FFFu) + 1u)); return;
     }
-    if (paddr == 0x04400008u && val > 0 && val <= 640) { g_viWidth = val; rcp_hle_set_vi_width(val); return; }
+    if (paddr == 0x04400008u) g_viRawWidth = val;
+    if (paddr == 0x04400008u && val > 0 && val <= 640) { g_viWidth = val; rcp_hle_set_vi_width(val); updateViHeight(); return; }
     if (paddr == 0x04400000u) { g_viStatus = val; return; }
     if (paddr == 0x04400024u) { g_viHStart = val; return; }
-    if (paddr == 0x04400028u) { g_viVStart = val; return; }
+    if (paddr == 0x04400028u) { g_viVStart = val; updateViHeight(); return; }
     if (paddr == 0x04400030u) { g_viXScale = val; return; }
-    if (paddr == 0x04400034u) { g_viYScale = val; return; }
+    if (paddr == 0x04400034u) { g_viYScale = val; updateViHeight(); return; }
     if (paddr == 0x04600000u) { g_piDramAddr = val & 0x007FFFFFu; return; }
     if (paddr == 0x04600004u) { g_piCartAddr = val; return; }
     if (paddr == 0x04600008u || paddr == 0x0460000Cu) {  // PI_RD_LEN (RDRAM -> cartucho) / PI_WR_LEN (cartucho -> RDRAM)
