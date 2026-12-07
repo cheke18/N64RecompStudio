@@ -2,12 +2,16 @@
 
 Para ver donde gira o se queda un juego: en el proyecto _dbg anadir `target_link_options(game PRIVATE /MAP /DEBUG)` al
 CMakeLists.txt, compilar, ejecutar el .exe y lanzar
-    python scripts/muestrear_hilos.py <JUEGO.exe> <ruta al JUEGO.map> [muestras]
+    python scripts/muestrear_hilos.py <JUEGO.exe> <ruta al JUEGO.map> [muestras] [--pila]
+Con --pila anade las direcciones del .exe que hay en la pila de cada hilo (de la mas reciente a la mas antigua): sirve
+cuando todos esperan dentro de Windows (interbloqueos). Es un barrido de la pila: puede incluir restos viejos.
 Un hilo que cae siempre en la misma func_XXXXXXXX es el bucle; ?renderFrame / $R... son hilos de espera del sistema."""
 import ctypes, ctypes.wintypes as wt, sys, re, time, bisect, subprocess
 
-exe, mapfile = sys.argv[1], sys.argv[2]
-samples = int(sys.argv[3]) if len(sys.argv) > 3 else 6
+stack = "--pila" in sys.argv
+args = [a for a in sys.argv[1:] if a != "--pila"]
+exe, mapfile = args[0], args[1]
+samples = int(args[2]) if len(args) > 2 else 6
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 TH32CS_SNAPTHREAD = 4
@@ -43,6 +47,8 @@ k32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 k32.SuspendThread.argtypes = [wt.HANDLE]
 k32.ResumeThread.argtypes = [wt.HANDLE]
 k32.GetThreadContext.argtypes = [wt.HANDLE, ctypes.c_void_p]
+k32.OpenProcess.restype = wt.HANDLE
+k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
 
 # pid
 out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + exe, "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
@@ -71,12 +77,29 @@ me = MODULEENTRY32(); me.dwSize = ctypes.sizeof(me)
 runtime_base = None
 if k32.Module32First(snap, ctypes.byref(me)):
     runtime_base = me.modBaseAddr
+    runtime_size = me.modBaseSize
 k32.CloseHandle(snap)
 delta = runtime_base - base
 
 def resolve(rip):
     i = bisect.bisect_right(addrs, rip - delta) - 1
     return syms[i][1] + "+0x%x" % (rip - delta - syms[i][0]) if i >= 0 else hex(rip)
+
+process = k32.OpenProcess(0x10, False, pid)  # PROCESS_VM_READ
+
+def callers(rsp, limit=14):
+    words = (ctypes.c_ulonglong * 2048)()
+    got = ctypes.c_size_t()
+    size = ctypes.sizeof(words)
+    while size >= 256 and not k32.ReadProcessMemory(process, rsp, words, size, ctypes.byref(got)):
+        size //= 2  # cerca del final de la pila no se puede leer todo
+    found = [w for w in words[:got.value // 8] if runtime_base <= w < runtime_base + runtime_size]
+    names = []
+    for w in found:
+        name = resolve(w)
+        if not names or names[-1] != name:
+            names.append(name)
+    return names[:limit]
 
 def tids():
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
@@ -100,6 +123,9 @@ for s in range(samples):
         ctx = CONTEXT(); ctx.ContextFlags = CONTEXT_CONTROL
         if k32.GetThreadContext(h, ctypes.byref(ctx)):
             print("tid %6d rip=%s" % (t, resolve(ctx.Rip)))
+            if stack:
+                for name in callers(ctx.Rsp):
+                    print("           " + name)
         k32.ResumeThread(h)
         k32.CloseHandle(h)
     time.sleep(0.4)

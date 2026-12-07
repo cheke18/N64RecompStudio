@@ -433,3 +433,11 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
   Top Gear Hyper-Bike (sin audio).
 - Metodo util: las capturas del lote salieron atenuadas (~55 %) y sin recibir Start esa noche; para atribuir un cambio,
   comparar con una copia del CLI anterior (`--cli`), no con resultados guardados de otro dia.
+
+## 2026-12-07 — Army Men: Air Combat y NBA In the Zone '99 recuperan el audio (limites de funcion)
+- Causa: un `jal` en codigo muerto apuntaba al hueco de retardo de un `jr ra` (0x80014920). El detector creaba ahi una funcion y recortaba la anterior antes de su `addiu sp`: pila descuadrada 0x18, s0-s3 mal restaurados. En Army Men el puntero del framebuffer salia 0 y el borrado de pantalla pisaba `osTvType` (0x80000300), asi que se saltaba el arranque del audio. El borrado de BSS de EA (63c7de9) solo lo destapo: sin el, el puntero caia en basura inofensiva.
+- Arreglo (`RomAnalyzer.cpp`): una direccion cuyo `word(a-4)` es `jr ra` no puede empezar una funcion (primer escaneo, `prologueFunctions` y `findMissingFunctions`).
+- NBA In the Zone '99 (sin audio desde b6c1d52) tambien vuelve a 44 kHz con este arreglo.
+- Tecnica util: registrar la PRIMERA llamada a cada funcion en `n64_trace_func` en dos versiones y comparar con `diff`; despues instrumentar `sp`/`s0`/`s1` en la copia `_dbg`.
+- Regresion 25 s: SM64 29,9; GoldenEye 59/53; Star Fox 29,7; Mario Kart 30,1.
+- `scripts/muestrear_hilos.py --pila` resuelve tambien las direcciones de retorno de la pila.

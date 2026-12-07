@@ -1550,6 +1550,14 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
         }
     }
 
+    // El hueco de retardo de un `jr ra` no puede empezar una funcion: sale de un `jal` en codigo muerto o en datos
+    // (Army Men: Air Combat) y recortaria la anterior antes de que restaure la pila
+    for (auto it = entries.begin(); it != entries.end();)
+    {
+        if (*it >= baseVram + 4 && readInstr(0x1000 + static_cast<size_t>(*it - baseVram) - 4) == 0x03E00008u) it = entries.erase(it);
+        else ++it;
+    }
+
     std::vector<uint32_t> sorted(entries.begin(), entries.end());
     for (size_t i = 0; i < sorted.size(); ++i)
     {
@@ -1788,6 +1796,8 @@ namespace
             // Un destino que empieza por `syscall` no es una funcion: Banjo-Tooie salta a una tabla de ellos y su
             // manejador de excepciones carga el overlay. La llamada se resuelve en ejecucion
             if (known.count(p) || word(p) == 0 || (word(p) & 0xFC00003Fu) == 0x0000000Cu) continue;
+            // Ni el hueco de retardo de un `jr ra`: es el final de la funcion anterior
+            if (p >= lo + 4 && word(p - 4) == kJrRa) continue;
             const bool called = calls.count(p) != 0;
             // Un puntero solo es creible si cae fuera de lo conocido y justo despues de un retorno
             if (!called && (p < lastEnd || covered[(p - lo) / 4] || !afterReturn(p))) continue;
@@ -1847,7 +1857,7 @@ namespace
             if ((insn >> 26) == 3u)
             {
                 const uint32_t target = jumpTarget(a, insn);
-                if (target >= lo && target < hi) entries.insert(target);
+                if (target >= lo && target < hi && (target == lo || word(target - 4) != 0x03E00008u)) entries.insert(target);
             }
         }
         std::map<uint32_t, uint32_t> result;
