@@ -489,3 +489,13 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - Resultado: Gex 64 30 FPS, titulo con audio 22 kHz. Sin cambios a peor en los afectados que ya iban: Harvest Moon, Hot Wheels (60, sin silencios), ISS 2000, Monopoly, NBA Live 99/2000, NHL 99, Supercross, Superman, Top Gear Overdrive.
 - Regresion: SM64 29,6; GoldenEye 59/56; Star Fox 29,8; Mario Kart 27,8.
 - Truco para repetir el diagnostico: vigilar en `n64_trace_func` la palabra que aparece corrupta; el valor leido era una instruccion MIPS (memoria sin borrar).
+
+## 2026-12-07 — Lote de las ROMs afectadas por la BSS `addi`: 17 juegos pasan de parados a moverse (capturas revisadas a ojo)
+- Comparados con 94c7b26 (antes del arreglo) y repetidos con 98f54dc. Ninguno de los comparados empeora.
+- Menus o intro correctos (8): Clay Fighter SC, Tarzan, Gex 3, Rampage 2, Top Gear Rally 2, Triple Play 2000, Space Invaders, Tom and Jerry.
+- Arrancan con defectos graficos (6): CyberTiger (mitad inferior negra), Quake II, California Speed, Ridge Racer 64 (texto doblado y aviso de partida corrupta), V-Rally 99, Virtual Pool 64 (mesa negra).
+- Todavia no sirven (3): Off Road Challenge y WrestleMania 2000 (negro con audio); Top Gear Hyper-Bike (se queda en el aviso de conectar el mando).
+- Ya funcionaban antes del arreglo: Batman Beyond, Charlie Blast, Destruction Derby, Donald Duck, Earthworm Jim 3D, Elmo x2, Daikatana, Mario Golf, Penny Racers, Super Bowling, WinBack.
+- Mario Party 1 y 3: los "30 FPS" antiguos eran con 0 primitivas, avanzando por los avisos inventados. Entre b6c1d52 y 26ab6d3 se reconocio su osSetEventMesg (eventos nativos) y ahora el hilo pri 100 espera para siempre en la cola 0x800D5F18. Pendiente (HuPrc).
+- Monaco Grand Prix: congelacion intermitente (0 FPS, sp=453) en 4 pasadas; despues 14 de 14 correctas a 9,2 FPS con las mismas versiones. No es de ningun commit: una biseccion con una sola pasada por version engana.
+- Aviso del lote: "imagen" salta tambien con pantalla negra (la primera captura recoge la ventana al abrirse); mirar las capturas, `fps_juego` y `draws`.
