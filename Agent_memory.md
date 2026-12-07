@@ -467,3 +467,10 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - Arreglo (`libultra_sig.h` y `AndroidExporter.cpp`): ademas debe leer 0x8, 0xC, 0x10 y 0x14 de la cola (con base distinta de sp).
 - En los proyectos ya generados: 5 `osSendMesg` legitimos siguen reconocidos; la unica excluida era un falso positivo (rutina grafica de Cruis'n USA, que sigue sin funcionar por otra causa).
 - Regresion: Banjo-Tooie 19,9; SM64 30; GoldenEye 59/59; Star Fox 29,5; Mario Kart 30,1.
+
+## 2026-12-07 — La preempcion de los avisos del RCP queda solo para quien espera en esa cola
+- Regresion detectada con el lote de 61 ROMs que funcionaban: South Park 20 -> 17 FPS (y Hot Wheels bajo carga del lote) por la preempcion de 90df6d7, que relevaba en todos los avisos.
+- Arreglo: `gsched::waiterAbove(cola)`; solo se releva si un hilo mas prioritario esta bloqueado recibiendo en la cola del evento (el caso de Hybrid Heaven).
+- Resultado: South Park 20,0; Hybrid Heaven 60 FPS y 44 kHz (2 de 2); Hot Wheels 60 FPS en 6 de 6 ejecuciones aisladas; SM64 29,9; GoldenEye 59/56; Star Fox 29,9; Mario Kart 28,8.
+- Medicion: `probar_windows.py` compila el juego siguiente mientras ejecuta el actual, asi que los FPS del lote oscilan; para confirmar una caida, ejecutar el .exe solo (`probar_exe.ps1`) y alternar versiones.
+- Army Men, Buck Bumble y Diddy Kong Racing dan hoy los mismos FPS bajos con la version de ayer (e4acf05): no son regresion.

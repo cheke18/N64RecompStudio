@@ -879,10 +879,11 @@ static void postOsEvent(uint8_t* rdram, int event) {
     if (!sent) return;
     g_mqCv.notify_all();
     // Como la interrupcion de la consola: el hilo mas prioritario que esperaba el aviso corre antes de que siga quien lo
-    // provoca. Sin esto el planificador grafico de Hybrid Heaven recogia el aviso SP que esperaba el de audio
-    if (gsched::active()) {
+    // provoca. Sin esto el planificador grafico de Hybrid Heaven recogia el aviso SP que esperaba el de audio. Solo en
+    // ese caso: relevar en todos los avisos frenaba a Hot Wheels (60 -> 32 FPS) y South Park (20 -> 17)
+    if (gsched::active() && gsched::waiterAbove(g_osEvents[event].mq)) {
         gsched::signal();
-        if (gsched::isGuest()) gsched::checkpoint(lk);
+        gsched::checkpoint(lk);
     }
 }
 

@@ -179,6 +179,14 @@ void signal() {
     }
 }
 
+bool waiterAbove(uint32_t queue) {
+    if (!t_self || g_running != t_self) return false;
+    for (const Thread* t : g_threads)
+        if (!t->dead && !t->stopped && t->wait == Wait::Recv && ((t->queue ^ queue) & 0x007FFFFFu) == 0u && priority(t) > priority(t_self))
+            return true;
+    return false;
+}
+
 void checkpoint(std::unique_lock<std::mutex>& lk) {
     Thread* self = t_self;
     if (!self) return;

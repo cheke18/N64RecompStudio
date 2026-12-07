@@ -35,6 +35,7 @@ bool holds();  // el hilo actual tiene el turno
 // Cede el turno y espera (como mucho 4 ms) a recibirlo cuando la cola `queue` tenga datos (Recv) o hueco (Send)
 void waitSlice(std::unique_lock<std::mutex>& lk, Wait kind, uint32_t queue);
 void signal();                                      // cambiaron las colas o las prioridades
+bool waiterAbove(uint32_t queue);                   // uno mas prioritario que el actual espera recibir en `queue`
 void checkpoint(std::unique_lock<std::mutex>& lk);  // entrega el turno si hay uno mas prioritario listo
 void yield(std::unique_lock<std::mutex>& lk);       // osYieldThread
 void sleep(std::unique_lock<std::mutex>& lk, uint32_t ms);  // bucle ocioso
