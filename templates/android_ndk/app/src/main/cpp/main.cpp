@@ -897,6 +897,7 @@ extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) { 
     }
     std::lock_guard<std::mutex> lk(g_mqMutex);
     g_osEvents[event] = { (uint32_t)ctx->r5, (uint32_t)ctx->r6 };
+    { static int s_logs = 0; if (s_logs < 24) { ++s_logs; LOGI("osSetEventMesg evento=%u cola=0x%08X", event, (uint32_t)ctx->r5); } }
     updateNativeEventsLocked();
 }
 

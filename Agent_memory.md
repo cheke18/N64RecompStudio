@@ -377,3 +377,9 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - **Extra inocuo**: `n64_on_os_disable_int` deja en v0 el estado previo de interrupciones (`gsched::interruptsEnabled()`).
 - **Diagnostico util**: trazas por hilo con una funcion `dbgKey()` temporal solo en `win_projects/_dbg` (nunca en plantillas). Si un hilo "CORRIENDO" no genera llamadas trazadas, esta dentro de una funcion del SO sin gancho (destroy/dispatch).
 - **Resultados 25 s**: NBA Live 99 56 FPS con audio; NBA Live 2000 13 FPS con audio; sin cambio (pantalla negra): NHL 99, WCW Mayhem, MKT, FIFA 98/99/64, Supercross 2000, War Gods (otra causa, por diagnosticar). Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30, todos con audio.
+
+## 2026-12-06 - osYieldThread de libultra-GCC (NHL 99, Supercross 2000)
+- **Causa**: `osYieldThread` GCC (sin argumentos, `sh $a1, 0x10($v1)`) no tenia gancho; el original llama a `__osEnqueueAndYield`, que lee `__osRunningThread` (nulo aqui), el hilo moria por senal sin liberar el acceso al SI y el resto esperaba para siempre en `__osSiAccessQueue`. Sintoma: `osRecvMesg BLOCKING` en una cola de acceso con `lastFn` en funciones SI, y en el log "detenido por senal en lastFn=0x...(__osEnqueueAndYield)".
+- **Arreglo**: firma GCC de `n64_os_yield_thread` en `libultraGccHook` (antes del filtro `addu $sN,$a0`). Nuevo log permanente `osSetEventMesg evento=N cola=...` (24 primeras).
+- **Resultados 25 s**: NHL 99 64,8 FPS, Supercross 2000 60 FPS, NBA Live 99 55,6, con audio. Siguen negros: WCW Mayhem, MKT, FIFA 98/99/64, War Gods. Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30.
+- **Leccion**: si un juego GCC se para en un acceso/mutex de libultra, buscar en el log "detenido por senal" y mirar que funcion libultra (yield, destroy, stop, set pri) llama a `__osEnqueueAndYield` (0x...A4C4 tipicamente) sin gancho.

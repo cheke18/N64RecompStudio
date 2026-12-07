@@ -571,6 +571,13 @@ namespace
         // osCreateThread: SR inicial 0xFF03 en el contexto del hilo (a veces armado con lui + ori, como en Conker)
         if (has(R"((ori|addiu) \$\w+, \$\w+, 0xFF03\n)") && has(R"(sw \$\w+, 0x118\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
             return "n64_on_os_create_thread";
+        // osYieldThread (GCC): sin argumentos, marca el hilo actual RUNNABLE (2) y llama a __osEnqueueAndYield
+        if (lines >= 8 && lines <= 22 && calls == 3 && has(R"(addiu \$\w+, \$zero, 0x2\n)") && has(R"(sh \$\w+, 0x10\(\$\w+\)\n)") &&
+            has(R"(lw \$\w+, 0x[0-9A-F]+\(\$\w+\)\n)") && !has(R"(\$a0, 0x\w+\(\$sp\))") && !has(R"(addu \$s\d, \$a0, \$zero\n)") && !has("slt") && !has("beq") && !has("bne"))
+        {
+            replaces = true;
+            return "n64_os_yield_thread";
+        }
         // GCC copia los argumentos a registros conservados con `addu`; IDO usa `or`: asi no se mira su libultra
         if (!has(R"(addu \$s\d, \$a0, \$zero\n)")) return nullptr;
         // osSetEventMesg: indexa la tabla de eventos (evento * 8) y guarda cola y mensaje
