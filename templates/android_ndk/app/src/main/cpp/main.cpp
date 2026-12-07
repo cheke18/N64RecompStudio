@@ -867,17 +867,21 @@ static void deliverDeferredLocked(uint8_t* rdram) {
 }
 
 static void postOsEvent(uint8_t* rdram, int event) {
-    bool sent;
-    {
-        std::lock_guard<std::mutex> lk(g_mqMutex);
-        sent = postEventLocked(rdram, g_osEvents[event]);
-        if (!sent && gsched::active() && (event == OS_EVENT_SP || event == OS_EVENT_DP) && g_osEvents[event].mq) {
-            ++g_deferredEvents[event == OS_EVENT_DP ? 1 : 0];
-            static int s_logs = 0;
-            if (s_logs < 8) { ++s_logs; LOGI("Aviso %s aplazado: cola 0x%08X llena", event == OS_EVENT_DP ? "DP" : "SP", g_osEvents[event].mq); }
-        }
+    std::unique_lock<std::mutex> lk(g_mqMutex);
+    const bool sent = postEventLocked(rdram, g_osEvents[event]);
+    if (!sent && gsched::active() && (event == OS_EVENT_SP || event == OS_EVENT_DP) && g_osEvents[event].mq) {
+        ++g_deferredEvents[event == OS_EVENT_DP ? 1 : 0];
+        static int s_logs = 0;
+        if (s_logs < 8) { ++s_logs; LOGI("Aviso %s aplazado: cola 0x%08X llena", event == OS_EVENT_DP ? "DP" : "SP", g_osEvents[event].mq); }
     }
-    if (sent) g_mqCv.notify_all();
+    if (!sent) return;
+    g_mqCv.notify_all();
+    // Como la interrupcion de la consola: el hilo mas prioritario que esperaba el aviso corre antes de que siga quien lo
+    // provoca. Sin esto el planificador grafico de Hybrid Heaven recogia el aviso SP que esperaba el de audio
+    if (gsched::active()) {
+        gsched::signal();
+        if (gsched::isGuest()) gsched::checkpoint(lk);
+    }
 }
 
 static void updateNativeEventsLocked() {

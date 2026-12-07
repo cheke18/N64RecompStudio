@@ -441,3 +441,10 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - Tecnica util: registrar la PRIMERA llamada a cada funcion en `n64_trace_func` en dos versiones y comparar con `diff`; despues instrumentar `sp`/`s0`/`s1` en la copia `_dbg`.
 - Regresion 25 s: SM64 29,9; GoldenEye 59/53; Star Fox 29,7; Mario Kart 30,1.
 - `scripts/muestrear_hilos.py --pila` resuelve tambien las direcciones de retorno de la pila.
+
+## 2026-12-07 — Hybrid Heaven: el audio ya no se para a los pocos segundos (preempcion en los avisos del RCP)
+- Sintoma: 44 kHz unos segundos y despues 0 tareas de audio (intermitente: con registro detallado no pasaba).
+- Causa: `postOsEvent` dejaba el mensaje en la cola pero no llamaba al planificador. El hilo grafico, que provoca el aviso SP, seguia corriendo y lo recogia con su propio `osRecvMesg` aunque el hilo de audio (mas prioritario) ya estuviera bloqueado en esa misma cola; este esperaba para siempre.
+- Arreglo (`main.cpp`): tras entregar un evento, `gsched::signal()` + `checkpoint()` si quien llama es un hilo del juego, como hace la interrupcion en la consola.
+- Resultado: 4 de 4 ejecuciones con 60 tareas/s; lote 44234 muestras/s sin descartadas (antes del arreglo de AI eran 45 M de muestras basura descartadas).
+- Regresion 25 s: SM64 30; GoldenEye 59/52; Star Fox 29,8; Mario Kart 30,1.
