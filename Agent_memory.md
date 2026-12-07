@@ -508,3 +508,12 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30, con capturas correctas.
 - WWF No Mercy sigue parado (0 FPS, pantalla de ruido), como antes.
 - Truco: volcar la lista de un cuadro en la copia `_dbg` (RCP_LOGI en el bucle de ordenes) y resumir CIMG/FILL/TRI por tarea; `g_perfTasks` se reinicia cada 5 s.
+
+## 2026-12-07 — Texturas pre-intercambiadas, pantallas 640x240 y diagnostico de Mega Man 64
+- LoadBlock con dxt=0: las filas impares ya vienen con las mitades de 32 bits cambiadas. Se marca la TMEM (`g_tmemRaw`) y se deshace al decodificar. Logos de Ridge Racer 64 limpios y texto de Top Gear Hyper-Bike sin duplicar (este sigue parado en "Connect Controller": pendiente aparte).
+- CyberTiger dibuja en 640x240 y se suponia 640x480 (media pantalla negra). Ahora la altura sale del VI (V_START, Y_SCALE y ancho 640).
+- Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30. Banjo-Kazooie, Paper Mario y Mario Kart salen iguales que con el renderizador anterior (comparado con `--plantilla`: la carpeta debe ser `X/android_ndk` con `X/windows` al lado).
+- Mega Man 64 (sin arreglar): funciona por debajo, pero queda un rectangulo de fundido negro con alfa FF. Control en func_800276ec, estructura 0x802047F0 (+0xA0 destino, +0x9F actual, +0xA1 cuadros). El hilo 202 hace bien los dos logos; al empezar la intro (hilo 200, codigo de overlay interpretado hacia 0x802251xx) funde a negro y nadie vuelve a abrirlo.
+- Siguen mal: California Speed (menu sin graficos), Virtual Pool (mesa negra), V-Rally 99 (texto roto), Perfect Dark (negro con una linea de ruido, 0 FPS; igual que antes).
+- Ocarina of Time sale "no compila" en el lote solo por el limite de 360 s.
+- `probar_exe.ps1` capturo dos veces ventanas del escritorio del usuario (SetForegroundWindow falla si esta usando el PC). Ahora no captura ni pulsa sin el foco; `sin_foco` en el resultado cuenta las omisiones.
