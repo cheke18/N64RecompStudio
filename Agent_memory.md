@@ -383,3 +383,9 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - **Arreglo**: firma GCC de `n64_os_yield_thread` en `libultraGccHook` (antes del filtro `addu $sN,$a0`). Nuevo log permanente `osSetEventMesg evento=N cola=...` (24 primeras).
 - **Resultados 25 s**: NHL 99 64,8 FPS, Supercross 2000 60 FPS, NBA Live 99 55,6, con audio. Siguen negros: WCW Mayhem, MKT, FIFA 98/99/64, War Gods. Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30.
 - **Leccion**: si un juego GCC se para en un acceso/mutex de libultra, buscar en el log "detenido por senal" y mirar que funcion libultra (yield, destroy, stop, set pri) llama a `__osEnqueueAndYield` (0x...A4C4 tipicamente) sin gancho.
+
+## 2026-12-06 - osDestroyThread IDO relajado (FIFA 98 y FIFA 64)
+- **Causa**: la firma IDO de `n64_os_destroy_thread` exigia `addiu $at,$zero,-0x1`, ausente en la variante de EA (FIFA 98/64); sin gancho el hilo se destruia a si mismo y retenia el turno. Se cambio a: sin `sh 0x10`, con `addiu $at,$zero,0x1`, `lw 0xC` y `sw 0xC`.
+- **Resultados 25 s**: FIFA 98 60 FPS, FIFA 64 30 FPS, NBA Live 99 55,8, NHL 99 64,8, NBA Live 2000 13, todos con audio. Regresion: SM64 30, GoldenEye 58,8, Star Fox 30, Mario Kart 30.
+- **Siguen negros**: FIFA 99, MKT, War Gods, WCW Mayhem.
+- **WCW Mayhem (diagnostico abierto)**: el hilo principal (pri 60) llama al "kill thread" del juego (0x80008644 -> osDestroyThread) y destruye 3 hilos propios, entre ellos el que incrementa el contador de ticks (0x80038AF8, hilo con entry 0x8001B580 que espera mensajes en 0x80047C80); despues el hilo principal queda en un retardo por contador (0x80008714) que ya nadie incrementa. Falta saber por que el juego decide destruirlos (camino de error/reinicio; 105 funciones sin cubrir y codigo interpretado en 0x80037840).

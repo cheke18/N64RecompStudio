@@ -1758,8 +1758,8 @@ copiedCount++;
                             if (has(R"(sh\s+\$\w+, 0x10\(\$)") && has(R"(addiu\s+\$at, \$zero, 0x2\n)") &&
                                 has(R"(addiu\s+\$at, \$zero, 0x4\n)") && has(R"(addiu\s+\$at, \$zero, 0x8\n)"))
                                 threadHook = "n64_os_stop_thread";
-                            else if (!has(R"(sh\s+\$\w+, 0x10\(\$)") && has(R"(addiu\s+\$at, \$zero, -0x1\n)") &&
-                                     has(R"(addiu\s+\$at, \$zero, 0x1\n)") && has(R"(lw\s+\$\w+, 0xC\(\$)"))
+                            else if (!has(R"(sh\s+\$\w+, 0x10\(\$)") &&
+                                     has(R"(addiu\s+\$at, \$zero, 0x1\n)") && has(R"(lw\s+\$\w+, 0xC\(\$)") && has(R"(sw\s+\$\w+, 0xC\(\$)"))
                                 threadHook = "n64_os_destroy_thread";
                         }
                         if (threadHook && body.find(threadHook) == std::string::npos)
