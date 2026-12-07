@@ -1737,15 +1737,29 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             // Variante de EA (FIFA 99, NBA Live...): carga sp, forma el inicio y el fin de la BSS con lui + addiu/ori y la borra
             // con un bucle `addiu t0,t0,4; sltu at,t0,t1; bne at,zero; sw zero,-4(t0)`. Se evalua la secuencia de cargas
             // inmediatas de las primeras instrucciones y se busca el sltu del bucle
+            // Otra variante frecuente (Gex, Mario Party, Paper Mario...): la de libultra con `addiu` tambien para la longitud:
+            // `sw zero,0(t0); sw zero,4(t0); addi t0,t0,8; addi t1,t1,-8; bne t1,zero`
             uint32_t value[32] = {};
             bool known[32] = {};
+            uint32_t stored = 0;  // destino del primer `sw zero`
             for (uint32_t i = 0; i < 16; ++i) {
                 const uint32_t w = readBE32(buf + 0x1000 + i * 4u);
                 const uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
                 if (op == 0x0F) { value[rt] = (w & 0xFFFFu) << 16; known[rt] = true; }
-                else if ((op == 0x09 || op == 0x0D) && known[rs] && rt != 0) {
-                    value[rt] = op == 0x09 ? value[rs] + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu) : (value[rs] | (w & 0xFFFFu));
+                else if ((op == 0x08 || op == 0x09 || op == 0x0D) && known[rs] && rt != 0) {
+                    const uint32_t next = readBE32(buf + 0x1000 + (i + 1u) * 4u);
+                    // la cuenta atras de la longitud, justo antes de su `bne rt,zero`: el bucle borra `value` bytes
+                    if (op != 0x0D && rs == rt && (w & 0x8000u) && stored && (next >> 16) == (0x1400u | (rt << 5))) {
+                        if (stored >= 0x80000400u && (uint64_t)stored + value[rt] <= 0x80800000ull) {
+                            std::memset(g_rdram + (stored - 0x80000000u), 0, value[rt]);
+                            LOGI("BSS borrada como entry.s (cuenta atras): 0x%08X + 0x%X bytes", stored, value[rt]);
+                        }
+                        break;
+                    }
+                    value[rt] = op != 0x0D ? value[rs] + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu) : (value[rs] | (w & 0xFFFFu));
                     known[rt] = true;
+                } else if (op == 0x2B && rt == 0 && known[rs] && !stored) {
+                    stored = value[rs] + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu);
                 } else if (op == 0 && (w & 0x3Fu) == 0x2Bu && ((w >> 11) & 31u) == 1u) {  // sltu $at, rs, rt
                     const uint32_t a = value[(w >> 21) & 31u], b = value[(w >> 16) & 31u];
                     if (known[(w >> 21) & 31u] && known[(w >> 16) & 31u] && a >= 0x80000404u && b > a && b <= 0x80800000u) {

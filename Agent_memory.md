@@ -481,3 +481,11 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - Arreglo (`main.cpp`): AI_LEN no supera el bufer mas grande que el juego haya entregado.
 - Resultado: 22 kHz. Con audio y sin descartadas: GoldenEye, Army Men, Banjo-Kazooie, Diddy, Doom 64, Hot Wheels, Hybrid Heaven, ISS 2000, Mario Kart, NBA Live 2000, Pilotwings, Star Fox; SM64 10 de 10 a 30 FPS y 32 kHz.
 - Pendiente (anterior a hoy): SM64 se queda en negro al arrancar en el lote aprox. 1 de cada 25 veces (sp=2, ultima funcion 0x80327EB0); 30 arranques seguidos con carga no lo reproducen.
+
+## 2026-12-07 — Gex 64 funciona: faltaba borrar la BSS en la variante `addi` de entry.s (84 ROMs)
+- Sintoma: Gex 64 en negro; la lista de texto dibujaba punteros nulos sin fin, la lista de dibujo se desbordaba y pisaba colas y objetos.
+- Causa: su `entry.s` forma inicio y longitud de la BSS con `lui+addiu` y la borra con cuenta atras (`addi t1,t1,-8; bne t1,zero`). El runtime solo reconocia la variante `lui+ori` y la de EA (`sltu`): la BSS conservaba bytes de la ROM.
+- Arreglo (`main.cpp`): se reconoce la cuenta atras y se borra la BSS. Afecta a 84 ROMs de la coleccion (Gex 3, Mario Party 1-3, Paper Mario, Mario Golf/Tennis, WWF...).
+- Resultado: Gex 64 30 FPS, titulo con audio 22 kHz. Sin cambios a peor en los afectados que ya iban: Harvest Moon, Hot Wheels (60, sin silencios), ISS 2000, Monopoly, NBA Live 99/2000, NHL 99, Supercross, Superman, Top Gear Overdrive.
+- Regresion: SM64 29,6; GoldenEye 59/56; Star Fox 29,8; Mario Kart 27,8.
+- Truco para repetir el diagnostico: vigilar en `n64_trace_func` la palabra que aparece corrupta; el valor leido era una instruccion MIPS (memoria sin borrar).
