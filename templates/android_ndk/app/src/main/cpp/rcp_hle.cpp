@@ -152,6 +152,7 @@ static MemoryFrame* claimMemoryFrame(uint32_t image, uint32_t pixels) {
     return slot;
 }
 static uint32_t g_drawImage = 0;   // imagen de color de la ultima primitiva de la tarea
+static uint32_t g_paintImage = 0;  // idem, sin contar los rellenos lisos (borrados)
 // El RDP conserva la imagen de color entre tareas: una lista que no la fija sigue dibujando en la anterior
 static uint32_t g_lastColorImg = 0;
 static int g_memTexture = 0;       // ranura (indice + 1) del fondo en g_textures, fuera de la cache
@@ -339,7 +340,7 @@ static void loadViewport(const uint8_t* r, uint32_t a) {
     g_viewport = { sx / halfW, sy / halfH, tx / halfW - 1.f, 1.f - ty / halfH };
 }
 
-// G_MODIFYVTX: cambia el color o las coordenadas de textura de un vertice ya cargado
+// G_MODIFYVTX: cambia el color, las coordenadas de textura o la posicion en pantalla de un vertice ya cargado
 static void modifyVertex(uint32_t where, uint32_t index, uint32_t value) {
     if (index >= 64u) return;
     GlVertex& v = g_vtxBuf[index];
@@ -347,6 +348,13 @@ static void modifyVertex(uint32_t where, uint32_t index, uint32_t value) {
         v.r = (value >> 24) / 255.f; v.g = ((value >> 16) & 255u) / 255.f; v.b = ((value >> 8) & 255u) / 255.f; v.a = (value & 255u) / 255.f;
     } else if (where == 0x14u) {
         v.u = v.u1 = (int16_t)(value >> 16) / 32.f; v.v = v.v1 = (int16_t)(value & 0xFFFFu) / 32.f;
+    } else if (where == 0x18u || where == 0x1Cu) {
+        // XYSCREEN (pixeles en S13.2) y ZSCREEN (0..G_MAXZ en S15.16): sprites sin matriz (motor AKI de lucha libre)
+        if (!(v.w > 0.001f)) { v.w = 1.f; v.z = 0.f; }  // vertice detras de la camara: la posicion nueva es la que vale
+        if (where == 0x18u) {
+            v.x = ((int16_t)(value >> 16) / 4.f / (g_screenW * 0.5f) - 1.f) * v.w;
+            v.y = (1.f - (int16_t)(value & 0xFFFFu) / 4.f / (g_screenH * 0.5f)) * v.w;
+        } else v.z = std::max(-1.f, std::min(1.f, (int32_t)value / 65536.f / 511.5f - 1.f)) * v.w;
     }
 }
 
@@ -786,7 +794,7 @@ static float shiftScale(int s) { return s == 0 ? 1.f : (s <= 10 ? 1.f / (float)(
 
 static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n) {
     st.scissor = g_scissor;
-    g_drawImage = g_colorImg ? g_colorImg : g_lastColorImg;
+    g_drawImage = g_paintImage = g_colorImg ? g_colorImg : g_lastColorImg;
     if (f.batches.empty() || !(f.batches.back().st == st))
         f.batches.push_back({ (GLint)f.verts.size(), 0, st });
     f.verts.insert(f.verts.end(), v, v + n);
@@ -1001,9 +1009,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     trimTextureCache();
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_stats = {};
-    g_drawImage = 0;
+    g_drawImage = g_paintImage = 0;
     g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
     FrameBuild frame; frame.verts.reserve(8192);
+    // Borrado por franjas de otro framebuffer despues de dibujar: [primer vertice, final), filas cubiertas
+    uint32_t nextImage = 0; size_t nextFrom = 0, nextEnd = 0; float nextTop = 0.f, nextBottom = 0.f;
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
     while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768)) {
         uint32_t w0 = rdBE32(rdram, pc), w1 = rdBE32(rdram, pc+4); pc += 8; uint8_t op = (uint8_t)(w0 >> 24);
@@ -1041,6 +1051,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xE1u) g_rdpHalf1 = w1;
             else if (op == 0x04u) { const uint32_t t = resolveAddr(g_rdpHalf1); if (t > 0) pc = t; }  // G_BRANCH_Z: detalle cercano
             else if (op == 0xDCu && (w0&0xFFu)==8u) loadViewport(rdram, resolveAddr(w1));
+            else if (op == 0xDCu && (w0&0xFFu)==14u) {  // G_FORCEMTX: la matriz ya combinada llega entera (motor AKI)
+                const uint32_t at = resolveAddr(w1); if (at != 0 && at + 64 <= 0x00800000u) { loadN64Matrix(rdram, at, g_mvp); g_stats.mtx++; } }
             else if (op == 0xD9u) g_geomMode = (g_geomMode & (w0 & 0x00FFFFFFu)) | w1;
             else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }
             else if (op == 0xE2u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_L
@@ -1137,8 +1149,22 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             DrawState st{}; float r = g_fillR, g = g_fillG, b = g_fillB;
             if (cycleType() >= 2u) { x1 += 1.f; y1 += 1.f; st.cc0 = CC_SHADE0; st.cc1 = CC_SHADE1; }  // relleno: borde incluido
             else { st = rdpState(); r = g = b = 1.f; }  // en 1 o 2 ciclos pasa por el combinador (fundidos)
+            const uint32_t painted = g_paintImage;
+            if (cycleType() >= 2u && painted != 0 && g_colorImg != painted && x0 <= 1.f && x1 >= g_screenW - 2.f) {
+                if (nextImage != g_colorImg) { nextImage = g_colorImg; nextFrom = frame.verts.size(); nextTop = y0; nextBottom = y1; }
+                nextTop = std::min(nextTop, y0); nextBottom = std::max(nextBottom, y1); nextEnd = frame.verts.size() + 6u;
+            }
             pushRect(frame, st, x0, y0, x1, y1, [&](float x, float y) { return screenVertex(x, y, r, g, b, 0.f, 0.f); });
+            if (cycleType() >= 2u) g_paintImage = painted;  // un relleno liso no cuenta como dibujo
         }
+    }
+    // La tarea termina borrando el framebuffer del cuadro siguiente (WCW-nWo Revenge): aqui solo hay una superficie y
+    // ese borrado taparia el cuadro recien dibujado. La siguiente empieza en limpio de todos modos
+    if (nextImage != 0 && nextImage != g_paintImage && nextEnd == frame.verts.size() && nextTop <= 1.f && nextBottom >= g_screenH - 2.f) {
+        frame.verts.resize(nextFrom);
+        while (!frame.batches.empty() && (size_t)frame.batches.back().first >= nextFrom) frame.batches.pop_back();
+        if (!frame.batches.empty()) frame.batches.back().count = (GLsizei)(nextFrom - (size_t)frame.batches.back().first);
+        g_drawImage = g_paintImage;
     }
     MemoryFrame* over = nullptr;  // la tarea dibuja sobre un fondo de la RDRAM que aun no se ha presentado
     for (MemoryFrame& m : g_memFrames) if (m.pending && m.image == g_drawImage && m.verts.size() < 200000u) over = &m;

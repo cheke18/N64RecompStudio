@@ -499,3 +499,12 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - Mario Party 1 y 3: los "30 FPS" antiguos eran con 0 primitivas, avanzando por los avisos inventados. Entre b6c1d52 y 26ab6d3 se reconocio su osSetEventMesg (eventos nativos) y ahora el hilo pri 100 espera para siempre en la cola 0x800D5F18. Pendiente (HuPrc).
 - Monaco Grand Prix: congelacion intermitente (0 FPS, sp=453) en 4 pasadas; despues 14 de 14 correctas a 9,2 FPS con las mismas versiones. No es de ningun commit: una biseccion con una sola pasada por version engana.
 - Aviso del lote: "imagen" salta tambien con pantalla negra (la primera captura recoge la ventana al abrirse); mirar las capturas, `fps_juego` y `draws`.
+
+## 2026-12-07 — Motor AKI de lucha libre: WrestleMania 2000 y WCW-nWo Revenge llegan a sus menus (antes negro)
+Tres huecos del renderizador (`rcp_hle.cpp`):
+- G_MODIFYVTX solo atendia color y ST: faltaban XYSCREEN (0x18) y ZSCREEN (0x1C), con los que coloca los sprites sin matriz.
+- G_FORCEMTX (G_MOVEMEM indice 0x0E de F3DEX2) se ignoraba: la matriz combinada llega entera.
+- La tarea termina borrando el framebuffer SIGUIENTE con 60 franjas; con una sola superficie tapaba el cuadro. Se descarta ese borrado final solo si antes se dibujo algo que no sea un relleno liso en otra imagen (Rugrats borra la Z antes de declararla: con la primera regla quedaba en blanco).
+- Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30, con capturas correctas.
+- WWF No Mercy sigue parado (0 FPS, pantalla de ruido), como antes.
+- Truco: volcar la lista de un cuadro en la copia `_dbg` (RCP_LOGI en el bucle de ordenes) y resumir CIMG/FILL/TRI por tarea; `g_perfTasks` se reinicia cada 5 s.
