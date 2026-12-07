@@ -448,3 +448,10 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - Arreglo (`main.cpp`): tras entregar un evento, `gsched::signal()` + `checkpoint()` si quien llama es un hilo del juego, como hace la interrupcion en la consola.
 - Resultado: 4 de 4 ejecuciones con 60 tareas/s; lote 44234 muestras/s sin descartadas (antes del arreglo de AI eran 45 M de muestras basura descartadas).
 - Regresion 25 s: SM64 30; GoldenEye 59/52; Star Fox 29,8; Mario Kart 30,1.
+
+## 2026-12-07 — Doom 64 (U) ya no se congela cuando la CPU va cargada
+- Sintoma: 30 FPS y de repente 0 (intermitente; se reproduce con 12 procesos ocupando la CPU).
+- Causa: Doom envia tareas de audio vacias (`data_size` 0) cuando va justo. `needsRspEmulation` las mandaba al emulador del RSP (condicion `size < 0x40`) y el microcodigo giraba sin fin.
+- Arreglo (`main.cpp`): emular solo si `size != 0 && size < 0x40`; con 0, `audio_hle_run_task` vuelve enseguida.
+- Resultado: Doom 64 (U) 30,1 y DOOM64.V64 30,0. Resident Evil 2 (audio emulado) sigue con imagen y 22 kHz.
+- Regresion: SM64 30; GoldenEye 59/59; Star Fox 30; Mario Kart 29,5.

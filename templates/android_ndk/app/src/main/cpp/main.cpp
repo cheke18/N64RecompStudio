@@ -357,7 +357,9 @@ extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
 // propios), audio sin lista de ordenes (el motor de Factor 5 de Resident Evil 2) y las de otros tipos (JPEG)
 static bool needsRspEmulation(uint32_t type) {
     if (type == 1u) return rcp_hle_read_dmem(0xFF0u) == 0u;
-    if (type == 2u) return rcp_hle_read_dmem(0xFF4u) < 0x40u;
+    // Con tamano 0 es un cuadro de audio vacio (Doom 64 los envia cuando va justo): emularlo dejaba el microcodigo
+    // girando para siempre
+    if (type == 2u) { const uint32_t size = rcp_hle_read_dmem(0xFF4u); return size != 0u && size < 0x40u; }
     return type >= 3u && type < 8u;
 }
 
