@@ -81,6 +81,7 @@ static uint32_t g_cc0 = CC_SHADE0, g_cc1 = CC_SHADE1, g_otherL = 0, g_otherH = O
 static float g_screenW = 320.f, g_screenH = 240.f;  // resolucion segun la imagen de color (rectangulos 2D)
 // Texturas: TMEM de 4 KB, paleta (mitad alta de TMEM), 8 tiles
 static uint8_t g_tmem[4096];
+static uint8_t g_tmemRaw[512];  // palabra cargada con LoadBlock dxt=0: sus filas impares siguen intercambiadas
 static uint16_t g_tlut[256];
 static TileDesc g_tiles[8];
 static uint32_t g_timgAddr = 0, g_timgWidth = 1;
@@ -388,14 +389,19 @@ static void loadLight(const uint8_t* r, uint32_t a, int slot) {
 // ---- TMEM y comandos de textura -------------------------------------------------------------
 
 static void tmemCopy(const uint8_t* r, uint32_t src, uint32_t dst, uint32_t bytes) {
-    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= 4096u); ++i) g_tmem[dst + i] = rdByte(r, src + i);
+    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= 4096u); ++i) { g_tmem[dst + i] = rdByte(r, src + i); g_tmemRaw[(dst + i) >> 3] = 0; }
 }
 
 static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
     const TileDesc& t = g_tiles[(w1>>24)&7u];
     uint32_t uls = (w0>>12)&0xFFFu, ult = w0&0xFFFu, lrs = (w1>>12)&0xFFFu;  // enteros, no 10.2
     uint32_t src = g_timgAddr + (((ult * g_timgWidth + uls) << g_timgSiz) >> 1);
-    tmemCopy(r, src, t.tmem * 8u, ((lrs + 1u) << g_timgSiz) >> 1);
+    const uint32_t dst = t.tmem * 8u, bytes = ((lrs + 1u) << g_timgSiz) >> 1;
+    tmemCopy(r, src, dst, bytes);
+    // El muestreador lee las filas impares con las mitades de 32 bits cambiadas. Con dxt la carga ya las cambia y se
+    // anulan; con dxt=0 el juego las trae cambiadas del cartucho (logos de Ridge Racer 64, con una linea si y otra no movida)
+    if ((w1 & 0xFFFu) == 0u)
+        for (uint32_t i = 0; i < bytes && dst + i < 4096u; i += 8u) g_tmemRaw[(dst + i) >> 3] = 1;
     g_texDirty = true;
 }
 
@@ -577,8 +583,8 @@ bool tryLoadHdTexture(const std::vector<uint32_t>& candidateHashes, TexImage& ou
 #endif
 }
 } // namespace
-static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x) {
-    auto byteAt = [](uint32_t p) -> uint32_t { return g_tmem[p & 4095u]; };
+static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x, uint32_t flip) {
+    auto byteAt = [flip](uint32_t p) -> uint32_t { return g_tmem[(p ^ flip) & 4095u]; };
     uint32_t v = 0;
     if (t.siz == 0) { uint32_t b = byteAt(row + x/2); v = (x & 1) ? (b & 15u) : (b >> 4); }
     else if (t.siz == 1) v = byteAt(row + x);
@@ -635,6 +641,9 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     mix(as.mask * 2u + as.mirror); mix(at.mask * 2u + at.mirror);
     for (int y = 0; !(y >= srcH); ++y)
         for (uint32_t x = 0; !(x >= rowBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & 4095u]);
+    const uint32_t swapped = (t.siz == 3 ? 8u : 4u);
+    const bool preSwapped = g_tmemRaw[t.tmem & 511u] != 0;
+    if (preSwapped) mix(swapped);
     if (t.fmt == 2) {
         uint32_t first = (t.siz == 0) ? t.palette * 16u : 0u, n = (t.siz == 0) ? 16u : 256u;
         for (uint32_t i = 0; !(i >= n); ++i) mix(g_tlut[(first + i) & 255u]);
@@ -690,8 +699,10 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
 
     if (!tryLoadHdTexture(hashes, img)) {
         for (int y = 0; !(y >= h); ++y) {
-            const uint32_t row = t.tmem * 8u + (uint32_t)texIndex(at, y) * stride;
-            for (int x = 0; !(x >= w); ++x) img.rgba[(size_t)y * w + x] = decodeTexel(t, row, texIndex(as, x));
+            const int line = texIndex(at, y);
+            const uint32_t row = t.tmem * 8u + (uint32_t)line * stride;
+            const uint32_t flip = (preSwapped && (line & 1)) ? swapped : 0u;
+            for (int x = 0; !(x >= w); ++x) img.rgba[(size_t)y * w + x] = decodeTexel(t, row, texIndex(as, x), flip);
         }
     }
     int id;
