@@ -63,7 +63,8 @@ static const size_t MAX_TEXTURES = 4096;
 static const uint32_t GEO_ZBUFFER = 0x00000001u, GEO_LIGHTING = 0x00020000u;
 static const uint32_t GEO_TEXTURE_GEN = 0x00040000u, GEO_TEXTURE_GEN_LINEAR = 0x00080000u;
 static const uint32_t GEO_FOG = 0x00010000u;
-static const uint32_t OTHERH_DEFAULT = 0x00002000u;  // un ciclo, filtrado bilineal
+static const uint32_t OTHERH_TEXTPERSP = 0x00080000u;  // G_TP_PERSP
+static const uint32_t OTHERH_DEFAULT = OTHERH_TEXTPERSP | 0x00002000u;  // un ciclo, perspectiva, filtrado bilineal
 static const uint32_t ZMODE_DECAL = 3u;              // otherModeL bits 10-11
 static const Scissor SCISSOR_FULL = { 0, 0, 65535, 65535 };
 static const Viewport VIEWPORT_FULL = { 1.f, 1.f, 0.f, 0.f };
@@ -138,6 +139,11 @@ static MemoryFrame g_memFrames[3];  // protegidos por g_parseMutex
 // Hay alguno sin presentar. El VI se escribe en cada retrazo: sin esto esperaria a la tarea que se esta dibujando
 static std::atomic<bool> g_memPending{ false };
 static bool g_memBackgrounds = false;  // el juego ha usado alguna vez un fondo en la RDRAM
+// Cuadro repartido en varias tareas (Virtual Pool 64: marcador y mesa por separado, y a veces solo una de las dos): desde
+// que se ve, las tareas se juntan hasta que el VI muestra su imagen y la superficie conserva lo anterior, como la memoria
+static bool g_splitFrames = false;             // protegido por g_parseMutex
+static bool g_submittedRetain = false;         // protegido por g_triMutex
+static std::atomic<uint32_t> g_viSwaps{ 0 };   // cambios del origen que lee el VI
 
 // Empieza el cuadro pendiente de `image`: en su hueco, en uno libre o en el mas antiguo. `pixels` = 0: sin fondo
 static MemoryFrame* claimMemoryFrame(uint32_t image, uint32_t pixels) {
@@ -830,6 +836,9 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     st.decal = st.depthTest && ((g_otherL >> 10) & 3u) == ZMODE_DECAL;
     if (st.depthTest) g_stats.zbTris++;
     GlVertex v[3] = { g_vtxBuf[i0], g_vtxBuf[i1], g_vtxBuf[i2] };
+    // Sin correccion de perspectiva el RDP lee las coordenadas de textura a la mitad (letras de V-Rally 99)
+    if (!(g_otherH & OTHERH_TEXTPERSP))
+        for (GlVertex& q : v) { q.u *= 0.5f; q.v *= 0.5f; q.u1 *= 0.5f; q.v1 *= 0.5f; }
     if (g_texOn && combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
         const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2);
         if (g_texDirty) {
@@ -1179,14 +1188,25 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (!frame.batches.empty()) frame.batches.back().count = (GLsizei)(nextFrom - (size_t)frame.batches.back().first);
         g_drawImage = g_paintImage;
     }
+    if (!g_splitFrames && !g_memBackgrounds && frame.verts.size() > 6u) {  // dos tareas seguidas en la misma imagen sin que el VI cambie
+        static uint32_t s_image = 0, s_swaps = 0, s_hits = 0, s_since = 0;
+        const uint32_t swaps = g_viSwaps.load();
+        if (++s_since > 8u) s_hits = 0;  // una coincidencia suelta (pantalla de carga) no cuenta
+        if (g_drawImage != 0 && g_drawImage == s_image && swaps == s_swaps) {
+            s_since = 0;
+            if (++s_hits >= 4u) { g_splitFrames = true; RCP_LOGI("RCP: cuadros repartidos en varias tareas"); }
+        }
+        s_image = g_drawImage; s_swaps = swaps;
+    }
     MemoryFrame* over = nullptr;  // la tarea dibuja sobre un fondo de la RDRAM que aun no se ha presentado
     for (MemoryFrame& m : g_memFrames) if (m.pending && m.image == g_drawImage && m.verts.size() < 200000u) over = &m;
-    if (over && over->pixels == 0u && ++over->tasks > 8u) { over->pending = false; over = nullptr; }  // el VI no lo muestra
+    if (over && over->pixels == 0u && ++over->tasks > (g_splitFrames ? 64u : 8u)) { over->pending = false; over = nullptr; }  // el VI no lo muestra
     if (!over && g_memBackgrounds && frame.verts.size() == 6u) {  // una tarea que solo borra la pantalla entera
         float left = 1.f, right = -1.f, bottom = 1.f, top = -1.f;
         for (const GlVertex& v : frame.verts) { left = std::min(left, v.x); right = std::max(right, v.x); bottom = std::min(bottom, v.y); top = std::max(top, v.y); }
         if (left < -0.97f && right > 0.97f && bottom < -0.97f && top > 0.97f) over = claimMemoryFrame(g_drawImage, 0u);
     }
+    if (!over && g_splitFrames && g_drawImage != 0 && !frame.verts.empty()) over = claimMemoryFrame(g_drawImage, 0u);
     if (!frame.verts.empty() && over) {
         for (DrawBatch b : frame.batches) { b.first += (GLint)over->verts.size(); over->batches.push_back(b); }
         over->verts.insert(over->verts.end(), frame.verts.begin(), frame.verts.end());
@@ -1196,6 +1216,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         {
             std::lock_guard<std::mutex> lk(g_triMutex);
             g_submittedTris = std::move(frame.verts); g_submittedBatches = std::move(frame.batches); ++g_submitSeq;
+            g_submittedRetain = false;
         }
         g_frameCv.notify_one();
         uint32_t dc = ++g_drawCalls;
@@ -1209,6 +1230,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
 
 // El VI empieza a leer de `origin`: si es el framebuffer con el cuadro pendiente, se entrega con el fondo debajo
 extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
+    static std::atomic<uint32_t> s_origin{ 0 };
+    if (s_origin.exchange(origin) != origin) ++g_viSwaps;
     if (!g_memPending.load()) return;
     std::lock_guard<std::mutex> parseLock(g_parseMutex);
     MemoryFrame* shown = nullptr;
@@ -1221,6 +1244,7 @@ extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
         {
             std::lock_guard<std::mutex> lk(g_triMutex);
             g_submittedTris = std::move(shown->verts); g_submittedBatches = std::move(shown->batches); ++g_submitSeq;
+            g_submittedRetain = g_splitFrames;
         }
         shown->verts.clear(); shown->batches.clear();
         g_frameCv.notify_one();
@@ -1251,6 +1275,7 @@ extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
         else g_textures[g_memTexture - 1] = std::move(img);
         batches.front().st.tex = g_memTexture;
         g_submittedTris = std::move(verts); g_submittedBatches = std::move(batches); ++g_submitSeq;
+        g_submittedRetain = false;
     }
     g_frameCv.notify_one();
     ++g_drawCalls;
@@ -1261,6 +1286,7 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static std::vector<GLuint> s_glTex;       // textura GL por indice de g_textures
     static std::vector<uint32_t> s_glVersion; // version de la ranura que contiene cada textura GL
     static uint32_t s_uploadedSeq = 0, s_evictions = 0;
+    static bool s_retain = false;
     static GLsizeiptr s_vboCap = 0;
     static GLuint s_whiteTex = 0;
     static GLuint s_drawFbo = 0, s_colorRbo = 0, s_depthRbo = 0, s_resFbo = 0, s_resTex = 0;
@@ -1342,7 +1368,7 @@ void main(){
             if (bytes > s_vboCap) s_vboCap = bytes * 2;
             glBufferData(GL_ARRAY_BUFFER, s_vboCap, nullptr, GL_STREAM_DRAW);  // almacen nuevo: no esperar al cuadro anterior
             glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, g_submittedTris.data());
-            s_batches = g_submittedBatches; s_uploadedSeq = g_submitSeq;
+            s_batches = g_submittedBatches; s_uploadedSeq = g_submitSeq; s_retain = g_submittedRetain;
             if (s_evictions != g_evictions) {  // liberar la memoria de video de las texturas descartadas
                 s_evictions = g_evictions;
                 for (size_t i = 0; i < s_glTex.size(); ++i)
@@ -1383,7 +1409,7 @@ void main(){
     const int fbW = 320 * scale, fbH = 240 * scale;
 
     if (s_drawFbo && (s_fboW != fbW || s_fboH != fbH || s_fboMsaa != reqMsaa)) {
-        glDeleteFramebuffers(1, &s_drawFbo); s_drawFbo = 0;
+        glDeleteFramebuffers(1, &s_drawFbo); s_drawFbo = 0; s_fboRenderedSeq = 0;
         if (s_colorRbo) { glDeleteRenderbuffers(1, &s_colorRbo); s_colorRbo = 0; }
         if (s_depthRbo) { glDeleteRenderbuffers(1, &s_depthRbo); s_depthRbo = 0; }
         if (s_resFbo) { glDeleteFramebuffers(1, &s_resFbo); s_resFbo = 0; }
@@ -1417,7 +1443,10 @@ void main(){
     glViewport(vx, vy, vw, vh);
     glUseProgram(g_rcpProg);
     glDepthMask(GL_TRUE); glClearDepthf(1.f);
-    if (useFbo) { glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); }
+    // Conservando la superficie, cada entrega se dibuja una sola vez (lo translucido se acumularia) y sin borrar el color
+    const bool keep = useFbo && s_retain && s_fboRenderedSeq != 0;
+    const bool redraw = !keep || s_fboRenderedSeq != s_uploadedSeq;
+    if (useFbo) { glClearColor(0.f, 0.f, 0.f, 1.f); glClear((keep ? 0 : GL_COLOR_BUFFER_BIT) | GL_DEPTH_BUFFER_BIT); }
     else glClear(GL_DEPTH_BUFFER_BIT);
     glFrontFace(GL_CCW); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     auto color = [](GLint loc, uint32_t c) { glUniform4f(loc, ((c>>24)&255u)/255.f, ((c>>16)&255u)/255.f, ((c>>8)&255u)/255.f, (c&255u)/255.f); };
@@ -1428,7 +1457,7 @@ void main(){
     // adelantarlas un poco para que no se alternen con ella (parpadeo)
     glPolygonOffset(-2.0f, -2.0f);
     glEnable(GL_SCISSOR_TEST);
-    for (const DrawBatch& b : s_batches) {
+    if (redraw) for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
         if (!prev || !(s.scissor == prev->scissor)) {
             const int x0 = (int)std::lround(s.scissor.x0 / 65535.f * vw), x1 = (int)std::lround(s.scissor.x1 / 65535.f * vw);
@@ -1471,6 +1500,7 @@ void main(){
         glDrawArrays(GL_TRIANGLES, b.first, b.count);
         prev = &s;
     }
+    if (useFbo) s_fboRenderedSeq = s_uploadedSeq;
     ++g_perfRenders; g_perfGlDraws += (uint32_t)s_batches.size();
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
