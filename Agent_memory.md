@@ -395,3 +395,9 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - **Arreglo**: segunda deteccion en `loadRomFromAssets` (main.cpp): evalua `lui`/`addiu`/`ori` de las primeras 16 instrucciones hasta el `sltu` y borra [t0-4, t1). Log `BSS borrada como entry.s (EA)`.
 - **Resultados 25 s**: FIFA 99 50 FPS (antes negro); FIFA 98 60, FIFA 64 30, NHL 99 60, NBA Live 99 55,6, NBA Live 2000 13, Supercross 2000 48. Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30.
 - **Siguen negros**: MKT, War Gods, WCW Mayhem.
+
+## 2026-12-06 - Diagnostico abierto: MKT, War Gods, WCW Mayhem (pantalla negra)
+- **MKT (NMKE)**: BSS correcta (entry estandar). Arranca hilos y eventos (VI/SP activos), pero el hilo principal pri 10 llega a `func_80001DF4` (motor de procesos de Midway): lee el indice del proceso actual (`lhu 0x41E` del puntero global 0x8014C31C) y, si es >= 0x5E, cae en `b self` (convertido a `pause_self`, duerme 16 ms para siempre). Antes ejecuta cientos de llamadas a `func_8005A380` (crear proceso). Hipotesis: el puntero del proceso actual o la lista libre quedan mal por algo de arranque (p. ej. `osGetCount`/tiempo, memoria sin inicializar distinta de la BSS) o por una funcion sin gancho. Con `Planificador: el hilo ... no entrega el turno` y mmio=234M lecturas (algun bucle lee VI_CURRENT sin llamadas).
+- **War Gods**: mismo entry estandar y motor Midway; sin analizar (probablemente igual).
+- **WCW Mayhem**: el hilo principal destruye 3 hilos propios (osDestroyThread desde 0x80008644 -> incluyendo el del contador de ticks 0x8001B580) y queda en un retardo por contador (0x80008714). Su entry.s llama a `jal 0x80000440` sin borrar BSS visible; comprobar que 0x80000440 la borra y que no hay basura en las tablas.
+- **Herramientas**: trazas por hilo con `dbgKey()` solo en `_dbg`; ver las lecciones de las entradas anteriores.
