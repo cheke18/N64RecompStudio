@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [Parameter(Mandatory = $true)][string]$ShotDir,
     [Parameter(Mandatory = $true)][string]$Name,
-    [int]$Seconds = 22
+    [int]$Seconds = 22,
+    [switch]$SinTeclas  # solo capturar: para ver titulos que cualquier boton salta
 )
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -15,6 +16,7 @@ using System; using System.Runtime.InteropServices;
 public class Win {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
@@ -33,8 +35,8 @@ function WaitUntil([double]$t) { while ((Elapsed) -lt $t -and -not $p.HasExited)
 
 for ($i = 0; $i -lt 60 -and -not $p.HasExited; ++$i) { $p.Refresh(); if ($p.MainWindowHandle -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 250 }
 
-# Si alguien esta usando el PC, Windows no cede el foco: sin esta comprobacion las teclas y las capturas irian a
-# su ventana. Cada vez que el juego no esta delante se omite y se cuenta en 'sin_foco'
+# Si alguien esta usando el PC, Windows no cede el foco: sin esta comprobacion las teclas irian a su ventana.
+# Cada pulsacion omitida porque el juego no esta delante se cuenta en 'sin_foco'
 $script:sinFoco = 0
 function InFront([IntPtr]$h) {
     [Win]::SetForegroundWindow($h) | Out-Null
@@ -49,17 +51,18 @@ function Take([string]$label) {
     $p.Refresh()
     $h = $p.MainWindowHandle
     if ($h -eq [IntPtr]::Zero) { return $null }
-    if (-not (InFront $h)) { return $null }
     $r = New-Object Win+RECT
     if (-not [Win]::GetClientRect($h, [ref]$r)) { return $null }
-    $pt = New-Object Win+POINT
-    [Win]::ClientToScreen($h, [ref]$pt) | Out-Null
     $w = $r.R - $r.L; $hgt = $r.B - $r.T
     if ($w -lt 16 -or $hgt -lt 16) { return $null }
     $bmp = New-Object System.Drawing.Bitmap $w, $hgt
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($pt.X, $pt.Y, 0, 0, $bmp.Size)
+    # Se pide la imagen a la propia ventana (cliente + contenido de GPU): vale aunque este tapada y nunca recoge otras
+    $hdc = $g.GetHdc()
+    $ok = [Win]::PrintWindow($h, $hdc, 3)
+    $g.ReleaseHdc($hdc)
     $g.Dispose()
+    if (-not $ok) { $bmp.Dispose(); return $null }
     $small = New-Object System.Drawing.Bitmap 480, 360
     $g2 = [System.Drawing.Graphics]::FromImage($small)
     $g2.InterpolationMode = 'HighQualityBilinear'
@@ -82,7 +85,7 @@ function Take([string]$label) {
     $bmp.Dispose(); $small.Dispose(); $tiny.Dispose()
     return @{ mean = [math]::Round($mean, 1); std = [math]::Round([math]::Sqrt($var / $gray.Length), 1); gray = $gray }
 }
-function Press([string]$keys) { if (-not $p.HasExited -and (InFront $p.MainWindowHandle)) { [System.Windows.Forms.SendKeys]::SendWait($keys) } }
+function Press([string]$keys) { if (-not $SinTeclas -and -not $p.HasExited -and (InFront $p.MainWindowHandle)) { [System.Windows.Forms.SendKeys]::SendWait($keys) } }
 
 WaitUntil 7
 $s1 = Take 'a'

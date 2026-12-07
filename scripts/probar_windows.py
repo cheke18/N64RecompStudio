@@ -167,6 +167,7 @@ def log_summary(folder):
         info["alertas"] = alerts
     dmas = [l for l in lines if l.startswith("osPiStartDma #")]
     info["pi_dma"] = len(dmas)
+    info["repartidos"] = any(l.startswith("RCP: cuadros repartidos") for l in lines)  # modo de superficie conservada
     return info
 
 
