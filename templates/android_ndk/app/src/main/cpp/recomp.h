@@ -472,6 +472,7 @@ void n64_os_unmap_tlb_range(uint8_t* rdram, recomp_context* ctx);
 void n64_os_probe_tlb(uint8_t* rdram, recomp_context* ctx);
 void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx);
 void n64_os_ai_set_next_buffer(uint8_t* rdram, recomp_context* ctx);
+void n64_os_ai_device_busy(uint8_t* rdram, recomp_context* ctx);
 void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx);
 void n64_os_stop_thread(uint8_t* rdram, recomp_context* ctx);
 void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx);

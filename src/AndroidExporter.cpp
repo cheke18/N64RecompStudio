@@ -364,6 +364,8 @@ namespace
         if (start == 0) return nullptr;
 
         bool rangeLoop = false, writes = false, probes = false, pageMask = false, stackArg = false, loops = false, indexFromA0 = false, dacRate = false, aiDram = false, aiLen = false;
+        size_t scannedTo = start;
+        bool aiStatus = false;  // lee AI_STATUS (0x0C sobre 0xA4500000): __osAiDeviceBusy
         int aiOff[32];  // desplazamiento sobre 0xA4500000 que lleva cada registro (-1: otro valor)
         for (int& v : aiOff) v = -1;
         size_t farthest = start;   // salto condicional hacia delante mas lejano: un `jr ra` anterior no es el final
@@ -372,6 +374,7 @@ namespace
             const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
                                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
             const uint32_t op = insn >> 26, rt = (insn >> 16) & 0x1Fu;
+            scannedTo = off;
             if (off == start && insn == 0x40024800u) return "n64_os_get_count";           // mfc0 v0, Count
             if (off == start && insn == 0x46006109u) return "n64_f_to_ll";                // trunc.l.s $f4, $f12 (libgcc)
             if (insn == 0x42000002u) writes = true;                                      // tlbwi
@@ -386,6 +389,7 @@ namespace
             else if (op == 0x0F) aiOff[rt] = (insn & 0xFFFFu) == 0xA450u ? 0 : -1;       // lui reg, 0xA450: base de los registros AI
             else if ((op == 0x0D || op == 0x09) && aiOff[(insn >> 21) & 0x1Fu] >= 0)     // ori / addiu reg, base, desplazamiento
                 aiOff[rt] = op == 0x0D ? (aiOff[(insn >> 21) & 0x1Fu] | static_cast<int>(insn & 0xFFFFu)) : (aiOff[(insn >> 21) & 0x1Fu] + static_cast<int16_t>(insn & 0xFFFFu));
+            else if (op == 0x23 && aiOff[(insn >> 21) & 0x1Fu] >= 0 && aiOff[(insn >> 21) & 0x1Fu] + static_cast<int16_t>(insn & 0xFFFFu) == 0x0C) aiStatus = true;
             else if (op == 0x2B && aiOff[(insn >> 21) & 0x1Fu] >= 0) {
                 const int regOff = aiOff[(insn >> 21) & 0x1Fu] + static_cast<int16_t>(insn & 0xFFFFu);  // desplazamiento efectivo en AI
                 if (regOff == 0x00) aiDram = true;
@@ -408,6 +412,7 @@ namespace
         }
         if (dacRate) return "n64_os_ai_set_frequency";
         if (aiDram && aiLen) return "n64_os_ai_set_next_buffer";
+        if (aiStatus && !aiDram && !aiLen && !dacRate && !writes && !probes && !loops && scannedTo - start <= 64) return "n64_os_ai_device_busy";
         if (probes) return "n64_os_probe_tlb";
         if (!writes) return nullptr;
         if (pageMask && stackArg) return "n64_os_map_tlb";
