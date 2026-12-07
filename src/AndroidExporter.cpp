@@ -467,7 +467,9 @@ namespace
                 if (op == 16u)  // mfc0 / mtc0 (y de 64 bits), o tlbr, tlbwi, tlbwr, tlbp y eret
                     hardware = rs >= 16u ? (insn & 0x01FFFFC0u) == 0 && (funct == 1 || funct == 2 || funct == 6 || funct == 8 || funct == 24)
                                          : (rs == 0 || rs == 1 || rs == 4 || rs == 5) && (insn & 0x7F8u) == 0;
-                else if (op == 47u) hardware = true;  // cache
+                // `cache` es de hardware salvo Create_Dirty_Exclusive (0x0D), que solo es una pista de las copias y
+                // rellenos rapidos (memcpy de Rogue Squadron: vacia, zlib no entregaba nada)
+                else if (op == 47u) hardware = ((insn >> 16) & 31u) != 13u;
                 const bool branch = op == 1u || (op >= 4u && op <= 7u) || (op >= 20u && op <= 23u) || (op == 17u && rs == 8u);
                 const int32_t offset = static_cast<int16_t>(insn & 0xFFFFu);
                 if (branch && offset > 0) farthest = (std::max)(farthest, i + 1u + static_cast<uint32_t>(offset));
@@ -475,7 +477,7 @@ namespace
                 if ((op == 2u || (op == 0u && funct == 8u)) && farthest <= i + 1u)
                 {
                     const uint32_t delay = word(start + (i + 1u) * 4ull), delayOp = delay >> 26;
-                    hardware = hardware || (i + 1u < words && (delayOp == 47u || (delayOp == 16u && (delay & 0x7F8u) == 0)));
+                    hardware = hardware || (i + 1u < words && ((delayOp == 47u && ((delay >> 16) & 31u) != 13u) || (delayOp == 16u && (delay & 0x7F8u) == 0)));
                     break;
                 }
             }
@@ -743,7 +745,7 @@ namespace
         };
         auto isHardware = [](uint32_t insn) {
             const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u, rd = (insn >> 11) & 31u, high = insn & 0xFFFFu;
-            if (op == 16u || op == 47u) return true;                                                          // COP0, cache
+            if (op == 16u || (op == 47u && rt != 13u)) return true;                       // COP0, cache (0x0D no cuenta)
             if (op == 15u && ((high >= 0xA300u && high <= 0xA8FFu) || (high >= 0xBF00u && high <= 0xBFFFu))) return true;  // MMIO
             if (op == 2u || op == 3u || op == 17u) return false;
             return rs == 26u || rs == 27u || rt == 26u || rt == 27u || (op == 0u && (rd == 26u || rd == 27u));  // $k0, $k1

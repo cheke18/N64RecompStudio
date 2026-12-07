@@ -416,3 +416,20 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - **Gex 64 (NX2E)**: el hilo principal gira en `func_80027ba0` en `while (x >>= 1) ++n` sobre `lw 0xF8(s0)`; el objeto s0=0x8014E858 tiene en +0xF8 `0xFD500000` y en s1 `0xE6000000` (palabras de display list F3DEX, `sra` de un negativo nunca llega a 0). Es decir la lista de objetos apunta a memoria que contiene una DL. Solo hay 1 cuadro grafico (rects=516) y 681+ DMA de ~350-5000 B desde codigo de overlay interpretado (0x801DA894). No se ha encontrado quien escribe la DL ahi.
 - **Excitebike 64 (NMXE)**: dma=0 en toda la ejecucion; el hilo principal es codigo interpretado (0x800010D0) y la funcion de juego `func_80001864` crea la cola 0x80017EA8, hace osContInit propio (2 DMA de SI correctas, eventos SI llegan) y luego espera mas mensajes en 0x80017EA8 sin que haya otro DMA de SI; el bloqueo (ra=0x800011A4) no esta resuelto. La frecuencia AI de 2971 Hz es solo el valor inicial de osInitialize (DACRATE=0x3FFF), no es un fallo. `BSS borrada como entry.s (EA)` aparece tambien aqui (0x80011630 + 0xA010): puede ser un falso positivo de mi deteccion, revisar.
 - **Ojo**: los tres siguen igual que antes; este bloque solo anota donde mirar.
+
+## 2026-12-07 — Rogue Squadron ya arranca: memcpy con `cache` quedaba vacia
+- Causa del cuelgue en `func_80097518`: `func_80018ef4` es la memcpy del juego (`ld`/`sd` + `cache 0x0D`). N64Recomp no
+  traduce `cache`, y el exportador la daba por rutina de hardware: stub vacio, zlib (`inflate_flush`) no entregaba nada.
+- Arreglo (`AndroidExporter.cpp`, `readSignatures` y `classifyStatic`): `cache` con rt=13 (Create_Dirty_Exclusive_D, solo
+  una pista de rendimiento) ya no marca la funcion como hardware; va al interprete, que ya ejecuta `ld`/`sd`/`cache`.
+- Resultado NRSE: carga niveles/menu, audio 22 kHz, 60 fps. La imagen SIGUE mal (blanco y luego negro): microcodigo
+  grafico propio de Factor 5, leido como Fast3D. Es un frente aparte y grande (afecta tambien a Battle for Naboo e
+  Indiana Jones). La ROM no tiene cadena "RSP Gfx ucode".
+- Regresion NSME / NGEE / NFXE / NKTE: mismos fps, audio y funciones interpretadas.
+- Comparado con el exportador anterior en las mismas condiciones: Vigilante 8, World Driver, Magical Tetris y NBA
+  Courtside 2 dan lo mismo antes y despues. Magical Tetris (60 fps) y NBA Courtside 2 (30 fps) ya funcionaban por
+  arreglos previos: salen de la lista de pendientes. Vigilante 8 ya tiene audio completo, va a ~23 fps.
+- Sin cambios: Excitebike 64, Gex 64, MKT, War Gods, WCW Mayhem, Golden Nugget, Rugrats in Paris, ISS 98, KI Gold,
+  Top Gear Hyper-Bike (sin audio).
+- Metodo util: las capturas del lote salieron atenuadas (~55 %) y sin recibir Start esa noche; para atribuir un cambio,
+  comparar con una copia del CLI anterior (`--cli`), no con resultados guardados de otro dia.
