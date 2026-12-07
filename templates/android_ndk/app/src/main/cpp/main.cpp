@@ -1707,6 +1707,29 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                 std::memset(g_rdram + (bss - 0x80000000u), 0, len);
                 LOGI("BSS borrada como entry.s: 0x%08X + 0x%X bytes", bss, len);
             }
+        } else {
+            // Variante de EA (FIFA 99, NBA Live...): carga sp, forma el inicio y el fin de la BSS con lui + addiu/ori y la borra
+            // con un bucle `addiu t0,t0,4; sltu at,t0,t1; bne at,zero; sw zero,-4(t0)`. Se evalua la secuencia de cargas
+            // inmediatas de las primeras instrucciones y se busca el sltu del bucle
+            uint32_t value[32] = {};
+            bool known[32] = {};
+            for (uint32_t i = 0; i < 16; ++i) {
+                const uint32_t w = readBE32(buf + 0x1000 + i * 4u);
+                const uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
+                if (op == 0x0F) { value[rt] = (w & 0xFFFFu) << 16; known[rt] = true; }
+                else if ((op == 0x09 || op == 0x0D) && known[rs] && rt != 0) {
+                    value[rt] = op == 0x09 ? value[rs] + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu) : (value[rs] | (w & 0xFFFFu));
+                    known[rt] = true;
+                } else if (op == 0 && (w & 0x3Fu) == 0x2Bu && ((w >> 11) & 31u) == 1u) {  // sltu $at, rs, rt
+                    const uint32_t a = value[(w >> 21) & 31u], b = value[(w >> 16) & 31u];
+                    if (known[(w >> 21) & 31u] && known[(w >> 16) & 31u] && a >= 0x80000404u && b > a && b <= 0x80800000u) {
+                        // addiu rs,rs,4 precede al sltu: el bucle borra desde el valor inicial hasta b
+                        std::memset(g_rdram + (a - 4u - 0x80000000u), 0, b - a + 4u);
+                        LOGI("BSS borrada como entry.s (EA): 0x%08X + 0x%X bytes", a - 4u, b - a + 4u);
+                    }
+                    break;
+                }
+            }
         }
     }
     AAsset_close(asset);

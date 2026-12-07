@@ -389,3 +389,9 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - **Resultados 25 s**: FIFA 98 60 FPS, FIFA 64 30 FPS, NBA Live 99 55,8, NHL 99 64,8, NBA Live 2000 13, todos con audio. Regresion: SM64 30, GoldenEye 58,8, Star Fox 30, Mario Kart 30.
 - **Siguen negros**: FIFA 99, MKT, War Gods, WCW Mayhem.
 - **WCW Mayhem (diagnostico abierto)**: el hilo principal (pri 60) llama al "kill thread" del juego (0x80008644 -> osDestroyThread) y destruye 3 hilos propios, entre ellos el que incrementa el contador de ticks (0x80038AF8, hilo con entry 0x8001B580 que espera mensajes en 0x80047C80); despues el hilo principal queda en un retardo por contador (0x80008714) que ya nadie incrementa. Falta saber por que el juego decide destruirlos (camino de error/reinicio; 105 funciones sin cubrir y codigo interpretado en 0x80037840).
+
+## 2026-12-06 - BSS sin borrar en el entry.s de EA (FIFA 99)
+- **Causa**: el `entry.s` de EA (`lui sp; ori sp; lui t0; addiu t0; lui t1; addiu t1; addiu t0,4; sltu at,t0,t1; bne; sw zero,-4(t0)`) no cumplia el patron estandar de libultra; la BSS no se borraba y las tablas de callbacks de vblank (8 punteros recorridos con `jalr`) estaban llenas de basura (`LOOKUP sin funcion` con valores aleatorios).
+- **Arreglo**: segunda deteccion en `loadRomFromAssets` (main.cpp): evalua `lui`/`addiu`/`ori` de las primeras 16 instrucciones hasta el `sltu` y borra [t0-4, t1). Log `BSS borrada como entry.s (EA)`.
+- **Resultados 25 s**: FIFA 99 50 FPS (antes negro); FIFA 98 60, FIFA 64 30, NHL 99 60, NBA Live 99 55,6, NBA Live 2000 13, Supercross 2000 48. Regresion: SM64 30, GoldenEye 59, Star Fox 30, Mario Kart 30.
+- **Siguen negros**: MKT, War Gods, WCW Mayhem.
