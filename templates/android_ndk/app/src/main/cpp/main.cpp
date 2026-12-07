@@ -1399,6 +1399,16 @@ extern "C" void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx) {  
     ctx->r2 = (int32_t)(videoClock() / divider);
 }
 
+// AI_LEN en la consola es lo que queda del bufer que suena: nunca mas que uno. Aqui se mide toda la cola del altavoz, y
+// un juego que la resta al tamano de su cuadro podia quedar en negativo y mudo para siempre (Mike Piazza). Se informa
+// como mucho el bufer mas grande que el juego haya entregado
+static std::atomic<uint32_t> g_aiLargest{ 0 };
+static void noteAiBuffer(uint32_t len) { if (len > g_aiLargest.load(std::memory_order_relaxed)) g_aiLargest.store(len, std::memory_order_relaxed); }
+static uint32_t aiRemaining() {
+    const uint32_t pending = audio_out_pending_bytes(), largest = g_aiLargest.load(std::memory_order_relaxed);
+    return largest && pending > largest ? largest : pending;
+}
+
 extern "C" void n64_os_ai_set_next_buffer(uint8_t* rdram, recomp_context* ctx) {  // (buf, size) -> 0 o -1 si la cola esta llena
     (void)rdram;
     const uint32_t vaddr = (uint32_t)ctx->r4;
@@ -1406,6 +1416,7 @@ extern "C" void n64_os_ai_set_next_buffer(uint8_t* rdram, recomp_context* ctx) {
     if ((uint32_t)ctx->r5 & 0xFFFC0000u) { ctx->r2 = 0; return; }
     const uint32_t len = (uint32_t)ctx->r5 & 0x3FFF8u;
     if (audio_out_pending_bytes() >= 32768u) { ctx->r2 = -1; return; }
+    noteAiBuffer(len);
     if (len > 0u) {
         const uint32_t paddr = (vaddr >= 0x80000000u && vaddr < 0xC0000000u) ? (vaddr & 0x007FFFFFu) : (n64_tlb_lookup(vaddr) & 0x007FFFFFu);
         audio_out_push(g_rdram, paddr, len);
@@ -1437,7 +1448,7 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     if (paddr == 0x0430000Cu) return g_miMask.load();
     if (paddr >= 0x04000000u && paddr < 0x04001000u) return rcp_hle_read_dmem(paddr);
     if (paddr == 0x04040010u) return 0x0001; // SP_STATUS_HALT (tarea RCP lista)
-    if (paddr == 0x04500004u) return audio_out_pending_bytes();  // AI_LEN
+    if (paddr == 0x04500004u) return aiRemaining();  // AI_LEN
     if (paddr == 0x0450000Cu) {  // AI_STATUS: DMA_ON (bit 25), DMA_BUSY (bit 30), FIFO_FULL (bit 31)
         uint32_t st = g_aiControl.load() ? 0x02000000u : 0u;
         const uint32_t pending = audio_out_pending_bytes();
@@ -1493,7 +1504,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     static uint32_t s_aiDramAddr = 0;
     if (paddr == 0x04500000u) { s_aiDramAddr = val & 0x00FFFFF8u; return; }
     if (paddr == 0x04500004u && (val & 0xFFFC0000u)) return;  // longitud negativa: ver n64_os_ai_set_next_buffer
-    if (paddr == 0x04500004u) { audio_out_push(g_rdram, s_aiDramAddr, val & 0x3FFF8u); scheduleAiInterrupt(val & 0x3FFF8u, g_aiRate); return; }
+    if (paddr == 0x04500004u) { noteAiBuffer(val & 0x3FFF8u); audio_out_push(g_rdram, s_aiDramAddr, val & 0x3FFF8u); scheduleAiInterrupt(val & 0x3FFF8u, g_aiRate); return; }
     if (paddr == 0x04500008u) { g_aiControl = val & 1u; return; }
     if (paddr == 0x04500010u) {  // AI_DACRATE: frecuencia = reloj de video / (valor + 1)
         setAudioRate(videoClock() / ((val & 0x3FFFu) + 1u)); return;

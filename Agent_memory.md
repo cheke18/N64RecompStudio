@@ -474,3 +474,10 @@ Resultado: 130 compilan y abren ventana, 2 no compilan. Grupos (ids; algunos apa
 - Resultado: South Park 20,0; Hybrid Heaven 60 FPS y 44 kHz (2 de 2); Hot Wheels 60 FPS en 6 de 6 ejecuciones aisladas; SM64 29,9; GoldenEye 59/56; Star Fox 29,9; Mario Kart 28,8.
 - Medicion: `probar_windows.py` compila el juego siguiente mientras ejecuta el actual, asi que los FPS del lote oscilan; para confirmar una caida, ejecutar el .exe solo (`probar_exe.ps1`) y alternar versiones.
 - Army Men, Buck Bumble y Diddy Kong Racing dan hoy los mismos FPS bajos con la version de ayer (e4acf05): no son regresion.
+
+## 2026-12-07 — Mike Piazza's Strike Zone recupera el audio (AI_LEN acotado a un bufer)
+- Sintoma: 0 audio desde 83f64d5 (antes sonaba descartando 29 M de muestras basura).
+- Causa: el juego pide `cuadro - AI_LEN/4 + 96` muestras. En consola AI_LEN es lo que queda del bufer que suena; aqui era toda la cola, salia negativo (-256 bytes) y, como entonces no vuelve a leer AI_LEN, quedaba mudo para siempre.
+- Arreglo (`main.cpp`): AI_LEN no supera el bufer mas grande que el juego haya entregado.
+- Resultado: 22 kHz. Con audio y sin descartadas: GoldenEye, Army Men, Banjo-Kazooie, Diddy, Doom 64, Hot Wheels, Hybrid Heaven, ISS 2000, Mario Kart, NBA Live 2000, Pilotwings, Star Fox; SM64 10 de 10 a 30 FPS y 32 kHz.
+- Pendiente (anterior a hoy): SM64 se queda en negro al arrancar en el lote aprox. 1 de cada 25 veces (sp=2, ultima funcion 0x80327EB0); 30 arranques seguidos con carga no lo reproducen.
