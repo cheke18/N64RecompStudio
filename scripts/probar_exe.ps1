@@ -14,6 +14,7 @@ Add-Type -TypeDefinition @"
 using System; using System.Runtime.InteropServices;
 public class Win {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
@@ -32,13 +33,23 @@ function WaitUntil([double]$t) { while ((Elapsed) -lt $t -and -not $p.HasExited)
 
 for ($i = 0; $i -lt 60 -and -not $p.HasExited; ++$i) { $p.Refresh(); if ($p.MainWindowHandle -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 250 }
 
+# Si alguien esta usando el PC, Windows no cede el foco: sin esta comprobacion las teclas y las capturas irian a
+# su ventana. Cada vez que el juego no esta delante se omite y se cuenta en 'sin_foco'
+$script:sinFoco = 0
+function InFront([IntPtr]$h) {
+    [Win]::SetForegroundWindow($h) | Out-Null
+    Start-Sleep -Milliseconds 250
+    if ([Win]::GetForegroundWindow() -eq $h) { return $true }
+    $script:sinFoco++
+    return $false
+}
+
 function Take([string]$label) {
     if ($p.HasExited) { return $null }
     $p.Refresh()
     $h = $p.MainWindowHandle
     if ($h -eq [IntPtr]::Zero) { return $null }
-    [Win]::SetForegroundWindow($h) | Out-Null
-    Start-Sleep -Milliseconds 250
+    if (-not (InFront $h)) { return $null }
     $r = New-Object Win+RECT
     if (-not [Win]::GetClientRect($h, [ref]$r)) { return $null }
     $pt = New-Object Win+POINT
@@ -71,7 +82,7 @@ function Take([string]$label) {
     $bmp.Dispose(); $small.Dispose(); $tiny.Dispose()
     return @{ mean = [math]::Round($mean, 1); std = [math]::Round([math]::Sqrt($var / $gray.Length), 1); gray = $gray }
 }
-function Press([string]$keys) { if (-not $p.HasExited) { [Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; [System.Windows.Forms.SendKeys]::SendWait($keys) } }
+function Press([string]$keys) { if (-not $p.HasExited -and (InFront $p.MainWindowHandle)) { [System.Windows.Forms.SendKeys]::SendWait($keys) } }
 
 WaitUntil 7
 $s1 = Take 'a'
@@ -99,6 +110,7 @@ $result = [ordered]@{
     brillo = @($s1, $s2, $s3 | ForEach-Object { if ($_) { $_.mean } else { $null } })
     contraste = @($s1, $s2, $s3 | ForEach-Object { if ($_) { $_.std } else { $null } })
     cambio_ab = ImageDiff $s1 $s2; cambio_bc = ImageDiff $s2 $s3
+    sin_foco = $script:sinFoco
     crash = if (Test-Path $crash) { (Get-Content $crash -Raw).Trim() } else { '' }
 }
 $result | ConvertTo-Json -Compress
