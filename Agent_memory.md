@@ -517,3 +517,11 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Siguen mal: California Speed (menu sin graficos), Virtual Pool (mesa negra), V-Rally 99 (texto roto), Perfect Dark (negro con una linea de ruido, 0 FPS; igual que antes).
 - Ocarina of Time sale "no compila" en el lote solo por el limite de 360 s.
 - `probar_exe.ps1` capturo dos veces ventanas del escritorio del usuario (SetForegroundWindow falla si esta usando el PC). Ahora no captura ni pulsa sin el foco; `sin_foco` en el resultado cuenta las omisiones.
+
+## 2026-12-07 — Cuadros repartidos en varias tareas y texturas sin perspectiva
+- Virtual Pool 64: marcador y mesa llegan en tareas distintas sobre la misma imagen, y a veces solo una. Si se repiten dos tareas seguidas en la misma imagen sin cambio del VI (`g_splitFrames`), se juntan hasta que el VI la muestra y la superficie conserva lo anterior. Tambien mejoran International Superstar Soccer 64 y Triple Play 2000.
+- G_TP_NONE (sin correccion de perspectiva): las coordenadas de textura de los triangulos van a la mitad. Textos de V-Rally 99 y Hercules legibles. La perspectiva pasa a estar activa por defecto al empezar cada tarea.
+- California Speed no tenia defecto: matriculas y rayas son todo lo que manda a dibujar (mi lectura anterior era erronea).
+- Regresion en Windows con unos 40 juegos: mismos FPS y ningun retroceso; Shadows of the Empire sale negro igual con la version anterior. Sin probar en Android ni Quest.
+- Pruebas: `probar_exe.ps1` captura con PrintWindow (solo la ventana del juego, sin foco; las capturas antiguas salian oscurecidas) y admite `-SinTeclas`. El lote anota `repartidos`.
+- Visto de paso, sin tocar: en `rcp_hle_render_gl` el bloque que resuelve y copia el FBO a pantalla esta duplicado (trabajo doble de GPU por cuadro).
