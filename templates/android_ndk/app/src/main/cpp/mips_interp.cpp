@@ -90,7 +90,9 @@ inline bool fetch(const uint8_t* rdram, uint32_t pc, uint32_t& insn) {
 
 // true si en `vram` hay algo que puede ser el comienzo de una rutina
 bool looksLikeCode(const uint8_t* rdram, uint32_t vram) {
-    if (vram < 0x80000400u && !(vram >= 0x70000400u && vram < 0x7F800000u) && !(n64_vram_shift && vram >= 0x400u && vram < 0x00800000u)) return false;
+    // Una pagina que la TLB mapea abajo tambien es codigo, aunque sea la direccion 0 (Bomberman 64 llama asi a su sistema)
+    const bool mapped = vram < 0x80000000u && n64_tlb_lookup(vram) != 0xFFFFFFFFu;
+    if (!mapped && vram < 0x80000400u && !(vram >= 0x70000400u && vram < 0x7F800000u) && !(n64_vram_shift && vram >= 0x400u && vram < 0x00800000u)) return false;
     if (vram >= 0x80800000u) return false;
     uint32_t insn = 0;
     if (!fetch(rdram, vram, insn) || insn == 0u) return false;
@@ -575,6 +577,12 @@ extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vr
     n64_trace_func(vram);
     if (applyLibultraHook(rdram, ctx, vram) == 2) return;
     Cpu(rdram, ctx).run(vram);
+}
+
+// Arranque de una corrutina del juego (guest_coro.cpp): la funcion recompilada o, si no la hay, el interprete
+extern "C" void n64_run_guest(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
+    if (recomp_func_t* fn = nativeAt(virtualCode(vram))) fn(rdram, ctx);
+    else n64_interp_call(rdram, ctx, vram);
 }
 
 // Resultado de LOOKUP_FUNC: la funcion recompilada o, si no la hay para lo que esta en memoria, el interprete.

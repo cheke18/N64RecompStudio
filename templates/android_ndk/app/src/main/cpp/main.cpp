@@ -627,6 +627,9 @@ enum class FlashMode : uint32_t { Idle, Read, Status, Erase, Write };
 struct FlashState { uint32_t present, mode, eraseOffset, writeOffset, wholeChip; uint8_t page[128]; };
 static FlashState g_flashState{};  // protegido por g_saveMutex
 static const uint32_t kFlashId[2] = { 0x11118001u, 0x00C2001Du };
+// Byte de estado que se lee en 0x08000000: libultra da por bueno un borrado solo con 0x08 y una escritura solo
+// con 0x04. Con otro valor, Command & Conquer repetia el borrado para siempre
+static std::atomic<uint32_t> g_flashStatus{ 0x01u };
 
 static void flashCommand(uint32_t command) {
     std::lock_guard<std::mutex> lk(g_saveMutex);
@@ -635,9 +638,9 @@ static void flashCommand(uint32_t command) {
     switch (command >> 24) {
         case 0x4B: f.eraseOffset = (command & 0xFFFFu) * 128u; f.wholeChip = 0; f.mode = (uint32_t)FlashMode::Erase; break;
         case 0x3C: f.wholeChip = 1; f.mode = (uint32_t)FlashMode::Erase; break;
-        case 0x78: f.mode = (uint32_t)FlashMode::Erase; break;
+        case 0x78: f.mode = (uint32_t)FlashMode::Erase; g_flashStatus = 0x08u; break;
         case 0xB4: f.mode = (uint32_t)FlashMode::Write; break;
-        case 0xA5: f.writeOffset = (command & 0xFFFFu) * 128u; f.mode = (uint32_t)FlashMode::Write; break;
+        case 0xA5: f.writeOffset = (command & 0xFFFFu) * 128u; f.mode = (uint32_t)FlashMode::Write; g_flashStatus = 0x04u; break;
         case 0xD2:  // ejecutar
             if (f.mode == (uint32_t)FlashMode::Erase) {
                 const size_t from = f.wholeChip ? 0 : (f.eraseOffset & ~0x3FFFu), size = f.wholeChip ? g_flash.data.size() : 0x4000u;
@@ -647,7 +650,7 @@ static void flashCommand(uint32_t command) {
             }
             f.mode = (uint32_t)FlashMode::Status;
             break;
-        case 0xE1: f.mode = (uint32_t)FlashMode::Status; break;
+        case 0xE1: f.mode = (uint32_t)FlashMode::Status; g_flashStatus = 0x01u; break;
         case 0xF0: f.mode = (uint32_t)FlashMode::Read; break;
         default: break;
     }
@@ -1493,7 +1496,7 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
         uint32_t ticks = getN64TickCount();
         return ((ticks / 1500u) % 262u) * 2u; // VI_CURRENT sincronizado a 60 Hz
     }
-    if (paddr == 0x08000000u && g_flashState.present) return kFlashId[0];  // registro de estado de la FlashRAM
+    if (paddr == 0x08000000u && g_flashState.present) return (kFlashId[0] & 0xFFFFFF00u) | g_flashStatus.load();  // estado de la FlashRAM
     if (paddr == 0x04400004u) return g_viOrigin.load();
     if (paddr == 0x04400008u) return g_viWidth.load();
     if (paddr == 0x04300008u) return g_miIntr.load();

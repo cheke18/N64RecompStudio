@@ -789,6 +789,42 @@ namespace
         return nullptr;
     }
 
+    // Rutinas setjmp / longjmp propias del juego (los procesos de Hudson: Bomberman, Mario Party), reconocidas por su
+    // codigo: guardan o cargan $ra, $sp y $s0-$s7 en la estructura que apunta $a0. Nombre -> desplazamiento de $ra
+    void findGuestSetjmp(const std::filesystem::path& dir, std::map<std::string, int>& setjmps, std::map<std::string, int>& longjmps)
+    {
+        std::error_code ec;
+        const std::regex saved(R"((sw|lw)\s+\$(ra|sp|s[0-7]), (0x[0-9A-Fa-f]+|-?\d+)\(\$a0\))");
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string start = "RECOMP_FUNC void ";
+            for (size_t at = code.find(start); at != std::string::npos;)
+            {
+                const size_t next = code.find(start, at + start.size());
+                const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
+                at = next;
+                if (body.size() > 12000 || body.find("$s7, ") == std::string::npos || body.find("($a0)") == std::string::npos ||
+                    body.find(": jal") != std::string::npos)
+                    continue;
+                std::set<std::string> stores, loads;
+                int storedRa = -1, loadedRa = -1;
+                for (std::sregex_iterator it(body.begin(), body.end(), saved), end; it != end; ++it)
+                {
+                    const bool store = (*it)[1] == "sw";
+                    (store ? stores : loads).insert((*it)[2].str());
+                    if ((*it)[2] == "ra") (store ? storedRa : loadedRa) = static_cast<int>(std::strtol((*it)[3].str().c_str(), nullptr, 0));
+                }
+                const std::string name = body.substr(start.size(), body.find('(') - start.size());
+                if (stores.size() == 10 && storedRa >= 0) setjmps[name] = storedRa;
+                else if (loads.size() == 10 && loadedRa >= 0) longjmps[name] = loadedRa;
+            }
+        }
+        if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); }
+    }
+
     // `static_N_XXXXXXXX`: destino de un `jal` sin funcion propia en el mapa de simbolos. Se recorre su codigo
     // alcanzable: 1 = codigo corriente del juego (se puede interpretar), 2 = rutina de hardware (coprocesador del
     // sistema, cache, registros de perifericos o del nucleo; se deja vacia), 0 = no parece una funcion
@@ -830,7 +866,10 @@ namespace
             const bool branch = op == 1u || (op >= 4u && op <= 7u) || (op >= 20u && op <= 23u) || (op == 17u && rs == 8u);
             const int32_t offset = static_cast<int16_t>(insn & 0xFFFFu);
             if (branch && offset > 0) farthest = (std::max)(farthest, i + 1u + static_cast<uint32_t>(offset));
-            if ((op == 2u || (op == 0u && (insn & 63u) == 8u)) && farthest <= i + 1u)
+            // Tambien acaba en un salto incondicional hacia atras (bcopy): sin esto se seguia leyendo la funcion siguiente
+            // y, si esa tocaba el hardware, bcopy quedaba vacia (Command & Conquer enviaba sus tareas en blanco)
+            const bool loopsBack = (insn >> 16) == 0x1000u && offset < 0;
+            if ((op == 2u || loopsBack || (op == 0u && (insn & 63u) == 8u)) && farthest <= i + 1u)
             {
                 note(word(start + (i + 1u) * 4ull));
                 const bool emulated = (!beyondVi && calls) || (!beyondPi && romBase) || (!beyondDma && calls);
@@ -1558,6 +1597,10 @@ std::map<std::string, std::string> guards;
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     guards = overlayGuards(std::filesystem::path(recompOutputDir) / "symbols.toml", bytes, header.loadAddress);
 }
+std::map<std::string, int> setjmps, longjmps;
+findGuestSetjmp(recompOutputDir, setjmps, longjmps);
+for (const auto& found : setjmps) logs.push_back("setjmp del juego: " + found.first);
+for (const auto& found : longjmps) logs.push_back("longjmp del juego: " + found.first);
 size_t sourceCount = 0, sourceIndex = 0;
 for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec)) sourceCount += entry.path().extension() == ".c";
 for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec))
@@ -1599,8 +1642,23 @@ return false;
                     {
                         std::string hexAddr = lineC.substr(fnTag + 10, 8);
                         lineC += " n64_trace_func(0x" + hexAddr + "u);";
-                        const auto guard = guards.find(lineC.substr(fnTag + 5, lineC.find('(', fnTag) - fnTag - 5));
+                        const std::string name = lineC.substr(fnTag + 5, lineC.find('(', fnTag) - fnTag - 5);
+                        const auto guard = guards.find(name);
                         if (guard != guards.end()) lineC += guard->second;
+                        const auto jump = longjmps.find(name);
+                        if (jump != longjmps.end())
+                            lineC += " if (n64_longjmp(rdram, ctx, " + name + ", " + std::to_string(jump->second) + "u)) return;";
+                    }
+                    if (!setjmps.empty())
+                    {
+                        if (lineC.rfind("#include \"funcs.h\"", 0) == 0) lineC += "\n#include \"n64_coro.h\"";
+                        const size_t call = lineC.find_first_not_of(" 	");
+                        const size_t paren = lineC.find("(rdram, ctx);");
+                        if (call != std::string::npos && paren != std::string::npos && paren > call)
+                        {
+                            const auto point = setjmps.find(lineC.substr(call, paren - call));
+                            if (point != setjmps.end()) lineC += " N64_SETJMP_POINT(" + std::to_string(point->second) + "u);";
+                        }
                     }
                     // Una carga hacia $zero (solo para tocar la memoria) se genera como `0 = ...`, que no compila
                     const size_t first = lineC.find_first_not_of(" 	");

@@ -573,3 +573,12 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Regresion en Windows (NSME 29.2, NGEE 59.2, NFXE 30.0, NKTE 29.9 FPS, capturas bien): igual que antes. Audio no verificado de oido. Android: solo sintaxis arm64.
 - Brunswick Circuit Pro Bowling (NOWE) tambien avanza ya por sus logos hasta "Press Start".
 - Siguen mal: Blast Corps (imagen del titulo y 0 FPS), Command & Conquer (espera activa en 0xA4600010), Chopper Attack y Bomberman 64 (LOOKUP 0), Chameleon Twist, Battlezone, A Bug's Life, Bomberman 64 The Second Attack, Bomberman Hero, Aidyn ("Manual Crash" del propio juego).
+
+## 2026-12-08 (4) — Command & Conquer, Bomberman 64 / The Second Attack y Mario Party 1-2 arrancan
+- main.cpp (FlashRAM): el estado que se lee en 0x08000000 es 0x08 tras un borrado y 0x04 tras una escritura (antes siempre 0x01 y libultra daba el borrado por fallido). Puede afectar al guardado de otros juegos con FlashRAM.
+- AndroidExporter.cpp (`classifyStatic`): una rutina tambien acaba en un salto incondicional hacia atras (bcopy). Sin esto se leia la funcion siguiente y bcopy quedaba vacia: las tareas del RSP llegaban en blanco (tipo=0).
+- mips_interp.cpp (`looksLikeCode`): las paginas que la TLB mapea abajo son codigo, incluida la direccion 0 (Bomberman 64 llama a sus modulos con `jr $zero`; sintoma previo "LOOKUP sin funcion: 0x00000000").
+- setjmp/longjmp del juego (procesos de Hudson): guest_coro.cpp + n64_coro.h, fibras de Windows. El exportador reconoce las dos rutinas por su codigo (`findGuestSetjmp`), anade `N64_SETJMP_POINT` tras cada llamada a setjmp y `n64_longjmp` al entrar en longjmp. En Android quedan vacias (pendiente). Los estados guardados no cubren las fibras.
+- Mario Party marca ~150 "fps de juego" porque envia 5 tareas graficas por cuadro; la imagen cambia cada 2 retrazos (30 FPS), no va acelerado.
+- Regresion en Windows (NSME, NGEE, NFXE, NKTE) con audio: igual que antes. Android: solo sintaxis arm64.
+- Pendientes: Mario Party 3 y Bomberman Hero (ruido, sin tareas), Chopper Attack (LOOKUP 0), Blast Corps, Chameleon Twist, Battlezone, A Bug's Life, Aidyn.

@@ -24,6 +24,7 @@ set(ENGINE_SOURCES
     src/menu_overlay.cpp
     src/savestate.cpp
     src/guest_sched.cpp
+    src/guest_coro.cpp
     src/mips_interp.cpp
     src/rsp_lle.cpp
     src/gameshark.cpp

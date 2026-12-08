@@ -20,6 +20,7 @@ add_library(n64recomp_port SHARED
     menu_overlay.cpp
     savestate.cpp
     guest_sched.cpp
+    guest_coro.cpp
     mips_interp.cpp
     rsp_lle.cpp
     gameshark.cpp
