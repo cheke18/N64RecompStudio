@@ -580,8 +580,10 @@ extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vr
 // Resultado de LOOKUP_FUNC: la funcion recompilada o, si no la hay para lo que esta en memoria, el interprete.
 // La llamada ocurre justo despues, asi que el destino se pasa por una variable del hilo
 extern "C" recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn) {
+    // Se comprueba siempre: un juego puede cargar un modulo encima de codigo recompilado (Beetle Adventure Racing)
+    // sin dar ninguna otra senal. Con codigo enlazado por TLB (vramShift) la direccion no dice donde esta en RAM
     const bool found = fn && fn != noopFunction() &&
-        (!g_dynamicCode.load(std::memory_order_relaxed) || !n64_function_matches || n64_function_matches(vram));
+        ((n64_vram_shift && !g_dynamicCode.load(std::memory_order_relaxed)) || !n64_function_matches || n64_function_matches(vram));
     const uint32_t at = virtualCode(vram);
     const bool code = !found && looksLikeCode(n64_rdram_base, at);
     n64_log_jalr(vram, found || code);

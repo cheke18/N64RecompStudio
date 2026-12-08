@@ -566,3 +566,10 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Con CIC 6106 el IPL3 deja osCicId = 6104 (no 6106), DMEM relleno de 0xFFFFFFFF e IMEM[0] = 0x17D8. Yoshi's Story lo comprueba todo; con DMEM a cero no carga la descripcion de sus recursos y se queda en ruido.
 - `rcp_hle_init` ya no borra DMEM (la carga de la ROM va antes). main.cpp guarda la primera palabra de IMEM.
 - Como se encontro: pila del hilo con CaptureStackBackTrace + SymFromAddr en el proyecto de prueba (/Zi y /DEBUG en su CMakeLists), y luego los argumentos de cada funcion de la cadena.
+
+## 2026-12-08 (3) — Beetle Adventure Racing arranca (60 FPS): DMA al PIF/RSP y modulos cargados encima de codigo recompilado
+- AndroidExporter.cpp (`classifyStatic`): las rutinas sin nombre que solo tocan los registros de DMA del SI (0xA480) o del SP (0xA404) y llaman a otras ya no quedan vacias (__osSiRawStartDma, __osSpRawStartDma). Vacias, osContInit esperaba para siempre y las tareas graficas llegaban en blanco.
+- mips_interp.cpp (`n64_resolve_lookup`): se comprueba siempre que el codigo de la funcion nativa sigue en memoria, no solo despues de ver codigo dinamico. Beetle carga modulos reubicables sobre la seccion principal sin dar otra senal (sintoma: "LOOKUP sin funcion: 0x00000000").
+- Regresion en Windows (NSME 29.2, NGEE 59.2, NFXE 30.0, NKTE 29.9 FPS, capturas bien): igual que antes. Audio no verificado de oido. Android: solo sintaxis arm64.
+- Brunswick Circuit Pro Bowling (NOWE) tambien avanza ya por sus logos hasta "Press Start".
+- Siguen mal: Blast Corps (imagen del titulo y 0 FPS), Command & Conquer (espera activa en 0xA4600010), Chopper Attack y Bomberman 64 (LOOKUP 0), Chameleon Twist, Battlezone, A Bug's Life, Bomberman 64 The Second Attack, Bomberman Hero, Aidyn ("Manual Crash" del propio juego).

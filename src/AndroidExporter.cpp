@@ -811,12 +811,15 @@ namespace
         auto isViRegister = [](uint32_t insn) { return (insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA440u; };
         // Lo mismo con la lectura suelta del cartucho (__osPiRawReadIo: mira PI_STATUS y lee desde osRomBase, 0x80000308):
         // vacia, __osInitialize_common se queda con basura como velocidad del reloj
-        bool hardware = false, beyondVi = false, calls = false, romBase = false, beyondPi = false;
+        // Y con las DMA al PIF y al RSP (__osSiRawStartDma, __osSpRawStartDma), tambien emuladas: vacias, quien llama a
+        // osContInit espera para siempre la interrupcion del SI y las tareas llegan en blanco (Beetle Adventure Racing)
+        bool hardware = false, beyondVi = false, calls = false, romBase = false, beyondPi = false, beyondDma = false;
         auto note = [&](uint32_t insn) {
             if (!isHardware(insn)) return;
             hardware = true;
             beyondVi = beyondVi || !isViRegister(insn);
             beyondPi = beyondPi || !((insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA460u);
+            beyondDma = beyondDma || !((insn >> 26) == 15u && ((insn & 0xFFFFu) == 0xA480u || (insn & 0xFFFFu) == 0xA404u));
         };
         for (uint32_t i = 0, farthest = 0; i < 0x800u && start + i * 4ull + 8 <= rom.size(); ++i)
         {
@@ -830,7 +833,7 @@ namespace
             if ((op == 2u || (op == 0u && (insn & 63u) == 8u)) && farthest <= i + 1u)
             {
                 note(word(start + (i + 1u) * 4ull));
-                const bool emulated = (!beyondVi && calls) || (!beyondPi && romBase);
+                const bool emulated = (!beyondVi && calls) || (!beyondPi && romBase) || (!beyondDma && calls);
                 return hardware && !emulated ? 2 : 1;
             }
         }
