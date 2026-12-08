@@ -656,7 +656,7 @@ namespace
         }
         replaces = true;
         // osSetTimer: borra los enlaces del OSTimer y guarda la cuenta (a2:a3), la cola y el mensaje
-        if (lines <= 60 && calls >= 1 && std::regex_search(code, m, std::regex(R"(sw \$zero, 0x0\(\$(\w+)\)\n)")))
+        if (lines <= 100 && calls >= 1 && std::regex_search(code, m, std::regex(R"(sw \$zero, 0x0\(\$(\w+)\)\n)")))
         {
             const std::string t = m[1].str();
             auto stores = [&](const std::string& value, const char* field) { return code.find("sw " + value + ", " + field + "($" + t + ")") != std::string::npos; };

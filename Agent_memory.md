@@ -582,3 +582,7 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Mario Party marca ~150 "fps de juego" porque envia 5 tareas graficas por cuadro; la imagen cambia cada 2 retrazos (30 FPS), no va acelerado.
 - Regresion en Windows (NSME, NGEE, NFXE, NKTE) con audio: igual que antes. Android: solo sintaxis arm64.
 - Pendientes: Mario Party 3 y Bomberman Hero (ruido, sin tareas), Chopper Attack (LOOKUP 0), Blast Corps, Chameleon Twist, Battlezone, A Bug's Life, Aidyn.
+
+## 2026-12-08 (5) — Mario Party 3 arranca: osSetTimer de la libultra de GCC
+- AndroidExporter.cpp (`libultraGccHook`): la rutina osSetTimer puede ocupar hasta 100 lineas (antes 60). La de Mario Party 3 (~73) no se enganchaba y su temporizador no saltaba nunca (ruido en pantalla, sin tareas).
+- Verificado en Windows: Mario Party 3 recorre la intro hasta "Press Start". Regresion NSME 29.3, NGEE 58.8, NFXE 29.9, NKTE 30.1 FPS con capturas bien. Bomberman Hero, Chameleon Twist, Battlezone, Chopper Attack y Blast Corps siguen igual.
