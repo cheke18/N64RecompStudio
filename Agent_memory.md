@@ -561,3 +561,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - probar_windows.py: `--limite` (1500 s) para compilar; los "no compila" eran tiempo agotado.
 - Truco: si un juego borra su propia memoria o entra en un bucle absurdo, sospechar proteccion anticopia que mira datos que deja el arranque.
 - Pendiente: logotipos mal dibujados en Cruis'n USA; Yoshi's Story, Cruis'n Exotica, Chameleon Twist, A Bug's Life, Bomberman 64, Mickey/NMKE siguen sin arrancar. Sin probar en Android ni Quest (solo sintaxis arm64).
+
+## 2026-12-08 (2) — Yoshi's Story arranca: lo que deja el IPL3 del 6106
+- Con CIC 6106 el IPL3 deja osCicId = 6104 (no 6106), DMEM relleno de 0xFFFFFFFF e IMEM[0] = 0x17D8. Yoshi's Story lo comprueba todo; con DMEM a cero no carga la descripcion de sus recursos y se queda en ruido.
+- `rcp_hle_init` ya no borra DMEM (la carga de la ROM va antes). main.cpp guarda la primera palabra de IMEM.
+- Como se encontro: pila del hilo con CaptureStackBackTrace + SymFromAddr en el proyecto de prueba (/Zi y /DEBUG en su CMakeLists), y luego los argumentos de cada funcion de la cadena.

@@ -40,6 +40,7 @@ static thread_local uint32_t tl_threadId = 0;
 #include <chrono>
 static auto g_bootTime = std::chrono::steady_clock::now();
 static std::atomic<uint32_t> g_miIntr{ 0 };
+static std::atomic<uint32_t> g_spImemWord{ 0 };  // primera palabra de IMEM, la unica que algun juego lee
 static std::atomic<uint32_t> g_miMask{ 0 };
 static std::atomic<uint32_t> g_spTasks{ 0 };
 
@@ -1498,6 +1499,7 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     if (paddr == 0x04300008u) return g_miIntr.load();
     if (paddr == 0x0430000Cu) return g_miMask.load();
     if (paddr >= 0x04000000u && paddr < 0x04001000u) return rcp_hle_read_dmem(paddr);
+    if (paddr == 0x04001000u) return g_spImemWord;
     if (paddr == 0x04040010u) return 0x0001; // SP_STATUS_HALT (tarea RCP lista)
     if (paddr == 0x04500004u) return aiRemaining();  // AI_LEN
     if (paddr == 0x0450000Cu) {  // AI_STATUS: DMA_ON (bit 25), DMA_BUSY (bit 30), FIFO_FULL (bit 31)
@@ -1533,6 +1535,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     }
     if (paddr == 0x04400010u) { g_miIntr.fetch_and(~0x08u); return; }
     if (paddr >= 0x04000000u && paddr < 0x04001000u) { rcp_hle_write_dmem(paddr, val); return; }
+    if (paddr == 0x04001000u) { g_spImemWord = val; return; }
     static uint32_t s_spMemAddr = 0, s_spDramAddr = 0;
     if (paddr == 0x04040000u) { s_spMemAddr = val & 0x1FFFu; return; }
     if (paddr == 0x04040004u) { s_spDramAddr = val & 0x007FFFFFu; return; }
@@ -1771,7 +1774,8 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         setWord(0x30Cu, 0u);                                   // osResetType: encendido en frio
         setWord(0x318u, 0x00800000u);                          // osMemSize: 8 MiB (con Expansion Pak)
         // El CIC del cartucho (6101..6106): Conker (6105) no arranca su hilo principal si no lo lee en 0x80000310
-        if (cic >= 6101 && cic <= 6106) setWord(0x310u, (uint32_t)cic);
+        // (el IPL3 del 6106 escribe 6104: Yoshi's Story lo comprueba)
+        if (cic >= 6101 && cic <= 6106) setWord(0x310u, cic == 6106 ? 6104u : (uint32_t)cic);
         // El IPL3 del CIC 6105 deja estas marcas. Donkey Kong 64 las comprueba: sin la primera se cuelga al arrancar
         // y sin la segunda deja de liberar memoria y se queda en un bucle a los pocos segundos
         if (cic == 6105) { setWord(0x2FE1C0u, 0xAD170014u); setWord(0x2E8u, 0xC86E2000u); }
@@ -1780,6 +1784,10 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         if (readBE32(buf + 0x458) == 0x3C010260u && readBE32(buf + 0x45C) == 0x3421BCD5u && readBE32(buf + 0x460) == 0x02C10019u) {
             uint32_t key = 0x85u * 0x0260BCD5u + 1u;  // 0x85: semilla del chip
             for (uint32_t at = 0; at < 0x2BCu; at += 4u, key *= 0x0260BCD5u) setWord(at, readBE32(buf + 0x4F0 + at) ^ key);
+            // Esa rutina rellena de unos la memoria del RSP y deja su marca al principio de IMEM (Yoshi's Story mira
+            // las dos cosas: con DMEM a cero se salta la descripcion de sus recursos y se queda en pantalla de ruido)
+            for (uint32_t at = 0; at < 0x1000u; at += 4u) rcp_hle_write_dmem(0x04000000u + at, 0xFFFFFFFFu);
+            g_spImemWord = 0x17D8u;
         }
         // entry.s (que no se ejecuta: se salta directo a bootproc) borra la BSS. Patron estandar de libultra:
         // lui t0,hi; lui t1,lenHi; addiu t0,t0,lo; ori t1,t1,lenLo

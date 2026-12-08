@@ -200,7 +200,7 @@ static void mulMat4(float out[16], const float a[16], const float b[16]) {
 static void updateMvp() { mulMat4(g_mvp, g_projMtx, g_mvStack[g_mvTop]); }
 
 extern "C" void rcp_hle_init(void) {
-    std::fill(g_dmem.begin(), g_dmem.end(), 0);
+    // DMEM no se borra aqui: empieza a cero y la carga de la ROM, que va antes, deja lo que escribiria el IPL3
     std::fill(g_segments.begin(), g_segments.end(), 0);
     setIdentity(g_projMtx); setIdentity(g_mvStack[0]); g_mvTop = 0; updateMvp();
 }
