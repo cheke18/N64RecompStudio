@@ -825,6 +825,41 @@ namespace
         if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); }
     }
 
+    // Cambio de tarea propio (Chopper Attack): una rutina guarda $sp en una estructura, lo carga de otra y salta con un
+    // registro que no es $ra a la direccion guardada en la pila nueva. `switches` hacen ese salto; `savers` guardan su
+    // contexto y llaman a una de ellas
+    struct StackSwitches { std::set<std::string> switches, savers; };
+
+    StackSwitches findStackSwitches(const std::filesystem::path& dir)
+    {
+        StackSwitches result;
+        std::map<std::string, std::string> candidates;
+        std::error_code ec;
+        const std::regex store(R"(sw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"), load(R"(lw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"),
+            jump(R"(: jr\s+\$(?!ra)\w+)");
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string start = "RECOMP_FUNC void ";
+            for (size_t at = code.find(start); at != std::string::npos;)
+            {
+                const size_t next = code.find(start, at + start.size());
+                const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
+                at = next;
+                if (body.find("sw          $sp, ") == std::string::npos || !std::regex_search(body, store)) continue;
+                const std::string name = body.substr(start.size(), body.find('(') - start.size());
+                if (std::regex_search(body, load) && std::regex_search(body, jump)) result.switches.insert(name);
+                else candidates[name] = body;
+            }
+        }
+        for (const auto& candidate : candidates)
+            for (const auto& name : result.switches)
+                if (candidate.second.find(" " + name + "(rdram, ctx);") != std::string::npos) result.savers.insert(candidate.first);
+        return result;
+    }
+
     // `static_N_XXXXXXXX`: destino de un `jal` sin funcion propia en el mapa de simbolos. Se recorre su codigo
     // alcanzable: 1 = codigo corriente del juego (se puede interpretar), 2 = rutina de hardware (coprocesador del
     // sistema, cache, registros de perifericos o del nucleo; se deja vacia), 0 = no parece una funcion
@@ -1599,6 +1634,10 @@ std::map<std::string, std::string> guards;
 }
 std::map<std::string, int> setjmps, longjmps;
 findGuestSetjmp(recompOutputDir, setjmps, longjmps);
+const StackSwitches stack = findStackSwitches(recompOutputDir);
+for (const auto& found : stack.switches) logs.push_back("Cambio de tarea del juego: " + found);
+const std::regex stackStore(R"(// 0x[0-9A-F]+: sw\s+\$sp, \S+\(\$(?!sp)\w+\))"), stackLoad(R"(// 0x[0-9A-F]+: lw\s+\$sp, \S+\(\$(?!sp)\w+\))"),
+    stackJump(R"(// 0x[0-9A-F]+: jr\s+\$(?!ra)\w+)");
 for (const auto& found : setjmps) logs.push_back("setjmp del juego: " + found.first);
 for (const auto& found : longjmps) logs.push_back("longjmp del juego: " + found.first);
 size_t sourceCount = 0, sourceIndex = 0;
@@ -1635,6 +1674,8 @@ return false;
                 std::string lineC;
                 std::vector<std::string> patchedLines;
                 std::set<std::string> jumpVariables;
+                bool inSwitch = false, inSaver = false, switchJump = false;
+                std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
                 while (std::getline(inC, lineC))
                 {
                                         size_t fnTag = lineC.find("void func_");
@@ -1648,6 +1689,38 @@ return false;
                         const auto jump = longjmps.find(name);
                         if (jump != longjmps.end())
                             lineC += " if (n64_longjmp(rdram, ctx, " + name + ", " + std::to_string(jump->second) + "u)) return;";
+                        inSwitch = stack.switches.count(name) != 0;
+                        inSaver = inSwitch || stack.savers.count(name) != 0;
+                        switchJump = false;
+                        switchHook.clear();
+                        if (inSaver) lineC += " n64_switch_enter(ctx);";
+                    }
+                    if (!stack.switches.empty())
+                    {
+                        if (setjmps.empty() && lineC.rfind("#include \"funcs.h\"", 0) == 0) lineC += "\n#include \"n64_coro.h\"";
+                        const size_t text = lineC.find_first_not_of(" \t");
+                        const bool comment = text != std::string::npos && lineC.compare(text, 2, "//") == 0;
+                        if (inSaver && comment)
+                        {
+                            if (std::regex_search(lineC, stackStore)) switchHook = " n64_switch_save(ctx);";
+                            else if (std::regex_search(lineC, stackLoad)) switchHook = " n64_switch_load(ctx);";
+                            else if (inSwitch && std::regex_search(lineC, stackJump)) switchJump = true;
+                        }
+                        else if (inSaver && text != std::string::npos)
+                        {
+                            afterLine.swap(switchHook);
+                            const size_t call = switchJump ? lineC.find("LOOKUP_FUNC(ctx->r") : std::string::npos;
+                            const size_t paren = call == std::string::npos ? std::string::npos : lineC.find(")(rdram, ctx);", call);
+                            if (paren != std::string::npos)
+                            {
+                                lineC = lineC.substr(0, call) + "n64_switch_leave(rdram, ctx, (uint32_t)" + lineC.substr(call + 12, paren - call - 12) + ");";
+                                switchJump = false;
+                            }
+                            // Llamar a un cambio despues de guardar el contexto no vuelve aqui: se vuelve a quien llamo
+                            for (const auto& name : stack.switches)
+                                if (lineC.compare(text, name.size(), name) == 0 && lineC.compare(text + name.size(), 13, "(rdram, ctx);") == 0)
+                                    lineC += " return;";
+                        }
                     }
                     if (!setjmps.empty())
                     {
@@ -1712,6 +1785,7 @@ return false;
                         }
                     }
                     patchedLines.push_back(std::move(lineC));
+                    if (!afterLine.empty()) { patchedLines.push_back(std::move(afterLine)); afterLine.clear(); }
                 }
                 inC.close();
                 std::ofstream outC(targetPath, std::ios::trunc);

@@ -15,6 +15,12 @@ extern "C" {
 jmp_buf* n64_setjmp_mark(uint8_t* rdram, recomp_context* ctx, uint32_t raOffset);
 // Al entrar en longjmp. 1 = hecho aqui (no seguir); 0 = ejecutar la rutina del juego
 int n64_longjmp(uint8_t* rdram, recomp_context* ctx, recomp_func_t* self, uint32_t raOffset);
+// Cambio de tarea propio de un juego (guarda todo, cambia $sp y salta a la direccion guardada en la pila nueva):
+// al entrar en la rutina, tras `sw $sp`, tras `lw $sp` y en lugar de su salto final
+void n64_switch_enter(recomp_context* ctx);
+void n64_switch_save(recomp_context* ctx);
+void n64_switch_load(recomp_context* ctx);
+void n64_switch_leave(uint8_t* rdram, recomp_context* ctx, uint32_t target);
 
 #ifdef __cplusplus
 }

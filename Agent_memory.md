@@ -586,3 +586,10 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 ## 2026-12-08 (5) — Mario Party 3 arranca: osSetTimer de la libultra de GCC
 - AndroidExporter.cpp (`libultraGccHook`): la rutina osSetTimer puede ocupar hasta 100 lineas (antes 60). La de Mario Party 3 (~73) no se enganchaba y su temporizador no saltaba nunca (ruido en pantalla, sin tareas).
 - Verificado en Windows: Mario Party 3 recorre la intro hasta "Press Start". Regresion NSME 29.3, NGEE 58.8, NFXE 29.9, NKTE 30.1 FPS con capturas bien. Bomberman Hero, Chameleon Twist, Battlezone, Chopper Attack y Blast Corps siguen igual.
+
+## 2026-12-08 (6) — Chopper Attack arranca (30 FPS): cambio de tarea propio y mensaje del evento SI
+- Cambio de tarea del juego (guarda todos los registros, cambia $sp y salta con $t9): el exportador lo reconoce (`findStackSwitches`: `sw $sp` + `lw $sp` + `jr` a otro registro, y quien guarda y lo llama) y engancha `n64_switch_enter/save/load/leave` (guest_coro.cpp, una fibra por tarea identificada por su $sp). En Android queda sin soporte.
+- main.cpp (`n64_os_cont_start_read_data`): el aviso de fin de lectura entrega el mensaje registrado con osSetEventMesg(SI) cuando la cola es la misma (antes 0). Chopper Attack comparte esa cola con los retrazos y distingue por el mensaje; con 0 nunca atendia el Controller Pak y se quedaba esperando. Sirve para cualquier juego que haga lo mismo.
+- Regresion en Windows: NSME 30.1, NGEE 58.8, NFXE 30.0, NKTE 30.0 FPS, audio como siempre. Command & Conquer y Bomberman 64 bien. Android: solo sintaxis arm64.
+- Nota: scripts/probar_windows.py con --ids necesita ademas `--desde A --hasta Z` (por defecto solo mira A-B).
+- Cruis'n USA corre pero sigue con texturas rotas en los logotipos y trozos negros en la carretera.

@@ -479,15 +479,18 @@ extern "C" void n64_os_cont_init(uint8_t* rdram, recomp_context* ctx) {
     ctx->r2 = 0;
 }
 
-static bool scheduleSiMessage(uint32_t mq);
+static bool scheduleSiMessage(uint32_t mq, uint32_t message);
+static uint32_t siEventMessage(uint32_t mq);
 
 extern "C" void n64_os_cont_start_read_data(uint8_t* rdram, recomp_context* ctx) {
     // La lectura tarda: Cruis'n USA marca "lectura en curso" antes de pedirla y su hilo principal espera a verla puesta
     // y luego quitada. Avisando al instante nunca la veia y se quedaba en la pantalla de copyright
-    if (!scheduleSiMessage((uint32_t)ctx->r4)) {
+    // El aviso es el del evento SI: Chopper Attack lee en la misma cola los retrazos y distingue por el mensaje registrado
+    const uint32_t message = siEventMessage((uint32_t)ctx->r4);
+    if (!scheduleSiMessage((uint32_t)ctx->r4, message)) {
         recomp_context msg{};
         msg.r4 = ctx->r4;
-        msg.r5 = 0;
+        msg.r5 = (gpr)(int32_t)message;
         n64_os_send_mesg(rdram, &msg);
     }
     ctx->r2 = 0;
@@ -1143,12 +1146,17 @@ static void scheduleAiInterrupt(uint32_t bytes, uint32_t rate) {
 }
 
 // Fin de la lectura de mandos (osContStartReadData) en la cola `mq`, unos 2-4 ms despues. false: avisar ya
-static bool scheduleSiMessage(uint32_t mq) {
+static uint32_t siEventMessage(uint32_t mq) {
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    return g_osEvents[OS_EVENT_SI].mq == mq ? g_osEvents[OS_EVENT_SI].msg : 0u;
+}
+
+static bool scheduleSiMessage(uint32_t mq, uint32_t message) {
     if (!gsched::active() || !g_nativeEvents.load() || !mq) return false;
     {
         std::lock_guard<std::mutex> lk(g_timerMutex);
         if (g_timers.size() >= 64) return false;
-        g_timers.push_back({ 0, mq, 0, 0, g_gameTimeNs + 3000000ull, 0 });
+        g_timers.push_back({ 0, mq, message, 0, g_gameTimeNs + 3000000ull, 0 });
     }
     g_timerCv.notify_all();
     return true;
