@@ -219,7 +219,9 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
 
     recomp_context tctx{};
     tctx.r4 = (int32_t)arg;
-    tctx.r29 = (sp >= 0x80000400u && sp < 0x80800000u) ? (int64_t)(int32_t)sp : 0xFFFFFFFF807EF000ULL;
+    // Como libultra (context.sp = sp - 16): la funcion de entrada guarda su argumento por encima de su marco, y sin
+    // ese hueco pisaba lo que hubiera tras la pila (Cruis'n World: el tipo de los avisos de retrazo de su planificador)
+    tctx.r29 = (sp >= 0x80000410u && sp < 0x80800000u) ? (int64_t)(int32_t)(sp - 16u) : 0xFFFFFFFF807EF000ULL;
     tctx.f_odd = &tctx.f0.u32h;  // FR=0: $f(n) impar = mitad alta de $f(n-1)
     tctx.status_reg = 0x0000FF01u;  // SR de un hilo de libultra: interrupciones habilitadas (algunos juegos lo comprueban)
 
@@ -476,11 +478,17 @@ extern "C" void n64_os_cont_init(uint8_t* rdram, recomp_context* ctx) {
     ctx->r2 = 0;
 }
 
+static bool scheduleSiMessage(uint32_t mq);
+
 extern "C" void n64_os_cont_start_read_data(uint8_t* rdram, recomp_context* ctx) {
-    recomp_context msg{};
-    msg.r4 = ctx->r4;  // la lectura es inmediata: avisar ya en la cola SI
-    msg.r5 = 0;
-    n64_os_send_mesg(rdram, &msg);
+    // La lectura tarda: Cruis'n USA marca "lectura en curso" antes de pedirla y su hilo principal espera a verla puesta
+    // y luego quitada. Avisando al instante nunca la veia y se quedaba en la pantalla de copyright
+    if (!scheduleSiMessage((uint32_t)ctx->r4)) {
+        recomp_context msg{};
+        msg.r4 = ctx->r4;
+        msg.r5 = 0;
+        n64_os_send_mesg(rdram, &msg);
+    }
     ctx->r2 = 0;
 }
 
@@ -1088,7 +1096,10 @@ extern "C" void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx) {  // (OST
     const uint32_t timer = (uint32_t)ctx->r4;
     if (timer < 0x80000400u || timer >= 0x807FFFE0u) { ctx->r2 = -1; return; }
     auto arg = [&](uint32_t at) { return (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + at)); };
-    const uint64_t countdown = ((uint64_t)(uint32_t)ctx->r6 << 32) | (uint32_t)ctx->r7;
+    uint64_t countdown = ((uint64_t)(uint32_t)ctx->r6 << 32) | (uint32_t)ctx->r7;
+    // Una cuenta "negativa" es un calculo del juego que en la consola no se da: Cruis'n USA resta a su periodo lo que
+    // tardo en llegar la lectura del mando, y tras un tiron del PC no volvia a leerlo nunca. Se dispara enseguida
+    if ((int64_t)countdown < 0) countdown = 46875u;
     const uint64_t interval = ((uint64_t)arg(0x10) << 32) | arg(0x14);
     const uint32_t mq = arg(0x18), msg = arg(0x1C);
     {
@@ -1125,6 +1136,18 @@ static void scheduleAiInterrupt(uint32_t bytes, uint32_t rate) {
         if (g_timers.size() < 64) g_timers.push_back({ 0, event.mq, event.msg, 0, starts, 0 });
     }
     g_timerCv.notify_all();
+}
+
+// Fin de la lectura de mandos (osContStartReadData) en la cola `mq`, unos 2-4 ms despues. false: avisar ya
+static bool scheduleSiMessage(uint32_t mq) {
+    if (!gsched::active() || !g_nativeEvents.load() || !mq) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_timerMutex);
+        if (g_timers.size() >= 64) return false;
+        g_timers.push_back({ 0, mq, 0, 0, g_gameTimeNs + 3000000ull, 0 });
+    }
+    g_timerCv.notify_all();
+    return true;
 }
 
 // El RDP tarda: el aviso de dibujo terminado no puede llegar antes de que siga el hilo que envio la tarea. Top Gear
@@ -1752,6 +1775,12 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         // El IPL3 del CIC 6105 deja estas marcas. Donkey Kong 64 las comprueba: sin la primera se cuelga al arrancar
         // y sin la segunda deja de liberar memoria y se queda en un bucle a los pocos segundos
         if (cic == 6105) { setWord(0x2FE1C0u, 0xAD170014u); setWord(0x2E8u, 0xC86E2000u); }
+        // El IPL3 del 6106 (F-Zero X, Yoshi's Story, Cruis'n World) descifra su ultima rutina al principio de la RAM y la
+        // deja ahi. Cruis'n World mira su ultima palabra (0x800002B8) y, si no esta, se borra a si mismo
+        if (readBE32(buf + 0x458) == 0x3C010260u && readBE32(buf + 0x45C) == 0x3421BCD5u && readBE32(buf + 0x460) == 0x02C10019u) {
+            uint32_t key = 0x85u * 0x0260BCD5u + 1u;  // 0x85: semilla del chip
+            for (uint32_t at = 0; at < 0x2BCu; at += 4u, key *= 0x0260BCD5u) setWord(at, readBE32(buf + 0x4F0 + at) ^ key);
+        }
         // entry.s (que no se ejecuta: se salta directo a bootproc) borra la BSS. Patron estandar de libultra:
         // lui t0,hi; lui t1,lenHi; addiu t0,t0,lo; ori t1,t1,lenLo
         const uint32_t e0 = readBE32(buf + 0x1000), e1 = readBE32(buf + 0x1004), e2 = readBE32(buf + 0x1008), e3 = readBE32(buf + 0x100C);

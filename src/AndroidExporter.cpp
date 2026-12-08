@@ -350,6 +350,62 @@ namespace
         return fixed;
     }
 
+    // Varios bloques de codigo pueden cargarse en la misma direccion y el analisis ver solo uno (Cruis'n USA carga en
+    // 0x80025C80 bloques distintos): cada funcion de una seccion aparte comprueba al entrar que en memoria esta su
+    // codigo y, si no, el interprete ejecuta lo que haya. Devuelve la comprobacion que se anade a cada funcion.
+    // Las muestras son un subconjunto de las de readSignatures: asi n64_function_matches nunca dice lo contrario
+    // `loadAddress`: donde IPL3 deja el codigo principal; si este se enlazo mas arriba (vramShift) no se comprueba nada
+    std::map<std::string, std::string> overlayGuards(const std::filesystem::path& symbols, const std::vector<uint8_t>& rom,
+                                                     uint32_t loadAddress)
+    {
+        std::map<std::string, std::string> out;
+        std::ifstream in(symbols);
+        std::string line;
+        uint32_t index = 0, sectionRom = 0, sectionVram = 0, mainVram = 0;
+        const std::regex function(R"(name = \"(func_\w+)\", vram = 0x([0-9a-fA-F]+), size = 0x([0-9a-fA-F]+))");
+        const std::regex relocatable(R"(_r\d+$)");
+        while (std::getline(in, line))
+        {
+            if (line.rfind("[[section]]", 0) == 0) { ++index; continue; }
+            if (line.rfind("rom = ", 0) == 0) sectionRom = static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 16));
+            else if (line.rfind("vram = ", 0) == 0)
+            {
+                sectionVram = static_cast<uint32_t>(std::strtoul(line.c_str() + 7, nullptr, 16));
+                if (index == 1) mainVram = sectionVram;
+                if (index == 1 && mainVram >= loadAddress + 0x100000u && mainVram - loadAddress < 0x00800000u &&
+                    (mainVram - loadAddress) % 0x10000u == 0) break;
+            }
+            std::smatch m;
+            if (index < 2 || !std::regex_search(line, m, function) || std::regex_search(m[1].str(), relocatable)) continue;
+            const uint32_t vram = static_cast<uint32_t>(std::stoul(m[2].str(), nullptr, 16));
+            const uint32_t words = static_cast<uint32_t>(std::stoul(m[3].str(), nullptr, 16)) / 4u;
+            const size_t start = static_cast<size_t>(sectionRom) + (vram - sectionVram);
+            // Solo KSEG0 sin desfase: el codigo con TLB (0x7Fxxxxxx, 0x0Fxxxxxx) no se puede leer por su direccion
+            if (vram < 0x80000400u || vram >= 0x80800000u || mainVram < 0x80000000u || !words || start + words * 4ull > rom.size()) continue;
+            const uint32_t samples = (std::min)(words, 64u);
+            std::string condition;
+            uint32_t previous = 0xFFFFFFFFu;
+            for (uint32_t k = 0; k < 8u; ++k)
+            {
+                const uint32_t pick = (samples - 1u) * k / 7u;
+                const uint32_t at = static_cast<uint32_t>(static_cast<uint64_t>(words) * pick / samples);
+                if (at == previous) continue;
+                previous = at;
+                const size_t from = start + at * 4ull;
+                const uint32_t w = (static_cast<uint32_t>(rom[from]) << 24) | (static_cast<uint32_t>(rom[from + 1]) << 16) |
+                                   (static_cast<uint32_t>(rom[from + 2]) << 8) | static_cast<uint32_t>(rom[from + 3]);
+                char one[80];
+                std::snprintf(one, sizeof(one), "%s*(const uint32_t*)(rdram + 0x%Xu) != 0x%08Xu",
+                              condition.empty() ? "" : " || ", (vram & 0x007FFFFFu) + at * 4u, w);
+                condition += one;
+            }
+            char call[96];
+            std::snprintf(call, sizeof(call), ") { n64_interp_call(rdram, ctx, 0x%08Xu); return; }", vram);
+            out[m[1].str()] = " if (" + condition + call;
+        }
+        return out;
+    }
+
     // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
     const char* hardwareHookFor(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom,
                                 const std::set<std::string>& libultra)
@@ -750,16 +806,33 @@ namespace
             if (op == 2u || op == 3u || op == 17u) return false;
             return rs == 26u || rs == 27u || rt == 26u || rt == 27u || (op == 0u && (rd == 26u || rd == 27u));  // $k0, $k1
         };
-        bool hardware = false;
+        // Una rutina que solo toca los registros del VI (emulados) y llama a otras no es de bajo nivel: __osViInit deja
+        // en 1 la cuenta de retrazos y, vacia, Wave Race 64 no recibia ni un VBlank
+        auto isViRegister = [](uint32_t insn) { return (insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA440u; };
+        // Lo mismo con la lectura suelta del cartucho (__osPiRawReadIo: mira PI_STATUS y lee desde osRomBase, 0x80000308):
+        // vacia, __osInitialize_common se queda con basura como velocidad del reloj
+        bool hardware = false, beyondVi = false, calls = false, romBase = false, beyondPi = false;
+        auto note = [&](uint32_t insn) {
+            if (!isHardware(insn)) return;
+            hardware = true;
+            beyondVi = beyondVi || !isViRegister(insn);
+            beyondPi = beyondPi || !((insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA460u);
+        };
         for (uint32_t i = 0, farthest = 0; i < 0x800u && start + i * 4ull + 8 <= rom.size(); ++i)
         {
             const uint32_t insn = word(start + i * 4ull), op = insn >> 26, rs = (insn >> 21) & 31u;
-            hardware = hardware || isHardware(insn);
+            note(insn);
+            calls = calls || op == 3u;
+            romBase = romBase || (op == 35u && (insn & 0xFFFFu) == 0x0308u);  // lw ?, osRomBase
             const bool branch = op == 1u || (op >= 4u && op <= 7u) || (op >= 20u && op <= 23u) || (op == 17u && rs == 8u);
             const int32_t offset = static_cast<int16_t>(insn & 0xFFFFu);
             if (branch && offset > 0) farthest = (std::max)(farthest, i + 1u + static_cast<uint32_t>(offset));
             if ((op == 2u || (op == 0u && (insn & 63u) == 8u)) && farthest <= i + 1u)
-                return hardware || isHardware(word(start + (i + 1u) * 4ull)) ? 2 : 1;
+            {
+                note(word(start + (i + 1u) * 4ull));
+                const bool emulated = (!beyondVi && calls) || (!beyondPi && romBase);
+                return hardware && !emulated ? 2 : 1;
+            }
         }
         return 0;
     }
@@ -1474,6 +1547,14 @@ logs.push_back("ERROR: No se pudo crear el directorio recomp: " + recompDir.stri
 return false;
 }
 if (!next("Adaptando el código C recompilado", 0.15f, 0.7f)) return false;
+std::map<std::string, std::string> guards;
+{
+    std::filesystem::path image = std::filesystem::path(recompOutputDir) / "recomp_rom.z64";
+    if (!std::filesystem::exists(image, ec)) image = std::filesystem::path(recompOutputDir) / "normalized.z64";
+    std::ifstream in(image, std::ios::binary);
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    guards = overlayGuards(std::filesystem::path(recompOutputDir) / "symbols.toml", bytes, header.loadAddress);
+}
 size_t sourceCount = 0, sourceIndex = 0;
 for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec)) sourceCount += entry.path().extension() == ".c";
 for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec))
@@ -1515,6 +1596,8 @@ return false;
                     {
                         std::string hexAddr = lineC.substr(fnTag + 10, 8);
                         lineC += " n64_trace_func(0x" + hexAddr + "u);";
+                        const auto guard = guards.find(lineC.substr(fnTag + 5, lineC.find('(', fnTag) - fnTag - 5));
+                        if (guard != guards.end()) lineC += guard->second;
                     }
                     // Una carga hacia $zero (solo para tocar la memoria) se genera como `0 = ...`, que no compila
                     const size_t first = lineC.find_first_not_of(" 	");

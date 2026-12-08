@@ -91,7 +91,7 @@ def build(rom, gid, name):
     started = time.time()
     try:
         code, text = run([CLI, "--rom", rom, "--plantilla", TEMPLATE, "--recomp", os.path.join(base, "rec"),
-                          "--proyecto", os.path.join(base, "prj"), "--destino", "windows", "--exe", out], 360)
+                          "--proyecto", os.path.join(base, "prj"), "--destino", "windows", "--exe", out], ARGS.limite)
         result = re.search(r"^RESULTADO (.*)$", text, re.M)
         fields = dict(re.findall(r"(\w+)=(\S+)", result.group(1))) if result else {}
         title = re.search(r"^JUEGO .*titulo=(.*)$", text, re.M)
@@ -212,6 +212,8 @@ def main():
     parser.add_argument("--hasta", default="B", help="inicial del nombre del archivo (incluida)")
     parser.add_argument("--solo", default="", help="solo las ROMs cuyo nombre contenga este texto")
     parser.add_argument("--segundos", type=int, default=22)
+    # Zelda OoT, Command & Conquer o los de Ken Griffey tardan mas de 6 min en compilar: no son fallos
+    parser.add_argument("--limite", type=int, default=1500, help="segundos como mucho para recompilar y compilar")
     parser.add_argument("--ids", default="", help="solo estos identificadores de juego, separados por comas")
     parser.add_argument("--rehacer", action="store_true")
     parser.add_argument("--plantilla", default="", help="carpeta de plantilla alternativa (instantanea)")

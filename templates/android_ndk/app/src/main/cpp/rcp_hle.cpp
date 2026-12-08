@@ -248,7 +248,9 @@ extern "C" uint32_t rcp_hle_wait_frame(uint32_t lastSeq, uint32_t timeoutMs) {
 
 static uint32_t resolveAddr(uint32_t addr) {
     if (addr == 0) return 0;
-    if (addr >= 0x80000000u && !(addr >= 0xC0000000u)) return addr & 0x007FFFFFu;
+    // El RSP toma el segmento de los bits 24-27 aunque el bit 31 este puesto: Shadows of the Empire usa 0x84xxxxxx con
+    // bases "negativas" en el segmento 4. Solo 0x80xxxxxx / 0xA0xxxxxx (segmento 0) son direcciones directas
+    if (addr >= 0x80000000u && addr < 0xC0000000u && !(addr & 0x0F000000u)) return addr & 0x007FFFFFu;
     return (g_segments[(addr >> 24) & 0x0Fu] + (addr & 0x00FFFFFFu)) & 0x007FFFFFu;
 }
 
@@ -793,6 +795,12 @@ static DrawState rdpState() {
     if (combinerUses(g_cc0, g_cc1, cycles, 3u, 10u)) st.prim = g_primColor;
     if (combinerUses(g_cc0, g_cc1, cycles, 5u, 12u)) st.env = g_envColor;
     st.blend = (g_otherL & 0x4000u) != 0;                                        // FORCE_BL (superficies translucidas)
+    if (st.blend) {
+        // Mezcla "entrada x 0 + memoria x 1": el color no cambia (como mucho la profundidad). Shadows of the Empire
+        // pasa asi un rectangulo por encima de cada linea de texto y salian barras blancas
+        const uint32_t k = st.cycle == 1 ? 0u : 2u;  // manda el ultimo ciclo: bits 24/20/16 (2o) o 26/22/18 (1 ciclo)
+        if (((g_otherL >> (24u + k)) & 3u) == 3u && ((g_otherL >> (20u + k)) & 3u) == 1u && ((g_otherL >> (16u + k)) & 3u) == 2u) st.blend = 2;
+    }
     st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || (g_otherL & 3u) == 1u);  // CVG_X_ALPHA o comparacion de alfa
     // Niebla del mezclador (primer ciclo): P = color de niebla, factor = alfa del vertice o de la propia niebla
     const uint32_t p = (g_otherL >> 30) & 3u, a = (g_otherL >> 26) & 3u;
@@ -1028,6 +1036,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     PerfScope perfSubmit(g_perfSubmitNs); ++g_perfTasks;
     const Ucode ucode = detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
     bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
+    // Fast3D preliminar de Wave Race 64 y Shadows of the Empire: G_VTX lleva (n << 9 | 16n - 1) y los indices van x5.
+    // Se reconoce por esa longitud: en el Fast3D normal es multiplo de 16
+    bool beta = false;
     setIdentity(g_projMtx); setIdentity(g_mvStack[0]); g_mvTop = 0; updateMvp();
     // Los colores primitivo y de entorno son registros del RDP: se conservan entre tareas (Quake II pone el de entorno a negro
     // una sola vez al arrancar; devolverlo a blanco en cada tarea dejaba a sus enemigos como siluetas blancas)
@@ -1098,9 +1109,23 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBCu && (w0&0xFFu)==6) { uint32_t s=((w0>>8)&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0x01u) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)((w0>>16)&0xFFu), false);
             else if (op == 0xBDu) { if (g_mvTop > 0) { g_mvTop--; updateMvp(); } }
-            else if (op == 0x04u && !ex) loadVertices(rdram, resolveAddr(w1), (w0>>16)&0x0Fu, ((w0>>20)&0x0Fu)+1u);
+            else if (op == 0x04u && !ex) {
+                const uint32_t count = (w0>>9)&0x7Fu;
+                if (count && (w0 & 0x1FFu) == count * 16u - 1u) beta = true;
+                if (beta) loadVertices(rdram, resolveAddr(w1), ((w0>>16)&0xFFu)/5u, count);
+                else loadVertices(rdram, resolveAddr(w1), (w0>>16)&0x0Fu, ((w0>>20)&0x0Fu)+1u);
+            }
             else if (op == 0x04u) loadVertices(rdram, resolveAddr(w1), ((w0>>16)&0xFFu)/2u, (w0>>10)&0x3Fu);
-            else if (op == 0xBFu) { const int d = ex ? 2 : 10; pushTri(frame, ((w1>>16)&0xFFu)/d, ((w1>>8)&0xFFu)/d, (w1&0xFFu)/d); }
+            else if (op == 0xBFu) { const int d = ex ? 2 : beta ? 5 : 10; pushTri(frame, ((w1>>16)&0xFFu)/d, ((w1>>8)&0xFFu)/d, (w1&0xFFu)/d); }
+            else if (op == 0xB5u && !ex) {  // G_QUAD
+                const int d = beta ? 5 : 10;
+                const int a = (int)(w1>>24)/d, b = (int)((w1>>16)&0xFFu)/d, c = (int)((w1>>8)&0xFFu)/d, e = (int)(w1&0xFFu)/d;
+                pushTri(frame, a, b, c); pushTri(frame, a, c, e);
+            }
+            else if (op == 0xB1u && beta) {  // G_TRI2 preliminar
+                pushTri(frame, ((w0>>16)&0xFFu)/5, ((w0>>8)&0xFFu)/5, (w0&0xFFu)/5);
+                pushTri(frame, ((w1>>16)&0xFFu)/5, ((w1>>8)&0xFFu)/5, (w1&0xFFu)/5);
+            }
             else if (op == 0xB1u && ex) {  // G_TRI2
                 pushTri(frame, ((w0>>16)&0xFFu)/2, ((w0>>8)&0xFFu)/2, (w0&0xFFu)/2);
                 pushTri(frame, ((w1>>16)&0xFFu)/2, ((w1>>8)&0xFFu)/2, (w1&0xFFu)/2);
@@ -1482,7 +1507,10 @@ void main(){
         if (!prev || s.depthWrite != prev->depthWrite) glDepthMask(s.depthWrite ? GL_TRUE : GL_FALSE);
         if (!prev || s.decal != prev->decal) { if (s.decal) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL); }
         if (!prev || s.cull != prev->cull) { if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE); }
-        if (!prev || s.blend != prev->blend) { if (s.blend) glEnable(GL_BLEND); else glDisable(GL_BLEND); }
+        if (!prev || s.blend != prev->blend) {
+            if (s.blend) { glEnable(GL_BLEND); glBlendFunc(s.blend == 2 ? GL_ZERO : GL_SRC_ALPHA, s.blend == 2 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA); }
+            else glDisable(GL_BLEND);
+        }
         if (!prev || s.cc0 != prev->cc0 || s.cc1 != prev->cc1) {
             glUniform4i(uCc, (s.cc0>>20)&15, (s.cc1>>28)&15, (s.cc0>>15)&31, (s.cc1>>15)&7);
             glUniform4i(uAc, (s.cc0>>12)&7, (s.cc1>>12)&7, (s.cc0>>9)&7, (s.cc1>>9)&7);

@@ -549,3 +549,15 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - En modo de dos ciclos el RDP cambia de sitio TEXEL0 y TEXEL1 en el segundo. El sombreador no lo hacia: las letras de Top Gear Rally (alfa = TEXEL1 del 2o ciclo = la tesela de las letras) salian como barras amarillas. `combinerUsesTexel1` cuenta tambien el TEXEL0 del segundo ciclo para cargar la segunda tesela.
 - Regresion en Windows con 42 juegos: sin retrocesos. Sin probar en Android ni Quest (solo sintaxis arm64): el sombreador es el mismo codigo, pero conviene mirarlo en la tablet.
 - Visto: Top Gear Rally dice "Controller Pak not found" aunque el puerto informa de que hay accesorio (sin mirar).
+
+## 2026-12-08 — Arranque: pila de los hilos, datos del IPL3 6106, bloques de codigo en la misma direccion y tiempos del mando
+- Objetivo del usuario: dejar todos los juegos funcionando en Windows antes de volver a Android. Aviso: las cifras "con imagen" de los lotes anteriores engañaban (ruido o negro contaba como imagen); muchos juegos nunca arrancaron.
+- main.cpp: los hilos del juego empiezan con sp-16, como libultra. Sin el hueco, la funcion de entrada pisaba lo que hubiera tras la pila (Cruis'n World: el tipo de los avisos de su planificador).
+- main.cpp: con CIC 6106 se deja en RDRAM 0..0x2BB la rutina que el IPL3 descifra ahi (semilla 0x85, multiplicador 0x260BCD5). Cruis'n World se borraba a si mismo sin ella. F-Zero X pasa de no arrancar a 60 FPS.
+- main.cpp: la respuesta de osContStartReadData llega 2-4 ms despues (Cruis'n USA espera a ver la lectura "en curso") y una cuenta negativa de osSetTimer se dispara enseguida (tras un tiron, Cruis'n USA no volvia a leer el mando).
+- AndroidExporter.cpp (`overlayGuards`): cada funcion de una seccion aparte comprueba al entrar que su codigo esta en memoria; si no, lo interpreta. Cruis'n USA cargaba otro bloque en 0x80025C80.
+- AndroidExporter.cpp (`classifyStatic`): rutinas que solo tocan VI pero llaman a otras (__osViInit) y la lectura cruda del PI ya no quedan vacias (Wave Race 64 arranca, aun en negro).
+- rcp_hle.cpp: microcodigo F3DBETA (Shadows of the Empire), segmento = bits 24-27 aun con el bit 31, y mezcla IN*0+MEM*1.
+- probar_windows.py: `--limite` (1500 s) para compilar; los "no compila" eran tiempo agotado.
+- Truco: si un juego borra su propia memoria o entra en un bucle absurdo, sospechar proteccion anticopia que mira datos que deja el arranque.
+- Pendiente: logotipos mal dibujados en Cruis'n USA; Yoshi's Story, Cruis'n Exotica, Chameleon Twist, A Bug's Life, Bomberman 64, Mickey/NMKE siguen sin arrancar. Sin probar en Android ni Quest (solo sintaxis arm64).
