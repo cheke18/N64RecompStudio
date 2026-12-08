@@ -544,3 +544,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - El retardo del aviso DP atascaba a Resident Evil 2 tras su primera pantalla (5 de 6 veces): con microcodigo emulado el aviso vuelve a ir al momento (5 de 5 bien). Si un juego se atasca de forma intermitente, probar antes sin el retardo (`scheduleDpInterrupt`).
 - Regresion en Windows con 42 juegos: sin retrocesos aparte del anterior, ya corregido. Sin probar en Android ni Quest.
 - Pendientes vistos: Off Road Challenge, NBA Showtime y Rugrats in Paris corren a 60 pero solo mandan borrados negros (esperan algo en su logica, no es del dibujo); Top Gear Rally pinta su texto como barras amarillas (ya antes de hoy); Vigilante 8 tiene manchas en el menu; Mario Party 1-3, Gauntlet Legends, Rally Challenge 2000, WWF No Mercy, WCW Mayhem y Mortal Kombat Trilogy siguen sin avanzar.
+
+## 2026-12-07 — Texeles intercambiados en el segundo ciclo del combinador (Top Gear Rally)
+- En modo de dos ciclos el RDP cambia de sitio TEXEL0 y TEXEL1 en el segundo. El sombreador no lo hacia: las letras de Top Gear Rally (alfa = TEXEL1 del 2o ciclo = la tesela de las letras) salian como barras amarillas. `combinerUsesTexel1` cuenta tambien el TEXEL0 del segundo ciclo para cargar la segunda tesela.
+- Regresion en Windows con 42 juegos: sin retrocesos. Sin probar en Android ni Quest (solo sintaxis arm64): el sombreador es el mismo codigo, pero conviene mirarlo en la tablet.
+- Visto: Top Gear Rally dice "Controller Pak not found" aunque el puerto informa de que hay accesorio (sin mirar).

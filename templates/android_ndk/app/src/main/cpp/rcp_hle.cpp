@@ -802,11 +802,13 @@ static DrawState rdpState() {
     return st;
 }
 
-// El combinador lee TEXEL1: entradas 2 de color o alfa, o su alfa como factor (9)
+// El combinador lee la segunda tesela: TEXEL1 (entradas 2 de color o alfa, o su alfa como factor, 9) en el primer ciclo;
+// en el segundo el RDP cambia los texeles y es TEXEL0 (1 y 8). Sin ese cambio, el texto de Top Gear Rally eran barras
 static bool combinerUsesTexel1(uint32_t c0, uint32_t c1, int cycles) {
     for (int k = 0; k < cycles; ++k) {
         const CombinerInputs i = combinerInputs(c0, c1, k);
-        if (i.a == 2u || i.b == 2u || i.c == 2u || i.c == 9u || i.d == 2u || i.aa == 2u || i.ab == 2u || i.ac == 2u || i.ad == 2u) return true;
+        const uint32_t s = k == 0 ? 2u : 1u, sa = k == 0 ? 9u : 8u;
+        if (i.a == s || i.b == s || i.c == s || i.c == sa || i.d == s || i.aa == s || i.ab == s || i.ac == s || i.ad == s) return true;
     }
     return false;
 }
@@ -1328,7 +1330,7 @@ vec4 combine(ivec4 cc, ivec4 ac){
 void main(){
   t = texture(uTex, vUV); t1 = uTwo==1 ? texture(uTex1, vUV1) : t; comb = vec4(0.0);
   vec4 col = t;
-  if(uCycle!=2){ col = combine(uCc, uAc); if(uCycle==1){ comb = col; col = combine(uCc2, uAc2); } }
+  if(uCycle!=2){ col = combine(uCc, uAc); if(uCycle==1){ comb = col; vec4 first = t; t = t1; t1 = first; col = combine(uCc2, uAc2); } }  // 2o ciclo: texeles cambiados
   if(uAlphaTest==1 && col.a<0.5) discard;
   if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a);
   fC = col;
