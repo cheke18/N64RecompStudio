@@ -74,10 +74,15 @@ recomp_func_t* nativeAt(uint32_t vram) {
     return fn;
 }
 
+// La ventana 0x70000000 que GoldenEye y Perfect Dark fijan en su arranque sobre la RAM, sin que quede en la TLB de libultra
+// (Perfect Dark copia ahi su descompresor: sin ella no arrancaba)
+inline bool inBootWindow(uint32_t a) { return a - 0x70000000u < 0x00800000u; }
+// Por debajo de 0x80000000 solo hay codigo si algo lo mapea: un puntero sin reubicar no debe ejecutar nada
+inline bool hasMemory(uint32_t a) { return a >= 0x80000000u || n64_tlb_lookup(a) != 0xFFFFFFFFu || inBootWindow(a); }
+
 inline bool fetch(const uint8_t* rdram, uint32_t pc, uint32_t& insn) {
-    // Por debajo de 0x80000000 solo hay codigo si la TLB lo mapea: un puntero sin reubicar no debe ejecutar nada
-    if ((pc & 3u) || (pc < 0x80000000u && n64_tlb_lookup(pc) == 0xFFFFFFFFu)) return false;
-    const uint32_t p = n64_vaddr_to_paddr(pc);
+    if ((pc & 3u) || !hasMemory(pc)) return false;
+    const uint32_t p = (inBootWindow(pc) && n64_tlb_lookup(pc) == 0xFFFFFFFFu) ? (pc & 0x007FFFFFu) : n64_vaddr_to_paddr(pc);
     if (p >= 0x00800000u) return false;
     std::memcpy(&insn, rdram + p, 4);
     return true;
@@ -189,7 +194,7 @@ public:
                     if (target == (uint32_t)savedRa || !fetch(rdram, target, probe)) break;
                 }
                 jumpedFrom = pc;
-                if (target < 0x80000000u && n64_tlb_lookup(target) == 0xFFFFFFFFu) { fail(pc, insn, "salto fuera de la memoria"); break; }
+                if (!hasMemory(target)) { fail(pc, insn, "salto fuera de la memoria"); break; }
                 if (flow == Flow::Call) {
                     if (recomp_func_t* fn = nativeAt(target)) {
                         if (depth < kMaxDepth) t_frames[depth].pc = pc;

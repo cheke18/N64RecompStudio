@@ -525,3 +525,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Regresion en Windows con unos 40 juegos: mismos FPS y ningun retroceso; Shadows of the Empire sale negro igual con la version anterior. Sin probar en Android ni Quest.
 - Pruebas: `probar_exe.ps1` captura con PrintWindow (solo la ventana del juego, sin foco; las capturas antiguas salian oscurecidas) y admite `-SinTeclas`. El lote anota `repartidos`.
 - Visto de paso, sin tocar: en `rcp_hle_render_gl` el bloque que resuelve y copia el FBO a pantalla esta duplicado (trabajo doble de GPU por cuadro).
+
+## 2026-12-07 — Perfect Dark arranca (ventana 0x70000000 en el interprete) y mas diagnostico de Mega Man 64
+- Perfect Dark copia su descompresor a 0x70200000 (la ventana que fija por TLB sobre la RAM al arrancar, igual que GoldenEye) y el interprete rechazaba saltar ahi: pantalla negra y pilas basura. `mips_interp.cpp` admite ahora 0x70000000-0x707FFFFF aunque no haya entrada de TLB. Llega a "Choose Your Reality" y a escribir el nombre del agente.
+- Perfect Dark queda practicamente sin sonido (usa un microcodigo de MP3 que no esta implementado) y no se ha comprobado si los triangulos grandes del fondo de los menus son correctos.
+- Regresion en Windows: GoldenEye 59, SM64 30, Star Fox 30, Mario Kart 30, Perfect Dark 30, con capturas correctas. En Android solo se reviso la sintaxis (arm64).
+- Mega Man 64 (sigue sin arreglar): el negro es el fundido global, func_800287cc(vista, cuadros, alfa) escribiendo 0x802047F0+0x9F. Lo lleva el hilo 202: funcion 0x80036F9C, estado en 0x801FF390 (+0x1 fase, +0xA sentido: 1 abre, +0xC paso o espera, +0xE alfa). Al empezar la intro pide un corte instantaneo a negro (3 cuadros y sale) y nadie pide despues la apertura (+0xA=1). Los limites de funcion estan bien y pulsar Start no lo saca. Siguiente paso: buscar quien deberia pedir la apertura (hilo 200).
