@@ -538,3 +538,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - rcp_hle.cpp: con imagen de color de 32 bits, el color de G_FILLRECT en modo relleno es RGBA8888 (Quake II: fondo azul en lugar de negro).
 - Regresion en Windows (24 juegos): sin retrocesos. Rugrats Scavenger Hunt pasa de negro a titulo; Turok 1 marca 30 FPS (antes 0 en su ultima medida). Rogue Squadron y Pokemon Stadium siguen en blanco, como antes. Sin probar en Android ni Quest (solo sintaxis arm64).
 - Truco: si un juego se queda quieto con el interprete a >100 M instr/s, muestrear `pc` en el bucle de `mips_interp.cpp` de la copia `_dbg` y desensamblar: suele ser una espera activa de una variable que escribe otro hilo.
+
+## 2026-12-07 — Colores primitivo y de entorno entre tareas (Quake II) y retardo DP solo en listas dibujadas
+- rcp_hle.cpp reiniciaba PRIM y ENV a blanco en cada tarea. Son registros del RDP: ahora se conservan. Quake II pone ENV a negro una sola vez al arrancar y sus enemigos salian como siluetas blancas.
+- El retardo del aviso DP atascaba a Resident Evil 2 tras su primera pantalla (5 de 6 veces): con microcodigo emulado el aviso vuelve a ir al momento (5 de 5 bien). Si un juego se atasca de forma intermitente, probar antes sin el retardo (`scheduleDpInterrupt`).
+- Regresion en Windows con 42 juegos: sin retrocesos aparte del anterior, ya corregido. Sin probar en Android ni Quest.
+- Pendientes vistos: Off Road Challenge, NBA Showtime y Rugrats in Paris corren a 60 pero solo mandan borrados negros (esperan algo en su logica, no es del dibujo); Top Gear Rally pinta su texto como barras amarillas (ya antes de hoy); Vigilante 8 tiene manchas en el menu; Mario Party 1-3, Gauntlet Legends, Rally Challenge 2000, WWF No Mercy, WCW Mayhem y Mortal Kombat Trilogy siguen sin avanzar.

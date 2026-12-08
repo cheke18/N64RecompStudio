@@ -433,6 +433,8 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
         }
         s_image = image;
         if (wait) { ++g_dpPending; g_dpCountdown = wait; }
+        // Con microcodigo emulado el aviso va al momento: retrasado, Resident Evil 2 se atascaba tras su primera pantalla
+        else if (emulated) { g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP); }
         else scheduleDpInterrupt(rdram);
     }
 

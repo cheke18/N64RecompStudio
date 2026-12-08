@@ -1027,7 +1027,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     const Ucode ucode = detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
     bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
     setIdentity(g_projMtx); setIdentity(g_mvStack[0]); g_mvTop = 0; updateMvp();
-    g_primColor = g_envColor = 0xFFFFFFFFu; g_cc0 = CC_SHADE0; g_cc1 = CC_SHADE1; g_otherL = 0; g_otherH = OTHERH_DEFAULT;
+    // Los colores primitivo y de entorno son registros del RDP: se conservan entre tareas (Quake II pone el de entorno a negro
+    // una sola vez al arrancar; devolverlo a blanco en cada tarea dejaba a sus enemigos como siluetas blancas)
+    g_cc0 = CC_SHADE0; g_cc1 = CC_SHADE1; g_otherL = 0; g_otherH = OTHERH_DEFAULT;
     g_texTile = 0; g_texDirty = true; g_curTex = 0;
     ++g_parseFrame;
     trimTextureCache();
