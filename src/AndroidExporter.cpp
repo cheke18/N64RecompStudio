@@ -1944,7 +1944,10 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 // La seccion de un `static_N_` es la N; la de las demas, la que contiene la direccion
                 size_t index = isStatic ? std::strtoul(fname.c_str() + 7, nullptr, 10) : 0;
                 while (!isStatic && index < romSections.size() && !(vram >= romSections[index].vram && vram - romSections[index].vram < romSections[index].size)) ++index;
-                if (index < romSections.size() && vram >= romSections[index].vram && vram - romSections[index].vram < romSections[index].size)
+                // La seccion 0 se declara casi tan grande como la RDRAM, pero el arranque solo copia 1 MiB: mas alla,
+                // la ROM en linea no es lo que habra en esa direccion
+                const bool farFromBoot = isStatic && index == 0 && !romSections.empty() && vram >= romSections[0].vram + 0x100000u;
+                if (!farFromBoot && index < romSections.size() && vram >= romSections[index].vram && vram - romSections[index].vram < romSections[index].size)
                 {
                     const int kind = classifyStatic(romBytes, static_cast<size_t>(romSections[index].rom) + (vram - romSections[index].vram));
                     if (kind == 1)
@@ -1955,6 +1958,15 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                         return call;
                     }
                     hardware = kind == 2;
+                }
+                else if (isStatic && vram >= 0x80000400u && vram < 0x80800000u)
+                {
+                    // Codigo que el juego carga por su cuenta (Top Gear Hyper-Bike copia a 0x803F0000 la rutina que prepara
+                    // los mandos). Al llamarlo ya esta en memoria: al interprete
+                    char call[64];
+                    std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8Xu); }", vram);
+                    ++cover.interpreted;
+                    return call;
                 }
             }
             if (hardware) ++cover.hardware;

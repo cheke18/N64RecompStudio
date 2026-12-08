@@ -338,6 +338,7 @@ static std::atomic<bool> g_nativeEvents{ false };      // el juego registro VI y
 static void postOsEvent(uint8_t* rdram, int event);
 extern "C" void n64_os_send_mesg(uint8_t* rdram, recomp_context* ctx);
 static void pulseOsEventQueues(uint8_t* rdram, bool vblank);
+static void scheduleDpInterrupt(uint8_t* rdram);
 static uint32_t g_loadedSpTaskAddr = 0;
 static std::atomic<uint32_t> g_dpPending{ 0 };    // avisos DP retenidos...
 static std::atomic<uint32_t> g_dpCountdown{ 0 };  // ...y retrazos que faltan para entregarlos
@@ -432,7 +433,7 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
         }
         s_image = image;
         if (wait) { ++g_dpPending; g_dpCountdown = wait; }
-        else { g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP); }
+        else scheduleDpInterrupt(rdram);
     }
 
 }
@@ -1042,7 +1043,7 @@ static void flushSaves();
 // ---- Temporizadores (osSetTimer) -------------------------------------------------------------
 // La interrupcion de comparacion de la CPU no existe: el exportador engancha osSetTimer y un hilo entrega el
 // mensaje a su hora. El tiempo del juego no avanza en pausa. Protegido por g_timerMutex (se toma antes que g_mqMutex)
-struct GuestTimer { uint32_t addr, mq, msg, unused; uint64_t due, interval; };  // due e interval en ns de juego
+struct GuestTimer { uint32_t addr, mq, msg, event; uint64_t due, interval; };  // due e interval en ns de juego
 static std::mutex g_timerMutex;
 static std::condition_variable g_timerCv;
 static std::vector<GuestTimer> g_timers;
@@ -1065,10 +1066,11 @@ static void timerThreadMain() {
         for (size_t i = 0; i < g_timers.size();) {
             GuestTimer& t = g_timers[i];
             // Mientras esta armado, el enlace `next` de su OSTimer apunta a si mismo; osStopTimer lo pone a cero
-            // addr = 0: aviso de la interfaz de audio, que no tiene OSTimer
+            // addr = 0: aviso de la interfaz de audio o del RDP (event), que no tienen OSTimer
             const bool armed = t.addr == 0 || (uint32_t)n64_mem_read32(g_rdram, t.addr) == t.addr;
             if (armed && g_gameTimeNs < t.due) { ++i; continue; }
-            if (armed) {
+            if (armed && t.event) { g_miIntr.fetch_or(0x20u); postOsEvent(g_rdram, (int)t.event); }  // dibujo terminado
+            else if (armed) {
                 std::lock_guard<std::mutex> queues(g_mqMutex);
                 sent = postEventLocked(g_rdram, { t.mq, t.msg }) || sent;
             }
@@ -1121,6 +1123,22 @@ static void scheduleAiInterrupt(uint32_t bytes, uint32_t rate) {
         if (g_timers.size() < 64) g_timers.push_back({ 0, event.mq, event.msg, 0, starts, 0 });
     }
     g_timerCv.notify_all();
+}
+
+// El RDP tarda: el aviso de dibujo terminado no puede llegar antes de que siga el hilo que envio la tarea. Top Gear
+// Hyper-Bike marca "dibujo en curso" despues de osSpTaskStartGo y quien recibe el aviso borra la marca: entregado al
+// instante la borraba antes de que se pusiera y el juego esperaba para siempre. Llega unos milisegundos despues
+static void scheduleDpInterrupt(uint8_t* rdram) {
+    if (gsched::active() && g_nativeEvents.load()) {
+        std::unique_lock<std::mutex> lk(g_timerMutex);
+        if (g_timers.size() < 64) {
+            g_timers.push_back({ 0, 0, 0, (uint32_t)OS_EVENT_DP, g_gameTimeNs + 4000000ull, 0 });
+            lk.unlock();
+            g_timerCv.notify_all();
+            return;
+        }
+    }
+    g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP);
 }
 
 // Reloj de VBlank independiente del dibujado: 60 Hz sobre un calendario fijo

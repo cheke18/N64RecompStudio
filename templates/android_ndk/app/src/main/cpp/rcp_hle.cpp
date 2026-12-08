@@ -77,6 +77,8 @@ static std::vector<GlVertex> g_vtxBuf(64);
 static float g_projMtx[16], g_mvStack[16][16], g_mvp[16];
 static int g_mvTop = 0;
 static float g_fillR = 0.f, g_fillG = 0.f, g_fillB = 0.f;
+static uint32_t g_fillWord = 0;    // el color de relleno entero: con imagen de 32 bits es RGBA8888
+static bool g_color32 = false;
 static uint32_t g_primColor = 0xFFFFFFFFu, g_envColor = 0xFFFFFFFFu;
 static uint32_t g_cc0 = CC_SHADE0, g_cc1 = CC_SHADE1, g_otherL = 0, g_otherH = OTHERH_DEFAULT;
 static float g_screenW = 320.f, g_screenH = 240.f;  // resolucion segun la imagen de color (rectangulos 2D)
@@ -1030,7 +1032,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     ++g_parseFrame;
     trimTextureCache();
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
-    g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_stats = {};
+    g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_color32 = false; g_stats = {};
     g_drawImage = g_paintImage = 0;
     g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
     FrameBuild frame; frame.verts.reserve(8192);
@@ -1154,11 +1156,12 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xF3u) loadBlock(rdram, w0, w1);           // G_LOADBLOCK
         else if (op == 0xF4u) loadTile(rdram, w0, w1);            // G_LOADTILE
         else if (op == 0xF0u) loadTlut(rdram, w0, w1);            // G_LOADTLUT
-        else if (op == 0xF7u) { uint16_t c=(uint16_t)(w1&0xFFFFu); g_fillR=((c>>11)&0x1F)/31.f; g_fillG=((c>>6)&0x1F)/31.f; g_fillB=((c>>1)&0x1F)/31.f; }
+        else if (op == 0xF7u) { g_fillWord = w1; uint16_t c=(uint16_t)(w1&0xFFFFu); g_fillR=((c>>11)&0x1F)/31.f; g_fillG=((c>>6)&0x1F)/31.f; g_fillB=((c>>1)&0x1F)/31.f; }
         else if (op == 0xFFu) {  // G_SETCIMG: el ancho da la resolucion de los rectangulos (320x240 o 640x480)
             g_colorImg = resolveAddr(w1);
             const uint32_t width = (w0 & 0xFFFu) + 1u;
             g_colorWidth = width;
+            g_color32 = ((w0 >> 19) & 3u) == 3u;
             if (g_colorImg != g_lastDepthImg) g_lastColorImg = g_colorImg;
             if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) { g_screenW = (float)width; g_screenH = (width == 640u && g_viHalfHeight.load()) ? 240.f : g_screenW * 0.75f; }
         }
@@ -1169,6 +1172,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             g_stats.rects++;
             float x1=((w0>>12)&0xFFFu)/4.f, y1=(w0&0xFFFu)/4.f; const float x0=((w1>>12)&0xFFFu)/4.f, y0=(w1&0xFFFu)/4.f;
             DrawState st{}; float r = g_fillR, g = g_fillG, b = g_fillB;
+            if (g_color32) { r = (g_fillWord >> 24) / 255.f; g = ((g_fillWord >> 16) & 0xFFu) / 255.f; b = ((g_fillWord >> 8) & 0xFFu) / 255.f; }  // Quake II: sin esto, el negro salia azul
             if (cycleType() >= 2u) { x1 += 1.f; y1 += 1.f; st.cc0 = CC_SHADE0; st.cc1 = CC_SHADE1; }  // relleno: borde incluido
             else { st = rdpState(); r = g = b = 1.f; }  // en 1 o 2 ciclos pasa por el combinador (fundidos)
             const uint32_t painted = g_paintImage;
