@@ -593,3 +593,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Regresion en Windows: NSME 30.1, NGEE 58.8, NFXE 30.0, NKTE 30.0 FPS, audio como siempre. Command & Conquer y Bomberman 64 bien. Android: solo sintaxis arm64.
 - Nota: scripts/probar_windows.py con --ids necesita ademas `--desde A --hasta Z` (por defecto solo mira A-B).
 - Cruis'n USA corre pero sigue con texturas rotas en los logotipos y trozos negros en la carretera.
+
+## 2026-12-08 (7) — Flying Dragon, Kirby 64 y Ms. Pac-Man vuelven a compilar
+- AndroidExporter.cpp: `n64_coro.h` se incluye en el primer include de cada .c. Los trozos funcs_large*.c solo incluyen recomp.h y con setjmp quedaban sin la macro (LNK2019 N64_SETJMP_POINT).
+- Verificado en Windows: Flying Dragon (titulo), Kirby 64 (seleccion de partida, 30 FPS), Ms. Pac-Man (crea la nota de guardado, 60 FPS). Regresion NSME, NGEE, NFXE, NKTE igual.
+- Pasada completa de 292 ROM (build/Release/lote_windows.jsonl): 268 con imagen, 20 en negro, 3 sin compilar, 1 se cierra; ~66 con imagen no pasan de 10 FPS de juego (muchos nunca envian tareas: sp=0).

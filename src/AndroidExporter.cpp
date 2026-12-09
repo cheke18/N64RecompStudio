@@ -1676,6 +1676,7 @@ return false;
                 std::set<std::string> jumpVariables;
                 bool inSwitch = false, inSaver = false, switchJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
+                bool needsCoro = !setjmps.empty() || !stack.switches.empty();
                 while (std::getline(inC, lineC))
                 {
                                         size_t fnTag = lineC.find("void func_");
@@ -1695,9 +1696,10 @@ return false;
                         switchHook.clear();
                         if (inSaver) lineC += " n64_switch_enter(ctx);";
                     }
+                    // En el primer include del archivo: los trozos funcs_large*.c solo incluyen recomp.h
+                    if (needsCoro && lineC.rfind("#include \"", 0) == 0) { lineC += "\n#include \"n64_coro.h\""; needsCoro = false; }
                     if (!stack.switches.empty())
                     {
-                        if (setjmps.empty() && lineC.rfind("#include \"funcs.h\"", 0) == 0) lineC += "\n#include \"n64_coro.h\"";
                         const size_t text = lineC.find_first_not_of(" \t");
                         const bool comment = text != std::string::npos && lineC.compare(text, 2, "//") == 0;
                         if (inSaver && comment)
@@ -1724,7 +1726,6 @@ return false;
                     }
                     if (!setjmps.empty())
                     {
-                        if (lineC.rfind("#include \"funcs.h\"", 0) == 0) lineC += "\n#include \"n64_coro.h\"";
                         const size_t call = lineC.find_first_not_of(" 	");
                         const size_t paren = lineC.find("(rdram, ctx);");
                         if (call != std::string::npos && paren != std::string::npos && paren > call)
