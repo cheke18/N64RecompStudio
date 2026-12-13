@@ -628,3 +628,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - AndroidExporter: al sustituir osContInit por el HLE se escribe `__osMaxControllers = 4` (patron `sb 4`); sin ello las consultas de accesorios salian vacias y Lamborghini decia "No Controller Pak". Star Fox 64 ya detecta el Rumble Pak (traza).
 - menu.cfg: la linea gfx escribia 13 de 18 valores (se perdia la calibracion del giroscopio) y los ajustes `vr` nunca se leian (se buscaban antes que `gfx`).
 - Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK. Vibracion fisica sin probar (no comprobable desde aqui).
+
+## 2026-12-13 (13) — Logotipo de Nintendo de Mario Kart 64 (G_QUAD en F3DEX 0.95)
+- El logo 3D salia a trozos: MK64 (F3DEX 0.95) dibuja casi todo con `G_QUAD` 0xB5 (indices x2 en w1) y rcp_hle.cpp solo lo atendia con `!ex` (601 caras ignoradas en un fotograma). Ahora vale tambien para F3DEX, salvo en L3DEX (ahi 0xB5 es una linea).
+- Verificado: logo completo girando, titulo y demo. Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK.
+- Visto y sin contrastar con consola: en el paso titulo -> demo (~20 s) hay un instante con la imagen reducida arriba a la izquierda sobre blanco.

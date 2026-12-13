@@ -122,6 +122,7 @@ static uint32_t tlutType() { return (g_otherH >> 14) & 3u; }           // 3 = pa
 static uint32_t g_colorImg = 0, g_depthImg = 0;
 static uint32_t g_colorWidth = 0, g_lastDepthImg = 0;  // la ultima imagen de profundidad vale entre tareas
 static bool g_s2dex = false;                           // microcodigo 2D: otros codigos para 0x01..0x0B
+static bool g_lineUcode = false;
 static FrameStats g_stats{};
 static std::mutex g_parseMutex;  // el parser se invoca desde el hilo CPU y desde el bucle principal
 static std::mutex g_triMutex;
@@ -1009,7 +1010,7 @@ static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool co
 // La seccion de datos del microcodigo lleva su nombre: "RSP SW Version: 2.0..." (Fast3D),
 // "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2)
 static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
-    g_s2dex = false;
+    g_s2dex = g_lineUcode = false;
     if (data == 0) return UCODE_FAST3D;
     size = std::min(size ? size : 0x800u, 0x1000u);
     if (data + size > 0x00800000u) return UCODE_FAST3D;
@@ -1021,6 +1022,7 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     if (found == end) return UCODE_FAST3D;
     const std::string name(found + sizeof(tag) - 1, std::find(found, end, '\n'));
     g_s2dex = name.find("S2DEX") != std::string::npos;
+    g_lineUcode = name.find("L3DEX") != std::string::npos;  // en el de lineas, 0xB5 dibuja lineas y no cuadrilateros
     const bool v2 = name.find("fifo 2") != std::string::npos || name.find("xbus 2") != std::string::npos ||
                     name.find("F3DEX2") != std::string::npos || name.find("F3DZEX") != std::string::npos;
     static std::vector<std::string> s_seen;
@@ -1117,8 +1119,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             }
             else if (op == 0x04u) loadVertices(rdram, resolveAddr(w1), ((w0>>16)&0xFFu)/2u, (w0>>10)&0x3Fu);
             else if (op == 0xBFu) { const int d = ex ? 2 : beta ? 5 : 10; pushTri(frame, ((w1>>16)&0xFFu)/d, ((w1>>8)&0xFFu)/d, (w1&0xFFu)/d); }
-            else if (op == 0xB5u && !ex) {  // G_QUAD
-                const int d = beta ? 5 : 10;
+            else if (op == 0xB5u && !g_lineUcode) {  // G_QUAD (con F3DEX 0.95, el logotipo entero de Mario Kart 64)
+                const int d = ex ? 2 : beta ? 5 : 10;
                 const int a = (int)(w1>>24)/d, b = (int)((w1>>16)&0xFFu)/d, c = (int)((w1>>8)&0xFFu)/d, e = (int)(w1&0xFFu)/d;
                 pushTri(frame, a, b, c); pushTri(frame, a, c, e);
             }
