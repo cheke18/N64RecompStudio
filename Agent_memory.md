@@ -669,3 +669,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 ## 2026-12-13 (19) — Modo de dibujo de 32 bits ignorado (textos en barras blancas)
 - rcp_hle.cpp G_SETOTHERMODE_L/H (F3DEX2): un campo de 32 bits (E200001F) se descartaba por `len < 32`, el modo quedaba a 0 y sin transparencia. Ahora `len <= 32`. Mario Tennis: textos y menu completos. Afecta a cualquier F3DEX2 que fije el modo entero.
 - Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9, capturas revisadas; audio normal; sintaxis arm64 OK.
+
+## 2026-12-13 (20) — Tanda de los 74 que fallaban tras (16)-(19)
+- Solo A Bug's Life (NBYE) pasa a funcionar (50 FPS). Mario Tennis y Toy Story 2 se probaron aparte (ya funcionan).
+- NPXE salio en negro en la tanda (3 dibujos) y al repetir da lo de siempre (180, detenido en el texto legal): variacion, no regresion.
+- Pendiente: repasar los juegos que SI funcionaban con los cambios globales de hoy (arranque, modo de 32 bits, sd).
