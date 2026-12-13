@@ -680,3 +680,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - n64_mmio.h: KSEG2 (>= 0xC0000000) tambien pasa por la TLB (Paper Mario mapea 0xE0200000); correccion aparte, no era la causa.
 - NMQE: titulo y seleccion de partida a 60 FPS. Afecta a cualquier juego compilado con GCC: conviene repetir la tanda.
 - Regresion NSME 29.9, NGEE 58.8, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK.
+
+## 2026-12-13 (22) — Chameleon Twist (NCTE) y tanda de los que fallaban tras el arreglo de tablas de saltos
+- Tanda de 64 IDs: destraba NCTE (con otro aviso, ver abajo), NFWE F-1 World GP, NEAE PGA European Tour, NSKE Snowboard Kids y NWLE Waialae. Capturas revisadas.
+- NCTE no admite Controller Pak: al presentarlo junto al Rumble Pak se quedaba en "RUMBLE PAK IS MALFUNCTIONING". main.cpp g_noControllerPak (ID "NCT"): solo se presenta el Rumble Pak. Titulo y seleccion de color a 30 FPS.
+- Regresion NSME 30.0, NGEE 59.0, NFXE 30.0, NKTE 30.1; audio normal; sintaxis arm64 OK.
