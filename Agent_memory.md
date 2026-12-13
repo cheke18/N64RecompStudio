@@ -611,3 +611,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Estado: Re-Volt arranca, crea 9 hilos y los bloquea en sus colas, pero solo hace 1 DMA y `draws=0` (siguen pendientes: que espera su hilo principal). Shadow Man (NSDE) y NQ Club 2000 (NQBE) siguen sin arrancar (interpretan 0x80003060 / 0x00100400).
 - Armorines es no determinista: la misma compilacion da 30 FPS o 0 FPS (pantalla negra tras la primera) segun la ejecucion (dma 514 vs 474). Ya lo era (carrera de hilos).
 - Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9 con audio como siempre.
+
+## 2026-12-12 (10) — Shadow Man: arranca con el codigo enlazado +1 MiB; rango del principal completo
+- RomAnalyzer.cpp (`detectCodeSections`): umbral de votos para el enlace +1 MiB baja a 40 (Shadow Man reune 63; Re-Volt 294; sigue exigiendo direct == 0). Con +1 MiB el rango del principal se prolonga tras el ultimo grupo reconocido mientras haya un `jr ra` cada 4 KiB: las funciones hoja con retorno temprano (comparaciones de 64 bits en 0x8011E050) solo se hallan por `jal` y quedaban fuera del rango (LOOKUP sin funcion).
+- Resultado NSDE: de 0 a 52 dibujos, 450 DMA; el hilo 2 queda girando en `func_80104758` (cargador de recursos): recorre la tabla de capitulos de la ROM (0xB0B9E5F4...0xB0BF861C) y el descriptor de una peticion trae base 0 (a0 = 0 -> lee ceros eternamente). Pendiente: de donde sale ese descriptor (peticion enviada por otro hilo con la cola/estructura aun sin rellenar?).
+- Regresion NSME 29.9, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal.

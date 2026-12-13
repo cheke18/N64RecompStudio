@@ -298,7 +298,7 @@ namespace
                 else if (base == loadAddress + 0x100000u) linked1 += v.votes;  // Re-Volt, Shadow Man...: 1 MiB por encima
                 else if (base == loadAddress) direct += v.votes;
             }
-            if ((linked >= 100 || linked1 >= 100) && direct == 0)
+            if ((linked >= 100 || linked1 >= 40) && direct == 0)
             {
                 tlbLinked = true;
                 primary.vram = loadAddress + (linked >= linked1 ? 0x200000u : 0x100000u);
@@ -367,6 +367,15 @@ namespace
             if (!confident(v) || v.base - static_cast<uint32_t>(c.start - 0x1000) != primary.vram) continue;
             isPrimary[i] = true;
             primary.textEnd = primary.vram + static_cast<uint32_t>(c.textEnd - 0x1000);
+        }
+        // Enlazado 1 MiB por encima (Re-Volt, Shadow Man): tras el ultimo grupo reconocido sigue codigo (funciones hoja
+        // alcanzadas solo por `jal`, comparaciones de 64 bits) hasta que pasa 4 KiB sin un solo `jr ra`
+        if (tlbLinked && primary.vram == loadAddress + 0x100000u)
+        {
+            size_t end = primary.textEnd - primary.vram + 0x1000;
+            for (size_t off = end; off + 4 <= rom.n && off < end + 0x1000; off += 4)
+                if (rom.word(off) == 0x03E00008u) { end = off + 8; off = end; }
+            primary.textEnd = primary.vram + static_cast<uint32_t>(end - 0x1000);
         }
         sections.push_back(primary);
 
