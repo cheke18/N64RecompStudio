@@ -1656,26 +1656,38 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             }
             return false;
         };
-        struct { bool seen = false; uint32_t mask = 0, vaddr = 0, even = 0; } mapper;
+        // La rutina de mapeo recibe (indice, mascara, vaddr, paginaPar) y la pagina impar en 16($sp). Re-Volt deja la par
+        // invalida y mapea solo la impar (vaddr 0x100000 -> RAM 0)
+        struct { bool seen = false; uint32_t mask = 0, vaddr = 0, even = 0, odd = 0; bool haveOdd = false; } mapper;
+        uint32_t stackOdd = 0; bool haveStackOdd = false;
         for (size_t i = 0; i < 64 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
             uint32_t insn = readBE32(buf + 0x1000 + i * 4);
             uint32_t op = insn >> 26;
             uint32_t rs = (insn >> 21) & 0x1Fu;
             uint32_t rt = (insn >> 16) & 0x1Fu;
             uint16_t imm = (uint16_t)(insn & 0xFFFFu);
+            if (op == 0x2Bu && rs == 29u && imm == 16u) { stackOdd = regs.at(rt); haveStackOdd = true; }  // sw rt, 16($sp)
             if (op == 0x03u && isTlbMapper((loadAddr & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2))) {
                 mapper.seen = true; mapper.mask = regs.at(5); mapper.vaddr = regs.at(6); mapper.even = regs.at(7);
+                mapper.odd = stackOdd; mapper.haveOdd = haveStackOdd;
                 continue;
             }
             if (mapper.seen && op == 0u && ((insn & 0x3Fu) == 0x09u || ((insn & 0x3Fu) == 0x08u && rs != 31u))) {  // jalr / jr
                 const uint32_t t = regs.at(rs), vbase = mapper.vaddr & ~0x1FFFu, page = ((mapper.mask >> 13) + 1u) << 12;
-                if (t >= vbase && t - vbase < page * 2u && mapper.even != 0xFFFFFFFFu && (t - vbase) + mapper.even < 0x00800000u) {
-                    g_entryPoint = 0x80000000u | ((t - vbase) + mapper.even); g_entryViaInterp = true;
+                uint32_t phys = 0xFFFFFFFFu;
+                if (t >= vbase && t - vbase < page && mapper.even != 0xFFFFFFFFu) phys = mapper.even + (t - vbase);
+                else if (t >= vbase + page && t - vbase < page * 2u) {
+                    if (mapper.haveOdd && mapper.odd != 0xFFFFFFFFu) phys = mapper.odd + (t - vbase - page);
+                    else if (mapper.even != 0xFFFFFFFFu) phys = mapper.even + (t - vbase);  // impar a continuacion de la par
+                }
+                if (phys < 0x00800000u) {
+                    g_entryPoint = 0x80000000u | phys; g_entryViaInterp = true;
                     if (n64_vram_shift) { g_entryPoint += n64_vram_shift; g_entryViaInterp = false; }  // la funcion se llama por su direccion virtual
                     LOGI("BOOTPROC (TLB 0x%08X -> RAM) = 0x%08X", t, g_entryPoint);
                     // La rutina de mapeo que se salta tambien dejaba la pagina en la TLB: los punteros virtuales del juego
                     // (entradas de hilos, tablas de funciones) la necesitan. Se supone la pagina impar a continuacion de la par
-                    setTlbEntry(0, mapper.mask, mapper.vaddr, mapper.even, mapper.even + ((((mapper.mask | 0x1FFFu) + 1u) >> 1)));
+                    setTlbEntry(0, mapper.mask, mapper.vaddr, mapper.even,
+                                mapper.haveOdd ? mapper.odd : mapper.even + ((((mapper.mask | 0x1FFFu) + 1u) >> 1)));
                     break;
                 }
             }

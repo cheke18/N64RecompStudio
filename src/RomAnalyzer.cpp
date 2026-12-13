@@ -287,7 +287,7 @@ namespace
         bool tlbLinked = false;
         if (cic != 0)
         {
-            uint32_t linked = 0, direct = 0;
+            uint32_t linked = 0, linked1 = 0, direct = 0;
             for (const Cluster& c : clusters)
             {
                 if (c.start >= 0x101000) break;
@@ -295,13 +295,14 @@ namespace
                 if (!confident(v)) continue;
                 const uint32_t base = v.base - static_cast<uint32_t>(c.start - 0x1000);
                 if (base == loadAddress + 0x200000u) linked += v.votes;
+                else if (base == loadAddress + 0x100000u) linked1 += v.votes;  // Re-Volt, Shadow Man...: 1 MiB por encima
                 else if (base == loadAddress) direct += v.votes;
             }
-            if (linked >= 100 && direct == 0)
+            if ((linked >= 100 || linked1 >= 100) && direct == 0)
             {
                 tlbLinked = true;
-                primary.vram = loadAddress + 0x200000u;
-                primary.votes = linked;
+                primary.vram = loadAddress + (linked >= linked1 ? 0x200000u : 0x100000u);
+                primary.votes = (std::max)(linked, linked1);
                 primary.secondVotes = 0;
             }
         }
@@ -1712,7 +1713,15 @@ namespace
 
         // Referencias: palabras de 32 bits en toda la ROM y pares lui + addiu/ori en el codigo
         std::set<uint32_t> refs;
-        auto addRef = [&](uint32_t v) { if (v >= lo && v < hi && (v & 3u) == 0) refs.insert(v); };
+        // Codigo enlazado en 0x00100000 / 0x00200000 + RAM (Acclaim: Re-Volt, Turok 2...): sus punteros son direcciones
+        // virtuales bajas, aunque la seccion se presente en 0x80100400 / 0x80200400 (los hilos se crean con ellas). Solo las
+        // constantes armadas en codigo (lui + addiu): las palabras sueltas de datos darian funciones falsas (Armorines)
+        const bool linkedLow = range.romStart == 0x1000 && lo >= 0x80100000u && lo < 0x80200000u;  // 1 MiB: Re-Volt (con 2 MiB se vieron funciones falsas)
+        auto addRef = [&](uint32_t v, bool code = false)
+        {
+            if (linkedLow && code && v >= 0x400u && v < 0x00800000u) v |= 0x80000000u;
+            if (v >= lo && v < hi && (v & 3u) == 0) refs.insert(v);
+        };
         for (size_t off = 0x1000; off + 4 <= (std::min)(rom.size(), refLimit); off += 4) addRef(romWord(off));
         if (range.romStart >= refLimit)
             for (size_t off = range.romStart; off + 4 <= (std::min)(rom.size(), range.romStart + ownBytes); off += 4) addRef(romWord(off));
@@ -1731,16 +1740,18 @@ namespace
                 const uint32_t insn = romWord(c.romStart + (a - c.vramStart));
                 const uint32_t op = insn >> 26, rs = (insn >> 21) & 0x1Fu, rt = (insn >> 16) & 0x1Fu;
                 if (op == 0x0F) { hiRegs[rt] = insn << 16; hiSet[rt] = true; }
-                else if (op == 0x09 && hiSet[rs]) addRef(hiRegs[rs] + static_cast<uint32_t>(signExt(insn)));
-                else if (op == 0x0D && hiSet[rs]) addRef(hiRegs[rs] + (insn & 0xFFFFu));
+                else if (op == 0x09 && hiSet[rs]) addRef(hiRegs[rs] + static_cast<uint32_t>(signExt(insn)), true);
+                else if (op == 0x0D && hiSet[rs]) addRef(hiRegs[rs] + (insn & 0xFFFFu), true);
             }
         }
 
         // La candidata debe venir justo despues de un retorno (admitiendo relleno de ceros)
+        // (o un `j` / `b` hacia atras: el cuerpo de un hilo no retorna, acaba en su bucle)
+        auto endsFunction = [&](uint32_t w) { return w == kJrRa || (w >> 26) == 0x02u || ((w >> 16) == 0x1000u && (w & 0x8000u) != 0); };
         auto afterReturn = [&](uint32_t p) {
             uint32_t a = p - 4;
-            while (a >= lo + 4 && word(a) == 0 && word(a - 4) != kJrRa) a -= 4;
-            return a >= lo + 4 && word(a - 4) == kJrRa;
+            while (a >= lo + 4 && word(a) == 0 && !endsFunction(word(a - 4))) a -= 4;
+            return a >= lo + 4 && endsFunction(word(a - 4));
         };
 
         // Destinos de JAL desde cualquier seccion de codigo

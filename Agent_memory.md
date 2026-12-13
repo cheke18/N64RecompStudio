@@ -603,3 +603,11 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - AndroidExporter.cpp (`libultraGccHook`) y libultra_sig.h: nueva firma de osCreateThread para la libultra de depuracion (comprueba argumentos, arma el SR con `ori 0xFF01` y despues `| 2`, escribe 0x118/0x11C/0x128 y `sh 0x10`). Sin ella el juego no creaba hilos (`osStartThread: hilo sin crear`, sp=0 draws=0).
 - Verificado en Windows: Mischief Makers 60 FPS (titulo "Press Start"), 1080 Snowboarding 60 FPS (menus). Regresion NSME 30.0, NGEE 58.8, NFXE 30.0, NKTE 30.0 con audio como siempre.
 - Del grupo "sin hilos" siguen igual: NM8E, NIJE, N3HE, NCOE, NAIE, NQBE, NRVE, NSDE, NCYE, NPNE, NSZE, NFBE, NNAE, N2ME (otras causas; NIJE/NRVE/NSDE/NNAE interpretan codigo en 0x80000400, NSZE/NFBE en 0x8000A174, NCOE/NCYE en 0x80300000, N2ME LOOKUP 0x80000468).
+
+## 2026-12-12 (9) — Acclaim con el codigo enlazado 1 MiB por encima (Re-Volt, Shadow Man): analizador y arranque (parcial)
+- RomAnalyzer.cpp (`detectCodeSections`): ademas de +2 MiB (Armorines, Turok 2/3), la seccion principal puede ir +1 MiB sobre IPL3 (Re-Volt: ROM 0x1000 -> vaddr 0x00100400). Con ello Re-Volt pasa de 760 a ~2190 funciones en C. mips_interp.cpp (`virtualCode`) usa el desfase real en lugar de 0x80200000 fijo.
+- RomAnalyzer.cpp (`findMissingFunctions`): en la seccion principal desplazada 1 MiB, las constantes `lui+addiu` bajas (0x00100FA0) cuentan como referencia (hilos que se crean con ellas), y un `j` / `b` hacia atras cuenta como final de la funcion anterior (cuerpos de hilo sin `jr ra`). Con 2 MiB se vieron funciones falsas, asi que no se aplica.
+- main.cpp (BOOTPROC por TLB): la rutina de mapeo recibe la pagina impar en 16($sp); Re-Volt deja la par invalida (a3 = -1) y mapea solo la impar. Ahora se toma la impar real para la entrada y para setTlbEntry.
+- Estado: Re-Volt arranca, crea 9 hilos y los bloquea en sus colas, pero solo hace 1 DMA y `draws=0` (siguen pendientes: que espera su hilo principal). Shadow Man (NSDE) y NQ Club 2000 (NQBE) siguen sin arrancar (interpretan 0x80003060 / 0x00100400).
+- Armorines es no determinista: la misma compilacion da 30 FPS o 0 FPS (pantalla negra tras la primera) segun la ejecucion (dma 514 vs 474). Ya lo era (carrera de hilos).
+- Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9 con audio como siempre.

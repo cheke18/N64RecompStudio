@@ -568,7 +568,7 @@ void runPending(uint8_t* rdram, recomp_context* ctx) { n64_interp_call(rdram, ct
 // Juegos enlazados en 0x00200000 + RAM (Acclaim): el codigo recompilado se nombra 0x802xxxxx pero vive en la direccion
 // virtual 0x002xxxxx, que la TLB lleva a RAM. El interprete lo lee por la direccion virtual
 static inline uint32_t virtualCode(uint32_t v) {
-    return (n64_vram_shift && v >= 0x80200000u && v < 0x80800000u) ? (v & 0x7FFFFFFFu) : v;
+    return (n64_vram_shift && v >= 0x80000000u + n64_vram_shift && v < 0x80800000u) ? (v & 0x7FFFFFFFu) : v;
 }
 
 extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
