@@ -40,7 +40,7 @@ enum TabId { TAB_GENERAL = 0, TAB_CONTROLS, TAB_GYRO, TAB_GRAPHICS, TAB_CHEATS, 
 enum Item {
     NONE = -1, CLOSE,
     TAB0, TAB1, TAB2, TAB3, TAB4,
-    SLOT1, SLOT2, SLOT3, SAVE, LOAD, VOLUME,
+    SLOT1, SLOT2, SLOT3, SAVE, LOAD, VOLUME, RUMBLE_PAK, EXPANSION_PAK,
     ASPECT, FRAME_RATE, RENDER_SCALE, MSAA_SAMPLES, SHADER_CACHE, SHOW_FPS, VR_OPEN,
     OPACITY, TOGGLE_PAD, GYRO_MODE, GYRO_TRIG, GYRO_SENS, GYRO_TARGET, GYRO_INVY, GYRO_DEADZONE, GYRO_CALIB, DZ_OPEN, DZ_BACK, DZ_AIM_STYLE, DZ_GYRO, DZ_STICK_L, DZ_STICK_R, DZ_HORIZ_MODE,
     CT_ROW0, CT_PREV = CT_ROW0 + kCtrlRows, CT_NEXT, CT_RESET,
@@ -62,6 +62,7 @@ void ensureBoxes() {
     kBoxes[SLOT1] = { 48, 260, 257, 76 }; kBoxes[SLOT2] = { 321.5f, 260, 257, 76 }; kBoxes[SLOT3] = { 595, 260, 257, 76 };
     kBoxes[SAVE] = { 48, 356, 394, 76 }; kBoxes[LOAD] = { 458, 356, 394, 76 };
     kBoxes[VOLUME] = { 124, 636, 540, 68 };
+    kBoxes[RUMBLE_PAK] = { 48, 790, 394, 68 }; kBoxes[EXPANSION_PAK] = { 458, 790, 394, 68 };
     kBoxes[ASPECT] = { 620, 252, 232, 68 }; kBoxes[FRAME_RATE] = { 620, 336, 232, 68 };
     kBoxes[RENDER_SCALE] = { 620, 420, 232, 68 }; kBoxes[MSAA_SAMPLES] = { 620, 504, 232, 68 };
     kBoxes[SHADER_CACHE] = { 620, 588, 232, 68 }; kBoxes[SHOW_FPS] = { 620, 672, 232, 68 };
@@ -196,9 +197,10 @@ void saveSettings() {
     if (!g_settingsUnsaved || g_cfgPath.empty()) return;
     if (FILE* f = std::fopen(g_cfgPath.c_str(), "w")) {
         std::fprintf(f, "%d %d %d %d %d %d\n", g_set.padOpacity, g_set.volume, g_set.fullScreen ? 1 : 0, g_set.slot, g_set.fpsLimit, kPadDefaults);
-        std::fprintf(f, "gfx %d %d %d %d %d %d %d %d %d %d %d %d %d\n", g_set.renderScale, g_set.msaaSamples, g_set.shaderCache ? 1 : 0, g_set.showFps ? 1 : 0, g_set.gyroMode, g_set.gyroSensitivity, g_set.gyroTriggerPad, g_set.gyroTarget, g_set.gyroInvertY ? 1 : 0, g_set.gyroDeadzone, g_set.gyroAimStyle, g_set.stickLeftDeadzone, g_set.stickRightDeadzone, g_set.gyroHorizMode, g_set.gyroCalibrated ? 1 : 0, g_set.gyroBiasX, g_set.gyroBiasY, g_set.gyroBiasZ);
+        std::fprintf(f, "gfx %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %f %f %f\n", g_set.renderScale, g_set.msaaSamples, g_set.shaderCache ? 1 : 0, g_set.showFps ? 1 : 0, g_set.gyroMode, g_set.gyroSensitivity, g_set.gyroTriggerPad, g_set.gyroTarget, g_set.gyroInvertY ? 1 : 0, g_set.gyroDeadzone, g_set.gyroAimStyle, g_set.stickLeftDeadzone, g_set.stickRightDeadzone, g_set.gyroHorizMode, g_set.gyroCalibrated ? 1 : 0, g_set.gyroBiasX, g_set.gyroBiasY, g_set.gyroBiasZ);
         std::fprintf(f, "vr %d %d %d %d %d %d %d %d\n", g_set.vrDistance, g_set.vrSize, g_set.vrCurve, g_set.aimMode, g_set.aimSensitivity, g_set.vrFollow,
                      g_set.vrOffsetY, g_set.vrOffsetX);
+        std::fprintf(f, "pak %d %d\n", g_set.rumblePak ? 1 : 0, g_set.expansionPak ? 1 : 0);
         std::fclose(f);
         g_settingsUnsaved = false;
     }
@@ -217,9 +219,9 @@ void loadSettings() {
         if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
         int distance = g_set.vrDistance, size = g_set.vrSize, curve = g_set.vrCurve, mode = g_set.aimMode, sensitivity = g_set.aimSensitivity;
         int follow = 0, offsetY = g_set.vrOffsetY, offsetX = g_set.vrOffsetX;
-        const int read = std::fscanf(f, " vr %d %d %d %d %d %d %d %d", &distance, &size, &curve, &mode, &sensitivity, &follow, &offsetY, &offsetX);
         int sc = 3, ms = 2, shc = 1, sfps = 1, gm = 1, gs = 80, gt = 7, gtar = 0, ginv = 0, gdz = 20, gast = 0, dzl = 15, dzr = 50, ghm = 0, gcal = 0; float gbx = 0.f, gby = 0.f, gbz = 0.f;
-        const int gfxRead = std::fscanf(f, " gfx %d %d %d %d %d %d %d %d %d %d %d %d %d", &sc, &ms, &shc, &sfps, &gm, &gs, &gt, &gtar, &ginv, &gdz, &gast, &dzl, &dzr);
+        const int gfxRead = std::fscanf(f, " gfx %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %f %f %f", &sc, &ms, &shc, &sfps, &gm, &gs, &gt, &gtar, &ginv, &gdz, &gast, &dzl, &dzr,
+                                         &ghm, &gcal, &gbx, &gby, &gbz);
         if (gfxRead >= 3) {
             g_set.renderScale = std::clamp(sc, 1, 12);
             g_set.msaaSamples = (ms == 2 || ms == 4) ? ms : 0;
@@ -227,6 +229,9 @@ void loadSettings() {
             if (gfxRead >= 4) g_set.showFps = sfps != 0;
             if (gfxRead >= 6) { g_set.gyroMode = std::clamp(gm, 0, 3); g_set.gyroSensitivity = std::clamp(gs, 40, 200); } if (gfxRead >= 7 && gt > 0 && gt < PAD_INPUT_COUNT) g_set.gyroTriggerPad = gt; if (gfxRead >= 9) { g_set.gyroTarget = (gtar == 1) ? 1 : 0; g_set.gyroInvertY = ginv != 0; } if (gfxRead >= 10) g_set.gyroDeadzone = std::clamp(gdz, 0, 35); if (gfxRead >= 13) { g_set.gyroAimStyle = std::clamp(gast, 0, 2); g_set.stickLeftDeadzone = std::clamp(dzl, 5, 35); g_set.stickRightDeadzone = std::clamp(dzr, 10, 75); } if (gfxRead >= 14) g_set.gyroHorizMode = std::clamp(ghm, 0, 2); if (gfxRead >= 18) { g_set.gyroCalibrated = gcal != 0; g_set.gyroBiasX = gbx; g_set.gyroBiasY = gby; g_set.gyroBiasZ = gbz; }
         }
+        const int read = std::fscanf(f, " vr %d %d %d %d %d %d %d %d", &distance, &size, &curve, &mode, &sensitivity, &follow, &offsetY, &offsetX);
+        int rumble = 1, expansion = 1;
+        if (std::fscanf(f, " pak %d %d", &rumble, &expansion) == 2) { g_set.rumblePak = rumble != 0; g_set.expansionPak = expansion != 0; }
         if (read >= 5) {
             g_set.vrFollow = follow != 0;
             if (read >= 8) { g_set.vrOffsetY = std::clamp(offsetY, 0, 100); g_set.vrOffsetX = std::clamp(offsetX, 0, 100); }
@@ -657,7 +662,7 @@ bool visible(int item) {
     if (g_vrPage) return item >= VR_BACK && item <= VR_SIDE;
     if (g_tunePage) return item >= DZ_BACK && item <= DZ_HORIZ_MODE;
     if (item == CLOSE || item == RESUME || item == RESET || (item >= TAB0 && item <= TAB4)) return true;
-    if (g_tab == TAB_GENERAL) return (item >= SLOT1 && item <= LOAD) || item == VOLUME;
+    if (g_tab == TAB_GENERAL) return (item >= SLOT1 && item <= LOAD) || item == VOLUME || item == RUMBLE_PAK || item == EXPANSION_PAK;
     if (g_tab == TAB_CONTROLS) {
 #ifndef N64_WINDOWS
         if (item == OPACITY || item == TOGGLE_PAD) return true;
@@ -857,7 +862,10 @@ void composePanel(Painter& p, float height) {
         p.icon(I_SPEAKER, 76.f, kBoxes[VOLUME].y + 36.f, 44.f);
         slider(p, VOLUME, g_set.volume);
         p.text(std::to_string(g_set.volume) + " %", 852.f, kBoxes[VOLUME].y + 47.f, 30.f, kWhite, j.alignRight);
-        p.text("Guardado automático por juego (Game ID)", 450.f, 756.f, 24.f, kDim, j.alignCenter);
+        p.text("Guardado automático por juego (Game ID)", 450.f, 750.f, 24.f, kDim, j.alignCenter);
+        button(p, RUMBLE_PAK, g_set.rumblePak ? "☑ Rumble Pak" : "☐ Rumble Pak", g_set.rumblePak, PIECE_COUNT, 27.f);
+        button(p, EXPANSION_PAK, g_set.expansionPak ? "☑ Expansion Pak" : "☐ Expansion Pak", g_set.expansionPak, PIECE_COUNT, 27.f);
+        p.text("Los accesorios se aplican al reiniciar el juego", 450.f, 896.f, 22.f, kDim, j.alignCenter);
     } else if (g_tab == TAB_CONTROLS) {
         composeControlsTab(p);
     } else if (g_tab == TAB_GYRO) {
@@ -1090,6 +1098,8 @@ MenuAction activate(int item) {
         case GYRO_DEADZONE: g_set.gyroDeadzone = (g_set.gyroDeadzone >= 30) ? 0 : g_set.gyroDeadzone + 5; return changed();
         case GYRO_CALIB: g_gyroRecalibReq.store(true); menu_set_status("Giroscopio calibrado y centrado"); return MenuAction::None;
         case SHOW_FPS: g_set.showFps = !g_set.showFps; return changed();
+        case RUMBLE_PAK: g_set.rumblePak = !g_set.rumblePak; menu_set_status("Reinicia el juego para aplicar"); return changed();
+        case EXPANSION_PAK: g_set.expansionPak = !g_set.expansionPak; menu_set_status("Reinicia el juego para aplicar"); return changed();
         case FRAME_RATE: {
             if (!g_fpsAdjustable) return MenuAction::None;
             const int next = shownFps() == 60 ? 30 : 60;
@@ -1119,6 +1129,11 @@ int sliderValue(int item, float x) {
 }
 
 }  // namespace
+
+void menu_load_settings(const char* dataDir) {
+    if (dataDir) g_cfgPath = std::string(dataDir) + "/menu.cfg";
+    loadSettings();
+}
 
 void menu_init(struct android_app* app) {
     g_app = app;
@@ -1316,7 +1331,7 @@ MenuAction menu_key(MenuKey key) {
 
     std::vector<int> nav{ TAB0 + g_tab, CLOSE };
     if (g_tab == TAB_GENERAL) {
-        nav.insert(nav.end(), { SLOT1, SLOT2, SLOT3, SAVE, LOAD, VOLUME });
+        nav.insert(nav.end(), { SLOT1, SLOT2, SLOT3, SAVE, LOAD, VOLUME, RUMBLE_PAK, EXPANSION_PAK });
     } else if (g_tab == TAB_CONTROLS) {
 #ifndef N64_WINDOWS
         nav.insert(nav.end(), { OPACITY, TOGGLE_PAD });

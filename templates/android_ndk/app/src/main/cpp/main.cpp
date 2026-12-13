@@ -696,6 +696,10 @@ static uint8_t pakCrc(const uint8_t* data) {
     return crc;
 }
 
+// Motor del Rumble Pak: lo aplica cada plataforma (mando XInput / DualSense en Windows, vibrador en Android)
+extern "C" void n64_set_rumble(int on);
+static uint8_t g_rumbleProbe = 0;  // ultimo valor escrito en el bloque 0x8000 (osMotorInit lo relee)
+
 static bool joybusCommand(int channel, const uint8_t* cmd, int tx, uint8_t* res, int rx) {
     if (tx < 1) return false;
     if (channel == 0) {  // mando en el puerto 1
@@ -703,11 +707,16 @@ static bool joybusCommand(int channel, const uint8_t* cmd, int tx, uint8_t* res,
         if ((cmd[0] == 0x02 && tx >= 3 && rx >= 33) || (cmd[0] == 0x03 && tx >= 35 && rx >= 1)) {  // leer / escribir el accesorio
             const uint32_t address = (((uint32_t)cmd[1] << 8) | cmd[2]) & 0xFFE0u;  // los 5 bits bajos son su CRC
             std::lock_guard<std::mutex> lk(g_saveMutex);
-            const bool inPak = address + 32u <= g_pak.data.size();  // por encima (0x8000) se sondea la vibracion: ceros
+            const bool inPak = address + 32u <= g_pak.data.size();  // por encima: vibracion (0x8000 sondeo, 0xC000 motor)
+            // El mando 1 se presenta a la vez como Controller Pak (memoria, por debajo de 0x8000) y como Rumble Pak
+            const bool rumble = menu_settings().rumblePak;
             if (cmd[0] == 0x02) {
-                if (inPak) std::memcpy(res, g_pak.data.data() + address, 32); else std::memset(res, 0, 32);
+                if (inPak) std::memcpy(res, g_pak.data.data() + address, 32);
+                else std::memset(res, rumble && address == 0x8000u && g_rumbleProbe == 0x80u ? 0x80 : 0, 32);
                 res[32] = pakCrc(res);
             } else {
+                if (address == 0x8000u) g_rumbleProbe = cmd[3 + 31];
+                if (address == 0xC000u && rumble) n64_set_rumble(cmd[3 + 31] != 0);
                 if (inPak && std::memcmp(g_pak.data.data() + address, cmd + 3, 32) != 0) { std::memcpy(g_pak.data.data() + address, cmd + 3, 32); g_pak.dirty = true; }
                 res[0] = pakCrc(cmd + 3);
             }
@@ -1800,7 +1809,10 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         setWord(0x300u, country == 'B' ? 2u : pal ? 0u : 1u);  // osTvType: PAL 0, NTSC 1, MPAL 2
         setWord(0x308u, 0xB0000000u);                          // osRomBase
         setWord(0x30Cu, 0u);                                   // osResetType: encendido en frio
-        setWord(0x318u, 0x00800000u);                          // osMemSize: 8 MiB (con Expansion Pak)
+        const uint32_t memSize = menu_settings().expansionPak ? 0x00800000u : 0x00400000u;
+        setWord(0x318u, memSize);                              // osMemSize: 8 MiB con Expansion Pak
+        if (cic == 6105) setWord(0x3F0u, memSize);             // donde lo deja el IPL3 del 6105
+        LOGI("Accesorios: Expansion Pak %s, Rumble Pak %s", menu_settings().expansionPak ? "puesto" : "quitado", menu_settings().rumblePak ? "puesto" : "quitado");
         // El CIC del cartucho (6101..6106): Conker (6105) no arranca su hilo principal si no lo lee en 0x80000310
         // (el IPL3 del 6106 escribe 6104: Yoshi's Story lo comprueba)
         if (cic >= 6101 && cic <= 6106) setWord(0x310u, cic == 6106 ? 6104u : (uint32_t)cic);
@@ -2317,6 +2329,36 @@ static void drawPad(EglState& e) {
 }
 
 static struct android_app* g_androidApp = nullptr;
+
+#ifndef N64_WINDOWS
+// El juego enciende y apaga el motor del Rumble Pak muchas veces por segundo: solo se llama a Java al cambiar
+extern "C" void n64_set_rumble(int on) {
+    static std::atomic<int> current{ 0 };
+    if (current.exchange(on ? 1 : 0) == (on ? 1 : 0) || !g_androidApp) return;
+    JavaVM* vm = g_androidApp->activity->vm;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attached = true;
+    }
+    jobject activity = g_androidApp->activity->clazz;
+    jclass activityClass = env->GetObjectClass(activity);
+    jstring service = env->NewStringUTF("vibrator");
+    jobject vibrator = env->CallObjectMethod(activity, env->GetMethodID(activityClass, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"), service);
+    if (vibrator && !env->ExceptionCheck()) {
+        jclass vibratorClass = env->GetObjectClass(vibrator);
+        if (on) env->CallVoidMethod(vibrator, env->GetMethodID(vibratorClass, "vibrate", "(J)V"), (jlong)2000);  // se corta al apagar
+        else env->CallVoidMethod(vibrator, env->GetMethodID(vibratorClass, "cancel", "()V"));
+        env->DeleteLocalRef(vibratorClass);
+        env->DeleteLocalRef(vibrator);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(service);
+    env->DeleteLocalRef(activityClass);
+    if (attached) vm->DetachCurrentThread();
+}
+#endif
 static void renderFrame(EglState& e, uint32_t frameIdx) {
     if (e.display == EGL_NO_DISPLAY || (e.surface == EGL_NO_SURFACE && !g_xrRendering)) return;
     // La ventana puede cambiar de tamano tras crearse la superficie (rotacion al volver de segundo plano)
@@ -3065,6 +3107,7 @@ extern "C" void android_main(struct android_app* state) {
     rcp_hle_gl_lost(); menu_gl_lost();  // los objetos GL que hubiera son de otro contexto
     g_activityResumed = true; g_hasFocus = true;
     if (!s_gameStarted) {
+        menu_load_settings(state->activity->internalDataPath);
         if (state->activity->assetManager) { loadRomFromAssets(state->activity->assetManager); loadControlsAtlas(state); }
         rcp_hle_init();
         loadSaves(state->activity->internalDataPath);

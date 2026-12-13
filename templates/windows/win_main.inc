@@ -127,6 +127,9 @@ int g_keyboardStickX = 0, g_keyboardStickY = 0;
 
 typedef DWORD(WINAPI* XInputGetStateFn)(DWORD, XINPUT_STATE*);
 XInputGetStateFn g_xinputGetState = nullptr;
+typedef DWORD(WINAPI* XInputSetStateFn)(DWORD, XINPUT_VIBRATION*);
+XInputSetStateFn g_xinputSetState = nullptr;
+std::atomic<int> g_rumbleWanted{ 0 };
 bool g_xinputTried = false;
 WORD g_lastPadButtons = 0;
 int g_lastStickStep = 0;
@@ -279,7 +282,7 @@ bool pollXInput() {
     if (!g_xinputTried) {
         g_xinputTried = true;
         for (const char* name : { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" })
-            if (HMODULE lib = LoadLibraryA(name)) { g_xinputGetState = reinterpret_cast<XInputGetStateFn>(GetProcAddress(lib, "XInputGetState")); if (g_xinputGetState) break; }
+            if (HMODULE lib = LoadLibraryA(name)) { g_xinputGetState = reinterpret_cast<XInputGetStateFn>(GetProcAddress(lib, "XInputGetState")); g_xinputSetState = reinterpret_cast<XInputSetStateFn>(GetProcAddress(lib, "XInputSetState")); if (g_xinputGetState) break; }
     }
     if (!g_xinputGetState) return false;
     XINPUT_STATE state{}; DWORD activeIdx = 4;
@@ -288,6 +291,15 @@ bool pollXInput() {
 
     char idxBuf[32]; std::snprintf(idxBuf, sizeof(idxBuf), "slot %lu", activeIdx);
     setActivePadSource(ActivePadSource::XInput, idxBuf);
+    {
+        static int applied = 0;
+        const int wanted = menu_is_open() ? 0 : g_rumbleWanted.load();
+        if (wanted != applied && g_xinputSetState) {
+            XINPUT_VIBRATION vibration{ (WORD)(wanted ? 48000 : 0), (WORD)(wanted ? 32000 : 0) };
+            g_xinputSetState(activeIdx, &vibration);
+            applied = wanted;
+        }
+    }
 
     const XINPUT_GAMEPAD& pad = state.Gamepad; const WORD buttons = pad.wButtons;
     float x = pad.sThumbLX / 32767.f, y = pad.sThumbLY / 32767.f;
@@ -350,6 +362,11 @@ bool pollDualSense() {
     n64_win::DualSenseState st{};
     if (!g_dualsense.poll(st) || !st.connected) { g_dsPrevMenuBtn = false; g_dsPrevMenuMask = 0; g_dsLastStickStep = 0; return false; }
     g_dsState = st;
+    {
+        static int applied = 0;
+        const int wanted = menu_is_open() ? 0 : g_rumbleWanted.load();
+        if (wanted != applied && g_dualsense.setFeedback(wanted ? 180 : 0, wanted ? 120 : 0)) applied = wanted;
+    }
     static float s_biasX = 0.f, s_biasY = 0.f, s_biasZ = 0.f;
     static double s_calSumX = 0.0, s_calSumY = 0.0, s_calSumZ = 0.0;
     static int s_calCount = 0;
@@ -632,6 +649,9 @@ LONG WINAPI crashFilter(EXCEPTION_POINTERS* info) {
 
 }  // namespace
 
+// Pedido por el juego (Rumble Pak emulado); lo aplica el hilo de entrada al mando conectado
+extern "C" void n64_set_rumble(int on) { g_rumbleWanted.store(on); }
+
 #include "imgui_menu.inc"
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
@@ -652,6 +672,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
     g_winApp.activity = &g_activity; g_nativeWindow.hwnd = g_hwnd; g_winApp.window = &g_nativeWindow;
     g_androidApp = &g_winApp; tl_uiGeneration = ++g_uiOwner; g_activityResumed = true; g_hasFocus = true;
 
+    menu_load_settings(g_activity.internalDataPath);
     if (!loadRomFromAssets(g_activity.assetManager)) { MessageBoxW(g_hwnd, L"No se encuentra assets\\normalized.z64 junto al .exe.", L"N64 Recomp", MB_ICONERROR); return 1; }
     if (g_romCopy.size() > 0x33) {
         std::string title((const char*)g_romCopy.data() + 0x20, 20);

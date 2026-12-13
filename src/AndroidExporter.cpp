@@ -1840,6 +1840,18 @@ copiedCount++;
                             for (const char* needle : ch.needles) match = match && body.find(needle) != std::string::npos;
                             if (!match) continue;
                             std::string hook = std::string("\n    ") + ch.name + "(rdram, ctx); return;";
+                            // osContInit deja en __osMaxControllers cuantos puertos sondear (`sb 4`). Sin el, las consultas
+                            // del Controller Pak y del Rumble Pak salen vacias ("no controller pak")
+                            std::smatch max;
+                            static const std::regex maxControllers(R"(addiu\s+\$(\w+), \$zero, 0x4\n[\s\S]{0,400}?lui\s+\$at, 0x([0-9A-F]+)\n[\s\S]{0,400}?sb\s+\$\1, (-?)0x([0-9A-F]+)\(\$at\))");
+                            if (std::string(ch.name) == "n64_os_cont_init" && std::regex_search(body, max, maxControllers))
+                            {
+                                const long low = std::stol(max[4].str(), nullptr, 16) * (max[3].length() ? -1 : 1);
+                                char write[96];
+                                std::snprintf(write, sizeof(write), "\n    n64_mem_write8(rdram, (uint64_t)(int64_t)(int32_t)0x%08Xu, 4);",
+                                              static_cast<uint32_t>((std::stoul(max[2].str(), nullptr, 16) << 16) + low));
+                                hook = write + hook;
+                            }
                             fullC.insert(bodyStart + 1, hook);
                             bodyEnd += hook.size();
                             modifiedOs = true;

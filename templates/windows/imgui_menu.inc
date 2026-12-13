@@ -346,6 +346,12 @@ void menu_win_imgui_render(int width, int height) {
                 else ImGui::TextDisabled("Ranura %d: %s", s.slot + 1, menu_slot_info_text(s.slot));
 
                 ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+                if (ImGui::Checkbox("Rumble Pak (vibración)", &s.rumblePak)) notifyImGuiSettingsChanged();
+                ImGui::SameLine(innerW * 0.52f);
+                if (ImGui::Checkbox("Expansion Pak (8 MB)", &s.expansionPak)) notifyImGuiSettingsChanged();
+                ImGui::TextDisabled("Los accesorios se aplican al reiniciar el juego");
+
+                ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
                 drawAtlasIcon(IC_SPEAKER, 28.f * sc); ImGui::SameLine(); ImGui::TextDisabled("Audio");
                 ImGui::Spacing();
                 ImGui::SetNextItemWidth(innerW - 90.f * sc);

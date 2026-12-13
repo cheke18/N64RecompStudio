@@ -79,6 +79,8 @@ struct MenuSettings {
     int msaaSamples = 2;      // 0, 2, 4
     bool shaderCache = true;  // cache binaria de shaders por juego
     bool showFps = true;      // contador de FPS en esquina
+    bool rumblePak = true;    // Rumble Pak en el mando 1 (convive con el Controller Pak)
+    bool expansionPak = true; // 8 MiB de RAM (osMemSize); el juego lo lee al arrancar
     int gyroMode = 1;         // 0=Off, 1=Al mantener boton, 2=Siempre
     int gyroTriggerPad = 7;   // PadInput activador (7 = PAD_L2)
     int gyroSensitivity = 80; // 40..200 %
@@ -103,6 +105,8 @@ struct MenuSettings {
 constexpr int kMenuSlots = 3;
 
 void menu_init(struct android_app* app);
+// Solo los ajustes guardados: el arranque los necesita (Expansion Pak) antes de cargar la ROM
+void menu_load_settings(const char* dataDir);
 const MenuSettings& menu_settings();
 MenuSettings& menu_settings_mut();
 void menu_save_settings_now();

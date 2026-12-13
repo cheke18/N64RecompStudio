@@ -621,3 +621,10 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - main.cpp (`n64_os_recv_mesg`): un `osRecvMesg` NOBLOCK que no halla mensaje pasa por `gsched::checkpoint`. Lamborghini sondea en bucle en su hilo principal y solo perdia el turno con el vigilante (100 ms): 4 FPS y aviso "no entrega el turno". Ahora 39 FPS y corre la demo; Nuclear Strike 64 pasa de pantalla congelada a 60 FPS con menu.
 - Mismo aviso y sin arreglar todavia: NBYE, NWIE, NHGE (4 FPS), NJFE, NMKE, NPXE, NRUE, NTHE, NWWE, NTIE (NCTE y NSKE ya no avisan pero siguen sin imagen util).
 - Regresion NSME 29.9, NGEE 59.2, NFXE 30.0, NKTE 29.9; audio normal.
+
+## 2026-12-13 (12) — Rumble Pak y Expansion Pak (casillas, activados por defecto) y __osMaxControllers
+- `MenuSettings.rumblePak/expansionPak` (true); linea `pak R E` en menu.cfg. Casillas en General (menu Android y ImGui de Windows), se aplican al reiniciar. `menu_load_settings` se llama ANTES de `loadRomFromAssets` (menu_init llega tarde para osMemSize). 6105: osMemSize tambien en 0x3F0.
+- Rumble: el mando 1 responde a la vez como Controller Pak (< 0x8000) y Rumble Pak (sonda 0x8000, motor 0xC000) → `n64_set_rumble`. Windows: XInput/DualSense en win_main.inc (win_entry.cpp es un resto que no se exporta). Android: vibrador por JNI + permiso VIBRATE. Quest: sin hapticos.
+- AndroidExporter: al sustituir osContInit por el HLE se escribe `__osMaxControllers = 4` (patron `sb 4`); sin ello las consultas de accesorios salian vacias y Lamborghini decia "No Controller Pak". Star Fox 64 ya detecta el Rumble Pak (traza).
+- menu.cfg: la linea gfx escribia 13 de 18 valores (se perdia la calibracion del giroscopio) y los ajustes `vr` nunca se leian (se buscaban antes que `gfx`).
+- Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK. Vibracion fisica sin probar (no comprobable desde aqui).
