@@ -665,3 +665,7 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - main.cpp: osStartThread desde el contexto de arranque ya no vuelve (libultra despacha). El descompresor llamaba al juego con `j`, al volver repetia el arranque (183 veces). Se sale con longjmp (leaveBootContext) sin marcar fallo.
 - Resultado: titulo y menu principal a 30 FPS. Pendiente: cuadros de texto salen como barras blancas.
 - Regresion NSME 30.0, NGEE 59.2, NFXE 30.1, NKTE 30.1; audio normal; sintaxis arm64 OK (main.cpp, mips_interp.cpp).
+
+## 2026-12-13 (19) — Modo de dibujo de 32 bits ignorado (textos en barras blancas)
+- rcp_hle.cpp G_SETOTHERMODE_L/H (F3DEX2): un campo de 32 bits (E200001F) se descartaba por `len < 32`, el modo quedaba a 0 y sin transparencia. Ahora `len <= 32`. Mario Tennis: textos y menu completos. Afecta a cualquier F3DEX2 que fije el modo entero.
+- Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9, capturas revisadas; audio normal; sintaxis arm64 OK.

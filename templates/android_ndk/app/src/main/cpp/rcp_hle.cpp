@@ -1097,9 +1097,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xD9u) g_geomMode = (g_geomMode & (w0 & 0x00FFFFFFu)) | w1;
             else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }
             else if (op == 0xE2u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_L
-                if (sft >= 0 && len < 32u) { uint32_t m = ((1u<<len)-1u) << sft; g_otherL = (g_otherL & ~m) | (w1 & m); } }
+                if (sft >= 0 && len <= 32u) { uint32_t m = len == 32u ? 0xFFFFFFFFu : ((1u<<len)-1u) << sft; g_otherL = (g_otherL & ~m) | (w1 & m); } }
             else if (op == 0xE3u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_H
-                if (sft >= 0 && len < 32u) { uint32_t m = ((1u<<len)-1u) << sft; g_otherH = (g_otherH & ~m) | (w1 & m); g_texDirty = true; } }
+                if (sft >= 0 && len <= 32u) { uint32_t m = len == 32u ? 0xFFFFFFFFu : ((1u<<len)-1u) << sft; g_otherH = (g_otherH & ~m) | (w1 & m); g_texDirty = true; } }
             else if (op == 0xDCu && (w0&0xFFu)==10u) { int idx = (int)(((w0>>8)&0xFFu)*8u) / 24;  // G_MV_LIGHT: 0,1 = ejes de reflejo
                 if (idx >= 2) loadLight(rdram, resolveAddr(w1), idx - 2); else loadVector(rdram, resolveAddr(w1), g_lookat[idx]); }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==10u) setLightColor((w0&0xFFFFu), 24u, w1);  // G_MW_LIGHTCOL
