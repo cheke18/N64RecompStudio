@@ -121,7 +121,9 @@ thread_local SigEntry t_sig[kSigCache];
 
 // 0 = nada que hacer, 1 = el gancho solo observo (sigue el codigo del juego), 2 = el gancho sustituyo a la funcion
 int applyLibultraHook(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
-    if (vram < 0x80000400u || vram >= 0x80800000u) return 0;
+    // El codigo que la TLB mapea abajo (Acclaim / Iguana: 0x00100400 -> RAM 0) lleva la misma libultra
+    const bool mapped = vram < 0x80000000u && n64_tlb_lookup(vram) < 0x00800000u;
+    if (!mapped && (vram < 0x80000400u || vram >= 0x80800000u)) return 0;
     uint32_t check = 2166136261u;
     for (uint32_t i = 0; i < 12; ++i) {
         uint32_t w = 0;

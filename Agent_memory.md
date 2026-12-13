@@ -633,3 +633,12 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - El logo 3D salia a trozos: MK64 (F3DEX 0.95) dibuja casi todo con `G_QUAD` 0xB5 (indices x2 en w1) y rcp_hle.cpp solo lo atendia con `!ex` (601 caras ignoradas en un fotograma). Ahora vale tambien para F3DEX, salvo en L3DEX (ahi 0xB5 es una linea).
 - Verificado: logo completo girando, titulo y demo. Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK.
 - Visto y sin contrastar con consola: en el paso titulo -> demo (~20 s) hay un instante con la imagen reducida arriba a la izquierda sobre blanco.
+
+## 2026-12-13 (14) — Codigo mapeado con TLB: libultra reconocida y firmas que no se pasan de la funcion
+- Tanda de 82 fallidos tras (12)/(13): recuperados NFDE, NK4E, NP9E, NTME, NTEA (capturas verificadas); ninguno pierde.
+- mips_interp.cpp: los ganchos de libultra por firma valen tambien en direcciones bajas que la TLB mapea sobre la RAM (Acclaim/Iguana corre en 0x00100400 -> RAM 0; antes chocaba con el `eret` de __osDispatchThread).
+- main.cpp (osCreateThread): la entrada virtual solo se pasa a KSEG0 si coinciden los 28 bits bajos (si no, los `jal` caen 1 MiB arriba).
+- libultra_sig.h: el analisis de una firma termina tambien en el salto hacia atras de un bucle (el gestor de dispositivos se leia junto a la funcion siguiente, pasaba por osJamMesg y su hilo terminaba).
+- Pendiente NCOE/NCYE/NQ9E/NQBE/NQCE: paginacion bajo demanda (el hilo de OS_EVENT_FAULT carga la pagina y la mapea); NCOE ya llega a 181 cargas y muere en `jal 0x00227BC0`. Haria falta simular el fallo de TLB (BadVAddr/Cause en el OSThread, __osFaultedThread, mensaje y reanudacion).
+- Pendiente NIJE/NNAE (Factor 5): el arranque mapea la RAM en 0x40000000 y salta alli (nada recompilado en esa zona).
+- Regresion NSME 29.9, NGEE 59.2, NFXE 30.0, NKTE 30.1; audio normal; sintaxis arm64 OK.

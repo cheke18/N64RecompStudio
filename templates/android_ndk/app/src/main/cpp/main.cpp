@@ -258,9 +258,12 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
     // virtual 0x002xxxxx (codigo enlazado con TLB, Acclaim): se conserva; la tabla la resuelve y el interprete la lee por la TLB
     if (!n64_vram_shift && entry < 0x80000000u && g_n64TlbUsed != 0) {
         const uint32_t mapped = n64_tlb_lookup(entry);
-        if (mapped != 0xFFFFFFFFu && mapped < 0x00800000u) entry = 0x80000000u | mapped;
+        // Solo si los `jal` del codigo siguen valiendo en KSEG0 (mismos 28 bits bajos). Con 0x00100000 -> RAM 0 se
+        // conserva la direccion virtual: desde KSEG0 sus llamadas caerian 1 MiB mas arriba
+        if (mapped < 0x00800000u && ((mapped ^ entry) & 0x0FFFFFFFu) == 0) entry = 0x80000000u | mapped;
     }
-    if (!isCodeAddress(entry)) { LOGI("osCreateThread ignorado: entry=0x%08X (TLB %u paginas)", entry, g_n64TlbUsed); return; }
+    const bool tlbCode = entry < 0x80000000u && g_n64TlbUsed != 0 && n64_tlb_lookup(entry) < 0x00800000u;
+    if (!tlbCode && !isCodeAddress(entry)) { LOGI("osCreateThread ignorado: entry=0x%08X (TLB %u paginas)", entry, g_n64TlbUsed); return; }
     {
         std::lock_guard<std::mutex> lk(g_osThreadMutex);
         auto& slot = g_osThreads[tAddr & 0x007FFFFFu];

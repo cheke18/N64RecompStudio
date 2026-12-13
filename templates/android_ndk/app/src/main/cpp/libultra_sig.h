@@ -357,7 +357,11 @@ inline Match classify(Fetch&& fetch, uint32_t vram) {
             const int32_t distance = static_cast<int16_t>(w & 0xFFFFu);
             if (distance > 0) farthest = (std::max)(farthest, i + 1u + static_cast<uint32_t>(distance));
         }
-        if (w == 0x03E00008u && i >= farthest) {  // jr $ra y su hueco de retardo
+        // Un bucle sin salida (el hilo de los gestores de libultra) acaba en un salto hacia atras: sin parar ahi se leia la
+        // funcion siguiente y se confundia con ella (el gestor del cartucho pasaba por osJamMesg)
+        const bool loopsBack = (op == 2u && ((w & 0x03FFFFFFu) << 2) <= ((vram + i * 4u) & 0x0FFFFFFFu)) ||
+                               ((w >> 16) == 0x1000u && static_cast<int16_t>(w & 0xFFFFu) < 0);
+        if ((w == 0x03E00008u || loopsBack) && i >= farthest) {  // fin de la rutina y su hueco de retardo
             uint32_t slot = 0;
             if (fetch(vram + (i + 1u) * 4u, slot)) {
                 detail::format(vram + (i + 1u) * 4u, slot, t.body, t.code);
