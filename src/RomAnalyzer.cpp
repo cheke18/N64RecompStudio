@@ -1943,6 +1943,73 @@ namespace
         return found;
     }
 
+    // GCC (Paper Mario) deja casos de un `switch` despues del `jr ra`: la funcion se cortaba ahi, N64Recomp truncaba la
+    // tabla de saltos en el primer destino de fuera y el `switch` acababa en switch_error. Devuelve el tamano que cubre
+    // los destinos de las tablas de la funcion (`sltiu idx, N` + `lui` / `lw` + `jr`), o el mismo si no hay que alargarla
+    uint32_t sizeWithJumpTables(const std::vector<uint8_t>& image, const CodeRange& range, uint32_t start, uint32_t size)
+    {
+        constexpr uint32_t kReach = 0x4000u;
+        if (start < range.vramStart) return size;
+        auto word = [&](uint32_t vram, uint32_t& out) {
+            const size_t off = range.romStart + (vram - range.vramStart);
+            if (vram < range.vramStart || (vram & 3u) || off + 4 > image.size()) return false;
+            out = (static_cast<uint32_t>(image[off]) << 24) | (static_cast<uint32_t>(image[off + 1]) << 16) |
+                  (static_cast<uint32_t>(image[off + 2]) << 8) | static_cast<uint32_t>(image[off + 3]);
+            return true;
+        };
+        uint32_t end = start + size;
+        for (uint32_t cur = start; cur < end; cur += 4)
+        {
+            uint32_t jr = 0;
+            if (!word(cur, jr)) return size;
+            const uint32_t target = (jr >> 21) & 31u;
+            if ((jr >> 26) != 0 || (jr & 0x3Fu) != 0x08u || target == 31u) continue;
+            // Hacia atras: `lw jr, lo(base)`, quiza `addu base, a, b`, y `lui` (+ `addiu`) sobre uno de ellos (GCC lo saca
+            // fuera del bucle), ademas del `sltiu` con el numero de casos
+            uint32_t count = 0, base = 32u, low = 0, table = 0, candidates = 0;
+            uint32_t added[32] = {};
+            for (uint32_t back = 4; back <= 128 && cur >= start + back; back += 4)
+            {
+                uint32_t w = 0;
+                if (!word(cur - back, w)) break;
+                const uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u, rd = (w >> 11) & 31u;
+                const uint32_t simm = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu)));
+                if (base == 32u && op == 0x23u && rt == target) { base = rs; low = simm; candidates = 1u << rs; }
+                else if (!table && candidates == (1u << (base & 31u)) && base != 32u && op == 0 && (w & 0x3Fu) == 0x21u && rd == base) candidates = (1u << rs) | (1u << rt);
+                else if (!table && op == 0x09u && rs == rt && (candidates & (1u << rt))) added[rt] += simm;
+                else if (!table && op == 0x0Fu && (candidates & (1u << rt))) table = (w << 16) + added[rt] + low;
+                else if (!count && op == 0x0Bu) count = w & 0xFFFFu;
+                if (table && count) break;
+            }
+            if (!table || !count || count > 512u) continue;
+            uint32_t farthest = 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uint32_t entry = 0;
+                if (!word(table + i * 4u, entry) || entry < start || entry - start >= kReach || (entry & 3u)) { farthest = 0; break; }
+                farthest = (std::max)(farthest, entry);
+            }
+            if (farthest < end) continue;
+            // Hasta el primer `jr ra` que deja dentro los casos y todos los saltos condicionales
+            uint32_t reach = farthest, found = 0;
+            for (uint32_t at = start; at - start < kReach; at += 4)
+            {
+                uint32_t w = 0;
+                if (!word(at, w)) break;
+                const uint32_t op = w >> 26;
+                if ((op >= 0x04 && op <= 0x07) || (op >= 0x14 && op <= 0x17) || op == 0x01 || (op == 0x11 && ((w >> 21) & 31u) == 8u))
+                {
+                    const uint32_t to = at + 4 + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu)) * 4);
+                    if (to > reach && to - start < kReach) reach = to;
+                }
+                const bool jumpsBack = (w >> 16) == 0x1000u && (w & 0x8000u) != 0;
+                if (at >= reach && (w == 0x03E00008u || jumpsBack || op == 0x02u)) { found = at + 8; break; }
+            }
+            if (found > end) end = found;
+        }
+        return end - start;
+    }
+
     void writeFunctionEntry(std::ofstream& out, uint32_t vram, uint32_t size, uint32_t block = 0)
     {
         out << "    { name = \"func_" << std::hex << std::nouppercase << vram << std::dec;
@@ -2016,8 +2083,9 @@ bool RomAnalyzer::exportToml(const std::string& outputPath, TaskProgress* task) 
     {
         // Por debajo solo hay entry.s; con carga en 0x80000400 (6102 / 6103) bootproc esta justo despues
         if (func.vramAddress < ((baseVram & 0xF0000000u) | 0x450u) || func.vramAddress >= mainLimit || belongsElsewhere(func.vramAddress)) continue;
-        writeFunctionEntry(out, func.vramAddress, func.size);
-        known[func.vramAddress] = func.size;
+        const uint32_t size = code.empty() ? func.size : sizeWithJumpTables(image, code.front(), func.vramAddress, func.size);
+        writeFunctionEntry(out, func.vramAddress, size);
+        known[func.vramAddress] = size;
     }
     if (!code.empty())
     {
@@ -2025,9 +2093,14 @@ bool RomAnalyzer::exportToml(const std::string& outputPath, TaskProgress* task) 
         callers.insert(callers.end(), overlayCode.begin(), overlayCode.end());
         std::map<uint32_t, uint32_t> declared = known;
         for (const auto& fn : findMissingFunctions(image, code.front(), callers, known))
-            if (fn.first < mainLimit) { writeFunctionEntry(out, fn.first, fn.second); declared[fn.first] = fn.second; }
+            if (fn.first < mainLimit)
+            {
+                const uint32_t size = sizeWithJumpTables(image, code.front(), fn.first, fn.second);
+                writeFunctionEntry(out, fn.first, size);
+                declared[fn.first] = size;
+            }
         for (const auto& fn : gapLeafFunctions(image, code.front(), declared))
-            if (fn.first < mainLimit) writeFunctionEntry(out, fn.first, fn.second);
+            if (fn.first < mainLimit) writeFunctionEntry(out, fn.first, sizeWithJumpTables(image, code.front(), fn.first, fn.second));
     }
     out << "]\n";
 
@@ -2078,14 +2151,14 @@ bool RomAnalyzer::exportToml(const std::string& outputPath, TaskProgress* task) 
             for (const auto& fn : findMissingFunctions(image, range, callers, {}, refLimit, s.size)) referenced = referenced || fn.first == s.vram;
             if (first != all.end() && !referenced) prologues.insert(*first);
         }
-        std::map<uint32_t, uint32_t> declared = prologues;
-        for (const auto& fn : prologues) writeFunctionEntry(out, fn.first, fn.second, s.block);
-        for (const auto& fn : findMissingFunctions(image, range, callers, prologues, refLimit, s.size))
-        {
-            writeFunctionEntry(out, fn.first, fn.second, s.block);
-            declared[fn.first] = fn.second;
-        }
-        for (const auto& fn : gapLeafFunctions(image, range, declared)) writeFunctionEntry(out, fn.first, fn.second, s.block);
+        std::map<uint32_t, uint32_t> declared;
+        auto write = [&](uint32_t vram, uint32_t size) {
+            declared[vram] = sizeWithJumpTables(image, range, vram, size);
+            writeFunctionEntry(out, vram, declared[vram], s.block);
+        };
+        for (const auto& fn : prologues) write(fn.first, fn.second);
+        for (const auto& fn : findMissingFunctions(image, range, callers, prologues, refLimit, s.size)) write(fn.first, fn.second);
+        for (const auto& fn : gapLeafFunctions(image, range, declared)) write(fn.first, fn.second);
         out << "]\n";
     }
     out.close();

@@ -30,7 +30,7 @@ static inline uint32_t n64_tlb_lookup(uint32_t vaddr) {
 
 static inline uint32_t n64_vaddr_to_paddr(uint32_t vaddr) {
     if (vaddr >= 0x80000000u && vaddr < 0xC0000000u) return vaddr & 0x1FFFFFFFu;
-    if (vaddr < 0x80000000u && g_n64TlbUsed != 0) {
+    if ((vaddr < 0x80000000u || vaddr >= 0xC0000000u) && g_n64TlbUsed != 0) {  // KUSEG y KSEG2 (Paper Mario: 0xE0200000)
         const uint32_t mapped = n64_tlb_lookup(vaddr);
         if (mapped != 0xFFFFFFFFu) return mapped;
     }

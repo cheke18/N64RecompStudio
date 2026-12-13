@@ -674,3 +674,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Solo A Bug's Life (NBYE) pasa a funcionar (50 FPS). Mario Tennis y Toy Story 2 se probaron aparte (ya funcionan).
 - NPXE salio en negro en la tanda (3 dibujos) y al repetir da lo de siempre (180, detenido en el texto legal): variacion, no regresion.
 - Pendiente: repasar los juegos que SI funcionaban con los cambios globales de hoy (arranque, modo de 32 bits, sd).
+
+## 2026-12-13 (21) — Paper Mario (NMQE) completo: casos de `switch` despues del `jr ra` (GCC)
+- RomAnalyzer.cpp sizeWithJumpTables: las funciones con tabla de saltos se alargan hasta cubrir sus destinos. N64Recomp truncaba la tabla en el primer destino fuera de la funcion (switch_error) y el motor de guiones evt recorria la memoria sin fin.
+- n64_mmio.h: KSEG2 (>= 0xC0000000) tambien pasa por la TLB (Paper Mario mapea 0xE0200000); correccion aparte, no era la causa.
+- NMQE: titulo y seleccion de partida a 60 FPS. Afecta a cualquier juego compilado con GCC: conviene repetir la tanda.
+- Regresion NSME 29.9, NGEE 58.8, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK.
