@@ -1510,6 +1510,10 @@ extern "C" void n64_os_ai_device_busy(uint8_t* rdram, recomp_context* ctx) {  //
     ctx->r2 = audio_out_pending_bytes() >= 16384u ? 1 : 0;
 }
 
+// Escribir en el cartucho no cambia la ROM, pero el PI retiene el valor y la lectura siguiente lo devuelve. Toy Story 2
+// pasa a libmus una direccion de la ROM como banco de efectos y el bucle solo termina gracias a esto (bit 32 = hay valor)
+static std::atomic<uint64_t> g_cartLatch{ 0 };
+
 extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     g_lastMmioRead = paddr;
     g_mmioOps++;
@@ -1537,8 +1541,11 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
         if (pending >= 16384u) st |= 0x80000000u;
         return st;
     }
+    if (paddr == 0x04600010u) g_cartLatch = 0;  // quien mira PI_STATUS ya esperó a que la escritura termine
     if (paddr == 0x0410000Cu || paddr == 0x04600010u || paddr == 0x04800018u) return 0;
     if (paddr >= 0x10000000u && paddr < 0x1FC00000u) {
+        const uint64_t latched = g_cartLatch.exchange(0);
+        if (latched >> 32) return (uint32_t)latched;
         uint32_t romOff = paddr - 0x10000000u;
         if (romOff + 4 <= g_romCopy.size()) return readBE32(g_romCopy.data() + romOff);
     }
@@ -1553,6 +1560,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     noteHotMmio(paddr);
 #endif
     if (paddr == 0x08010000u) { flashCommand(val); return; }
+    if (paddr >= 0x10000000u && paddr < 0x1FC00000u) g_cartLatch = (1ull << 32) | val;
     if (paddr == 0x04400004u) {
         const uint32_t origin = val & 0x007FFFFFu;
         static uint32_t s_buffer = 0;  // los dos campos entrelazados de un mismo cuadro estan a pocas lineas

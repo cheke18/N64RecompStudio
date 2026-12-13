@@ -653,3 +653,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - rcp_hle.cpp (G_SETSCISSOR): las resoluciones propias (>= 400, distintas de 320/640) se adoptan tambien si el recorte acaba en el ultimo pixel (ancho - 1). NKKE (480x360) salia ampliado; ahora completo.
 - Tanda de 74 tras (15), capturas verificadas: NGAE, NHXE, NMRE, NWVE, NR2E y NKKE pasan a funcionar. NWME solo borra la pantalla (un rectangulo por fotograma): es logica del juego detenida, no dibujo.
 - Regresion NSME 29.9, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK.
+
+## 2026-12-13 (17) — Toy Story 2 en negro: escrituras en el espacio del cartucho
+- El juego pasa a libmus una direccion de la ROM (0xB07F9C80, tablas de ondas) como banco de efectos. libmus hace bank->count/flags sobre ella; en consola la escritura en el cartucho se queda en el PI y la lectura siguiente la devuelve, asi el bucle termina. Aqui se leia la ROM (count enorme) y el bucle recorria la memoria.
+- main.cpp: g_cartLatch guarda la ultima palabra escrita en 0x10000000-0x1FBFFFFF; la devuelve la siguiente lectura de cartucho (una sola vez) y se olvida al leer PI_STATUS. NTHE pasa de negro a 30 FPS (textos legales y aviso de Controller Pak).
+- Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK. Pulsar A en NTHE no se probo (ventana sin foco).
