@@ -1174,10 +1174,12 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             }
         }
         else if (op == 0xEDu) {                                   // G_SETSCISSOR
-            // Resoluciones propias (Resident Evil 2: 512 o 436 de ancho): el recorte completo da la pantalla
+            // Resoluciones propias (Resident Evil 2: 512 o 436 de ancho; Knockout Kings 2000: 480x360, con el recorte
+            // acabado en el ultimo pixel): el recorte completo da la pantalla
             const uint32_t right = ((w1 >> 12) & 0xFFFu) / 4u, bottom = (w1 & 0xFFFu) / 4u;
-            if (g_colorWidth != 320u && g_colorWidth != 640u && g_colorWidth >= 400u && right == g_colorWidth && bottom >= 200u) {
-                g_screenW = (float)right; g_screenH = (float)bottom;
+            const uint32_t last = right + 1u == g_colorWidth ? 1u : 0u;
+            if (g_colorWidth != 320u && g_colorWidth != 640u && g_colorWidth >= 400u && right + last == g_colorWidth && bottom >= 200u) {
+                g_screenW = (float)g_colorWidth; g_screenH = (float)(bottom + last);
             }
             setScissor(w0, w1);
         }

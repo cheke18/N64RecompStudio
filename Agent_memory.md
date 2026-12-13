@@ -648,3 +648,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - NR2E pasa de negro a 30 FPS (menus y 3D verificados). NKIE avanza (tareas graficas y audio) pero el framebuffer es ruido. NBDE y NTHE, sin cambio.
 - NFQE (Razor Scooter) es inestable: 84 o 0 FPS con el mismo ejecutable.
 - Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 30.1; audio normal.
+
+## 2026-12-13 (16) — Pantallas de 480x360 recortadas (Knockout Kings 2000) y tanda tras (15)
+- rcp_hle.cpp (G_SETSCISSOR): las resoluciones propias (>= 400, distintas de 320/640) se adoptan tambien si el recorte acaba en el ultimo pixel (ancho - 1). NKKE (480x360) salia ampliado; ahora completo.
+- Tanda de 74 tras (15), capturas verificadas: NGAE, NHXE, NMRE, NWVE, NR2E y NKKE pasan a funcionar. NWME solo borra la pantalla (un rectangulo por fotograma): es logica del juego detenida, no dibujo.
+- Regresion NSME 29.9, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK.
