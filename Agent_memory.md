@@ -658,3 +658,10 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - El juego pasa a libmus una direccion de la ROM (0xB07F9C80, tablas de ondas) como banco de efectos. libmus hace bank->count/flags sobre ella; en consola la escritura en el cartucho se queda en el PI y la lectura siguiente la devuelve, asi el bucle termina. Aqui se leia la ROM (count enorme) y el bucle recorria la memoria.
 - main.cpp: g_cartLatch guarda la ultima palabra escrita en 0x10000000-0x1FBFFFFF; la devuelve la siguiente lectura de cartucho (una sola vez) y se olvida al leer PI_STATUS. NTHE pasa de negro a 30 FPS (textos legales y aviso de Controller Pak).
 - Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal; sintaxis arm64 OK. Pulsar A en NTHE no se probo (ventana sin foco).
+
+## 2026-12-13 (18) — Mario Tennis (NM8E) arranca: cuatro causas encadenadas
+- recomp.h SD: escribia sin traducir la direccion; el arranque borra RAM con sd por 0xA0000000 y el acceso mataba el hilo. Ahora usa n64_mem_write32 (no es una macro MEM_*).
+- AndroidExporter.cpp / libultra_sig.h: libultra de GCC con colas sin division (indice circular restando, sin `break 7`): osRecvMesg / osSendMesg no se enganchaban. El recompilador pega a osRecvMesg la cola de osRestoreInt (hasta ~103 instrucciones).
+- main.cpp: osStartThread desde el contexto de arranque ya no vuelve (libultra despacha). El descompresor llamaba al juego con `j`, al volver repetia el arranque (183 veces). Se sale con longjmp (leaveBootContext) sin marcar fallo.
+- Resultado: titulo y menu principal a 30 FPS. Pendiente: cuadros de texto salen como barras blancas.
+- Regresion NSME 30.0, NGEE 59.2, NFXE 30.1, NKTE 30.1; audio normal; sintaxis arm64 OK (main.cpp, mips_interp.cpp).

@@ -278,6 +278,14 @@ inline Match recognise(const detail::Text& t) {
             if (stores("$zero", "0x4") && stores("$a2", "0x10") && stores("$a3", "0x14") && any("0x18") && any("0x1C")) return replace("n64_os_set_timer");
         }
         const bool state = has(R"(sh \$\w+, 0x10\(\$)");
+        // Colas sin division (Mario Tennis): el indice circular se ajusta restando, asi que no hay `break 7`. osRecvMesg espera
+        // con la cola vacia y avanza `first`; osSendMesg espera con ella llena y no lo toca (osJamMesg si, y no se toma)
+        if (state && t.lines >= 30 && t.lines <= 120 && t.calls >= 3 && !has("break ") && has(R"(addiu \$\w+, \$zero, 0x8\n)") && has(R"(lw \$\w+, 0x14\(\$)"))
+        {
+            const bool first = has(R"(sw \$\w+, 0xC\(\$s\d\))");
+            if (first && has(R"(lw (\$\w+), 0x8\(\$s\d\)\nbne \1, \$zero, )")) return replace("n64_os_recv_mesg");
+            if (!first && has(R"(lw (\$\w+), 0x8\(\$s\d\)\nlw (\$\w+), 0x10\(\$s\d\)\nbne \1, \2, )")) return replace("n64_os_send_mesg");
+        }
         if (t.lines >= 45 && t.calls >= 4 && state && has("break 7") && has(R"(addiu \$\w+, \$zero, 0x8\n)") && has("mfhi") &&
             has(R"(lw \$\w+, 0x10\(\$)") && has(R"(lw \$\w+, 0x14\(\$)")) {
             const bool full = has(R"(slt \$\w+, \$\w+, \$\w+\n)");

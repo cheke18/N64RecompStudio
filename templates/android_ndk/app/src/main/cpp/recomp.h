@@ -100,9 +100,10 @@ typedef uint64_t gpr;
 #define MEM_B(offset, reg) n64_mem_read8(rdram, (uint64_t)((reg) + (offset)))
 #define MEM_BU(offset, reg) ((uint8_t)n64_mem_read8(rdram, (uint64_t)((reg) + (offset))))
 
+// Traduce la direccion como el resto de escrituras: el arranque de Mario Tennis borra la RAM con sd por KSEG1 (0xA0000000)
 #define SD(val, offset, reg) { \
-    *(uint32_t*)(rdram + ((((reg) + (offset) + 4)) - 0xFFFFFFFF80000000)) = (uint32_t)((gpr)(val) >> 0); \
-    *(uint32_t*)(rdram + ((((reg) + (offset) + 0)) - 0xFFFFFFFF80000000)) = (uint32_t)((gpr)(val) >> 32); \
+    n64_mem_write32(rdram, (uint64_t)((reg) + (offset) + 4), (uint32_t)((gpr)(val) >> 0)); \
+    n64_mem_write32(rdram, (uint64_t)((reg) + (offset) + 0), (uint32_t)((gpr)(val) >> 32)); \
 }
 
 static inline uint64_t load_doubleword(uint8_t* rdram, gpr reg, gpr offset) {

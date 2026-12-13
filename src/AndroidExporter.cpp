@@ -669,6 +669,14 @@ namespace
                 return "n64_os_set_timer";
         }
         const bool state = has(R"(sh \$\w+, 0x10\(\$)");
+        // Colas sin division (Mario Tennis): el indice circular se ajusta restando, asi que no hay `break 7`. osRecvMesg espera
+        // con la cola vacia y avanza `first`; osSendMesg espera con ella llena y no lo toca (osJamMesg si, y no se toma)
+        if (state && lines >= 30 && lines <= 120 && calls >= 3 && !has("break ") && has(R"(addiu \$\w+, \$zero, 0x8\n)") && has(R"(lw \$\w+, 0x14\(\$)"))
+        {
+            const bool first = has(R"(sw \$\w+, 0xC\(\$s\d\))");
+            if (first && has(R"(lw (\$\w+), 0x8\(\$s\d\)\nbne \1, \$zero, )")) return "n64_os_recv_mesg";
+            if (!first && has(R"(lw (\$\w+), 0x8\(\$s\d\)\nlw (\$\w+), 0x10\(\$s\d\)\nbne \1, \2, )")) return "n64_os_send_mesg";
+        }
         // Colas: el que no puede seguir queda en espera (estado 8) sobre la cola
         if (lines >= 45 && calls >= 4 && state && has("break 7") && has(R"(addiu \$\w+, \$zero, 0x8\n)") && has("mfhi") &&
             has(R"(lw \$\w+, 0x10\(\$)") && has(R"(lw \$\w+, 0x14\(\$)"))

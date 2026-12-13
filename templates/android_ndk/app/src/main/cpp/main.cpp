@@ -206,6 +206,19 @@ static void installFaultHandlers() {
 }
 #endif
 
+// Contexto de arranque (el codigo que corre antes del primer hilo del juego): se abandona con el mismo salto que un
+// fallo, pero sin contarlo como tal
+static thread_local bool t_bootContext = false, t_bootLeft = false;
+static void leaveBootContext() {
+    t_bootLeft = true;
+    t_inCpu = 0;
+#ifdef N64_WINDOWS
+    longjmp(t_jmpBuf, 1);
+#else
+    siglongjmp(t_jmpBuf, 1);
+#endif
+}
+
 #include <map>
 #include <mutex>
 struct OsThreadInfo { uint32_t id; uint32_t entry; uint32_t arg; uint32_t sp; bool started; };
@@ -1274,7 +1287,10 @@ extern "C" void n64_os_start_thread(uint8_t* rdram, recomp_context* ctx) {  // (
     n64_mem_write16(rdram, thread + 0x10u, 2u);  // OS_STATE_RUNNABLE
     if (gsched::start(key)) std::thread(runOsThreadEntry, key, info.id, info.entry, info.arg, info.sp).detach();
     gsched::signal();
-    if (gsched::isGuest()) gsched::checkpoint(lk);
+    if (gsched::isGuest()) { gsched::checkpoint(lk); return; }
+    // Desde el arranque (todavia sin hilo actual) libultra despacha y no vuelve nunca. Si volviera, el codigo de arranque
+    // se repetiria creando los hilos sin fin (Mario Tennis, cuyo descompresor llama al juego con `j`)
+    if (t_bootContext) { lk.unlock(); leaveBootContext(); }
 }
 
 extern "C" void n64_os_set_thread_pri(uint8_t* rdram, recomp_context* ctx) {  // (OSThread* o NULL, prioridad)
@@ -1921,6 +1937,7 @@ static void cpuThreadMain() {
     }
     g_cpuRunning = true;
     savestate::threadBegin(0, &ctx);
+    t_bootContext = true;
     if (N64_SIGSETJMP() == 0) {
         t_inCpu = 1;
         if (entryFn) {
@@ -1968,7 +1985,8 @@ static void cpuThreadMain() {
         }
         t_inCpu = 0;
     }
-    else { t_inCpu = 0; g_cpuFaulted = true; }
+    else { t_inCpu = 0; if (!t_bootLeft) g_cpuFaulted = true; }
+    t_bootContext = false;
     savestate::threadEnd();
     g_cpuRunning = false;
 }
