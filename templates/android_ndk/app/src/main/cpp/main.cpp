@@ -1011,7 +1011,12 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             ctx->r2 = 0;
             return;
         }
-        if (flag != 1) { ctx->r2 = -1; return; }
+        if (flag != 1) {
+            // Sondeo sin bloqueo en bucle (Automobili Lamborghini): en la consola la interrupcion que llena otra cola desaloja
+            // al hilo que sondea; aqui, sin este punto de relevo, esperaba los 100 ms del vigilante en cada vuelta
+            if (scheduled) gsched::checkpoint(lk);
+            ctx->r2 = -1; return;
+        }
         auto h = g_queueHistory.find(mq);
         if (!gsched::active() && h != g_queueHistory.end() && h->second.periodic && g_vblankTick != h->second.tick && g_vblankTick - h->second.tick <= 8u) {
             if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, 0u);

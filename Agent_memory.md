@@ -616,3 +616,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - RomAnalyzer.cpp (`detectCodeSections`): umbral de votos para el enlace +1 MiB baja a 40 (Shadow Man reune 63; Re-Volt 294; sigue exigiendo direct == 0). Con +1 MiB el rango del principal se prolonga tras el ultimo grupo reconocido mientras haya un `jr ra` cada 4 KiB: las funciones hoja con retorno temprano (comparaciones de 64 bits en 0x8011E050) solo se hallan por `jal` y quedaban fuera del rango (LOOKUP sin funcion).
 - Resultado NSDE: de 0 a 52 dibujos, 450 DMA; el hilo 2 queda girando en `func_80104758` (cargador de recursos): recorre la tabla de capitulos de la ROM (0xB0B9E5F4...0xB0BF861C) y el descriptor de una peticion trae base 0 (a0 = 0 -> lee ceros eternamente). Pendiente: de donde sale ese descriptor (peticion enviada por otro hilo con la cola/estructura aun sin rellenar?).
 - Regresion NSME 29.9, NGEE 59.0, NFXE 30.0, NKTE 29.9; audio normal.
+
+## 2026-12-13 (11) — Sondeo sin bloqueo cede el turno (Automobili Lamborghini, Nuclear Strike 64)
+- main.cpp (`n64_os_recv_mesg`): un `osRecvMesg` NOBLOCK que no halla mensaje pasa por `gsched::checkpoint`. Lamborghini sondea en bucle en su hilo principal y solo perdia el turno con el vigilante (100 ms): 4 FPS y aviso "no entrega el turno". Ahora 39 FPS y corre la demo; Nuclear Strike 64 pasa de pantalla congelada a 60 FPS con menu.
+- Mismo aviso y sin arreglar todavia: NBYE, NWIE, NHGE (4 FPS), NJFE, NMKE, NPXE, NRUE, NTHE, NWWE, NTIE (NCTE y NSKE ya no avisan pero siguen sin imagen util).
+- Regresion NSME 29.9, NGEE 59.2, NFXE 30.0, NKTE 29.9; audio normal.
