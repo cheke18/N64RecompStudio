@@ -166,6 +166,10 @@ inline Match recognise(const detail::Text& t) {
     // ---- osCreateThread: SR inicial 0xFF03 en el contexto del hilo, estado y banderas en 0x10 / 0x12
     if (t.lines <= 70 && has(R"((ori|addiu) \$\w+, \$\w+, 0xFF03\n)") && has(R"(sw \$\w+, 0x118\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
         return observe("n64_on_os_create_thread");
+    // La de depuracion comprueba los argumentos y arma el SR en pasos (0x003FFF01 y luego `| 2`)
+    if (has(R"(ori \$\w+, \$\w+, 0xFF01\n)") && has(R"(sw \$\w+, 0x118\(\$)") && has(R"(sw \$\w+, 0x11C\(\$)") &&
+        has(R"(sw \$\w+, 0x128\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
+        return observe("n64_on_os_create_thread");
 
     // ---- Mando
     {

@@ -634,6 +634,10 @@ namespace
         // osCreateThread: SR inicial 0xFF03 en el contexto del hilo (a veces armado con lui + ori, como en Conker)
         if (has(R"((ori|addiu) \$\w+, \$\w+, 0xFF03\n)") && has(R"(sw \$\w+, 0x118\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
             return "n64_on_os_create_thread";
+        // La de depuracion comprueba los argumentos y arma el SR en pasos (0x003FFF01 y luego `| 2`)
+        if (has(R"(ori \$\w+, \$\w+, 0xFF01\n)") && has(R"(sw \$\w+, 0x118\(\$)") && has(R"(sw \$\w+, 0x11C\(\$)") &&
+            has(R"(sw \$\w+, 0x128\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
+            return "n64_on_os_create_thread";
         // osYieldThread (GCC): sin argumentos, marca el hilo actual RUNNABLE (2) y llama a __osEnqueueAndYield
         if (lines >= 8 && lines <= 22 && calls == 3 && has(R"(addiu \$\w+, \$zero, 0x2\n)") && has(R"(sh \$\w+, 0x10\(\$\w+\)\n)") &&
             has(R"(lw \$\w+, 0x[0-9A-F]+\(\$\w+\)\n)") && !has(R"(\$a0, 0x\w+\(\$sp\))") && !has(R"(addu \$s\d, \$a0, \$zero\n)") && !has("slt") && !has("beq") && !has("bne"))

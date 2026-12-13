@@ -598,3 +598,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - AndroidExporter.cpp: `n64_coro.h` se incluye en el primer include de cada .c. Los trozos funcs_large*.c solo incluyen recomp.h y con setjmp quedaban sin la macro (LNK2019 N64_SETJMP_POINT).
 - Verificado en Windows: Flying Dragon (titulo), Kirby 64 (seleccion de partida, 30 FPS), Ms. Pac-Man (crea la nota de guardado, 60 FPS). Regresion NSME, NGEE, NFXE, NKTE igual.
 - Pasada completa de 292 ROM (build/Release/lote_windows.jsonl): 268 con imagen, 20 en negro, 3 sin compilar, 1 se cierra; ~66 con imagen no pasan de 10 FPS de juego (muchos nunca envian tareas: sp=0).
+
+## 2026-12-12 (8) — Mischief Makers y 1080 Snowboarding arrancan: osCreateThread de la libultra de depuracion
+- AndroidExporter.cpp (`libultraGccHook`) y libultra_sig.h: nueva firma de osCreateThread para la libultra de depuracion (comprueba argumentos, arma el SR con `ori 0xFF01` y despues `| 2`, escribe 0x118/0x11C/0x128 y `sh 0x10`). Sin ella el juego no creaba hilos (`osStartThread: hilo sin crear`, sp=0 draws=0).
+- Verificado en Windows: Mischief Makers 60 FPS (titulo "Press Start"), 1080 Snowboarding 60 FPS (menus). Regresion NSME 30.0, NGEE 58.8, NFXE 30.0, NKTE 30.0 con audio como siempre.
+- Del grupo "sin hilos" siguen igual: NM8E, NIJE, N3HE, NCOE, NAIE, NQBE, NRVE, NSDE, NCYE, NPNE, NSZE, NFBE, NNAE, N2ME (otras causas; NIJE/NRVE/NSDE/NNAE interpretan codigo en 0x80000400, NSZE/NFBE en 0x8000A174, NCOE/NCYE en 0x80300000, N2ME LOOKUP 0x80000468).
