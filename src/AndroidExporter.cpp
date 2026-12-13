@@ -2185,7 +2185,9 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 if (!farFromBoot && index < romSections.size() && vram >= romSections[index].vram && vram - romSections[index].vram < romSections[index].size)
                 {
                     const int kind = classifyStatic(romBytes, static_cast<size_t>(romSections[index].rom) + (vram - romSections[index].vram));
-                    if (kind == 1)
+                    // 0: en el cartucho no hay ahi una rutina reconocible porque el juego la descomprime o la carga despues
+                    // (Rush 2 la llamaba desde su hilo principal y, vacia, el hilo terminaba): al interprete igualmente
+                    if (kind != 2)
                     {
                         char call[64];
                         std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8Xu); }", vram);

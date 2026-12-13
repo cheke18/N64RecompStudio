@@ -642,3 +642,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Pendiente NCOE/NCYE/NQ9E/NQBE/NQCE: paginacion bajo demanda (el hilo de OS_EVENT_FAULT carga la pagina y la mapea); NCOE ya llega a 181 cargas y muere en `jal 0x00227BC0`. Haria falta simular el fallo de TLB (BadVAddr/Cause en el OSThread, __osFaultedThread, mensaje y reanudacion).
 - Pendiente NIJE/NNAE (Factor 5): el arranque mapea la RAM en 0x40000000 y salta alli (nada recompilado en esa zona).
 - Regresion NSME 29.9, NGEE 59.2, NFXE 30.0, NKTE 30.1; audio normal; sintaxis arm64 OK.
+
+## 2026-12-13 (15) — Llamadas a codigo que no esta en el cartucho ya no quedan vacias
+- AndroidExporter (stubs de `static_0_X` / `func_X` sin firma): si en la ROM en linea no hay una rutina reconocible (classifyStatic = 0, codigo que el juego descomprime o carga despues) se llama al interprete; solo las de hardware (2) quedan vacias. Antes Rush 2 llamaba a 0x800B4EB0 desde su hilo principal, la funcion vacia volvia y el hilo terminaba.
+- NR2E pasa de negro a 30 FPS (menus y 3D verificados). NKIE avanza (tareas graficas y audio) pero el framebuffer es ruido. NBDE y NTHE, sin cambio.
+- NFQE (Razor Scooter) es inestable: 84 o 0 FPS con el mismo ejecutable.
+- Regresion NSME 30.1, NGEE 59.0, NFXE 30.0, NKTE 30.1; audio normal.
