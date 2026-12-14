@@ -645,15 +645,22 @@ namespace
             replaces = true;
             return "n64_os_yield_thread";
         }
+        // La libultra de depuracion de GCC (Puzzle League, NFL Blitz 2001, ITF 2000) no optimiza: guarda los argumentos
+        // en la pila y los relee desde `$fp`, y comprueba sus argumentos (mas llamadas y mas lineas)
+        const bool debugBuild = has(R"(addu \$fp, \$sp, \$zero\n)");
         // GCC copia los argumentos a registros conservados con `addu`; IDO usa `or`: asi no se mira su libultra
-        if (!has(R"(addu \$s\d, \$a0, \$zero\n)")) return nullptr;
+        if (!debugBuild && !has(R"(addu \$s\d, \$a0, \$zero\n)")) return nullptr;
+        // osSetEventMesg de depuracion: rechaza los eventos a partir del 23 e indexa la tabla (evento * 8)
+        if (debugBuild && lines <= 80 && has(R"(sltiu \$\w+, \$\w+, 0x17\n)") && has(R"(sll \$\w+, \$\w+, 3\n)") && has(R"(sw \$\w+, 0x4\(\$)"))
+            return "n64_on_os_set_event_mesg";
         // osSetEventMesg: indexa la tabla de eventos (evento * 8) y guarda cola y mensaje
         // (variante con un evento especial, p. ej. 14: una tercera llamada tras una comparacion `bne`: Harvest Moon 64)
         if (lines <= 50 && (calls == 2 || (calls == 3 && has(R"(bne \$s\d, \$\w+, L_)"))) && has(R"(sll \$\w+, \$\w+, 3\n)") && std::regex_search(code, m, std::regex(R"(sw \$\w+, 0x0\(\$(\w+)\)\n)")) &&
             code.find(", 0x4($" + m[1].str() + ")") != std::string::npos && !has("break ") && !has(R"(lhu )"))
             return "n64_on_os_set_event_mesg";
         // osViSetEvent: cola (0x10), mensaje (0x14) y periodo (0x2) en el contexto de video siguiente
-        if (lines <= 40 && calls == 2 && std::regex_search(code, m, std::regex(R"(sh \$\w+, 0x2\(\$(\w+)\)\n)")))
+        if (lines <= (debugBuild ? 70u : 40u) && (calls == 2 || (debugBuild && calls > 2 && calls <= 4)) &&  // (NBA Live 99: una hoja con esos campos)
+            std::regex_search(code, m, std::regex(R"(sh \$\w+, 0x2\(\$(\w+)\)\n)")))
         {
             auto stores = [&](const char* field) { return has(std::string(R"(sw \$\w+, )") + field + R"(\(\$)" + m[1].str() + R"(\))"); };
             if (stores("0x10") && stores("0x14")) return "n64_on_os_vi_set_event";
@@ -665,7 +672,8 @@ namespace
             const std::string t = m[1].str();
             auto stores = [&](const std::string& value, const char* field) { return code.find("sw " + value + ", " + field + "($" + t + ")") != std::string::npos; };
             auto any = [&](const char* field) { return has(std::string(R"(sw \$\w+, )") + field + R"(\(\$)" + t + R"(\))"); };
-            if (stores("$zero", "0x4") && stores("$a2", "0x10") && stores("$a3", "0x14") && any("0x18") && any("0x1C"))
+            const bool interval = debugBuild ? any("0x10") && any("0x14") : stores("$a2", "0x10") && stores("$a3", "0x14");
+            if (stores("$zero", "0x4") && interval && any("0x18") && any("0x1C"))
                 return "n64_os_set_timer";
         }
         const bool state = has(R"(sh \$\w+, 0x10\(\$)");

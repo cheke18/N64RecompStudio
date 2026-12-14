@@ -693,3 +693,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - AndroidExporter.cpp buildWindowsExe: borraba toda la carpeta de salida (data/ con partidas y ajustes, y mods/). Ahora solo sustituye el .exe y assets/.
 - Repaso de 229 juegos que funcionaban: tras repetir sospechosos, unico retroceso real Superman; los demas llegan a otras pantallas que antes (mismas capturas validas), de ahi sus FPS distintos.
 - Regresion NSME 30.0, NGEE 59.2, NFXE 30.0, NKTE 29.9; sintaxis arm64 OK.
+
+## 2026-12-13 (24) — libultra de depuracion de GCC (Puzzle League, ITF 2000, Midway Arcade Hits, NFL Blitz 2001 / SE)
+- No optimizada (argumentos en la pila, releidos desde $fp): libultraGccHook la descartaba y no habia ganchos de colas ni eventos (dma=0). Ahora se admite con reglas propias para osSetEventMesg (sltiu 0x17), osViSetEvent (3-4 llamadas) y osSetTimer.
+- NAIE y N3HE llegan a titulo / menu a 60 FPS. NPNE muestra el titulo y la pantalla siguiente sale a franjas (pendiente). NFBE y NSZE dibujan y se quedan en "EXPANSION PAK DETECTED": el bucle principal sigue pero no manda graficos (pendiente).
+- NBA Live 99 (N9BE): su medida es inestable (30 / 56 / 0,2 FPS en repeticiones, tambien con la version anterior). Posible cuelgue intermitente sin investigar.
+- Regresion NSME, NGEE, NFXE, NKTE y 8 juegos que usan $fp: sin cambios; audio normal.
