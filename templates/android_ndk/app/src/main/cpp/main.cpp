@@ -1668,6 +1668,8 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         const uint32_t loadAddr = n64boot::loadAddress(headerEntry, cic);  // 6103 / 6106 cargan mas abajo
         g_isSm64 = std::memcmp(buf + 0x3B, "NSM", 3) == 0;
         g_noControllerPak = std::memcmp(buf + 0x3B, "NCT", 3) == 0;  // Chameleon Twist: con uno puesto no pasa del aviso
+        // Superman: si encuentra el Rumble Pak no mira el Controller Pak y no guarda; la casilla del menu empieza desmarcada
+        if (std::memcmp(buf + 0x3B, "NSP", 3) == 0) menu_settings_mut().rumblePak = false;  // lo guardado por el jugador manda (menu_init)
         g_defaultRetraces = std::memcmp(buf + 0x3B, "NDO", 3) == 0 ? 2u : 1u;
         LOGI("ROM %.4s: CIC %d, entrada de cabecera 0x%08X, carga en 0x%08X", (const char*)(buf + 0x3B), cic, headerEntry, loadAddr);
         n64_mmio_init(buf, (size_t)size, g_rdram);
