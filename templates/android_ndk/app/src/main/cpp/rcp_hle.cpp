@@ -633,6 +633,10 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     if (t.siz <= 1u && tlutType() >= 2u) t.fmt = 2;
     int srcW = std::max(1, ((int)t.lrs - (int)t.uls) / 4 + 1);
     int srcH = std::max(1, ((int)t.lrt - (int)t.ult) / 4 + 1);
+    // Sin clamp y con mascara de mas de 10 bits el tamano del tile no recorta nada (Pokemon Puzzle League pinta sus
+    // fondos con un tile de 1x1): la extension la dan las coordenadas del rectangulo
+    if (span && t.masks > 10 && !(t.cms & 2)) srcW = std::max(srcW, std::min(1024, (int)std::ceil(std::max(span->s0, span->s1))));
+    if (span && t.maskt > 10 && !(t.cmt & 2)) srcH = std::max(srcH, std::min(1024, (int)std::ceil(std::max(span->t0, span->t1))));
     const TexAxis as = texAxis(srcW, t.masks, t.cms), at = texAxis(srcH, t.maskt, t.cmt);
     int w = as.size, h = at.size;
     const uint32_t rowBytes = (((uint32_t)srcW << t.siz) + 1u) >> 1;

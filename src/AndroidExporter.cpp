@@ -1257,12 +1257,15 @@ namespace
 
     std::string findCachedGradleBat()
     {
+        const char* gradleHome = std::getenv("GRADLE_USER_HOME");  // cache movida a otra unidad
         const char* userProfile = std::getenv("USERPROFILE");
-        if (!userProfile)
+        if ((!gradleHome || !*gradleHome) && !userProfile)
             return "";
 
         std::error_code ec;
-        std::filesystem::path distsDir = std::filesystem::path(userProfile) / ".gradle" / "wrapper" / "dists";
+        const std::filesystem::path home = gradleHome && *gradleHome ? std::filesystem::path(gradleHome)
+                                                              : std::filesystem::path(userProfile) / ".gradle";
+        std::filesystem::path distsDir = home / "wrapper" / "dists";
         if (!std::filesystem::exists(distsDir, ec))
             return "";
 

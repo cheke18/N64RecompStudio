@@ -699,3 +699,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - NAIE y N3HE llegan a titulo / menu a 60 FPS. NPNE muestra el titulo y la pantalla siguiente sale a franjas (pendiente). NFBE y NSZE dibujan y se quedan en "EXPANSION PAK DETECTED": el bucle principal sigue pero no manda graficos (pendiente).
 - NBA Live 99 (N9BE): su medida es inestable (30 / 56 / 0,2 FPS en repeticiones, tambien con la version anterior). Posible cuelgue intermitente sin investigar.
 - Regresion NSME, NGEE, NFXE, NKTE y 8 juegos que usan $fp: sin cambios; audio normal.
+
+## 2026-12-13 (25) — Pokemon Puzzle League a franjas; todo en E:
+- NPNE pinta sus fondos con un tile de 1x1 y mascara 15 sin clamp: el tamano del tile no recorta nada. resolveTexture toma la extension de las coordenadas del rectangulo en ese caso. Llega al menu y responde.
+- Regresion NSME, NGEE, NFXE, NKTE, NPNE: bien (NKTE dio 27,9 FPS una vez; repetido 30,1 y 29,3 sin huecos). arm64 de rcp_hle.cpp sin errores.
+- El usuario pide instalar y guardar todo en E:. Temporales en build/tmp. Cache de Gradle en E:\Programs\gradle-home (GRADLE_USER_HOME de usuario); findCachedGradleBat lo respeta. APK de SM64 compilado sin conexion desde alli.
+- Pendiente: borrar la cache vieja C:\Users\cheke\.gradle (habia un demonio de Gradle de otro proyecto abierto). NFBE/NSZE siguen en "EXPANSION PAK DETECTED".
