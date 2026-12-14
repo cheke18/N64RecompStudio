@@ -685,3 +685,11 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Tanda de 64 IDs: destraba NCTE (con otro aviso, ver abajo), NFWE F-1 World GP, NEAE PGA European Tour, NSKE Snowboard Kids y NWLE Waialae. Capturas revisadas.
 - NCTE no admite Controller Pak: al presentarlo junto al Rumble Pak se quedaba en "RUMBLE PAK IS MALFUNCTIONING". main.cpp g_noControllerPak (ID "NCT"): solo se presenta el Rumble Pak. Titulo y seleccion de color a 30 FPS.
 - Regresion NSME 30.0, NGEE 59.0, NFXE 30.0, NKTE 30.1; audio normal; sintaxis arm64 OK.
+
+## 2026-12-13 (23) — Zelda: zumbido al pulsar Start/A, Superman sin Controller Pak y compilacion que borraba partidas
+- Zelda (CZLE): los sonidos de menu piden DUPLICATE como 0x09 (no solo 0x1A); estaba como "sin efecto" y el resto del bufer era basura. audio_hle.cpp runNeadCommand: 0x09 con w1 & 0xFFFF == 0x80 duplica el bloque. Comprobado grabando el PCM: antes ruido de banda ancha (17-25 saltos), despues notas limpias (0 saltos).
+- Pendiente (sin confirmar que se oiga): A_FILTER NEAD (0x07) se salta la llamada con A_INIT y usa 7 coeficientes; mupen64plus usa 8.
+- Superman (NSPE): con Rumble Pak no mira el Controller Pak y no guarda. main.cpp: en "NSP" la casilla Rumble Pak empieza desmarcada; lo guardado por el jugador manda.
+- AndroidExporter.cpp buildWindowsExe: borraba toda la carpeta de salida (data/ con partidas y ajustes, y mods/). Ahora solo sustituye el .exe y assets/.
+- Repaso de 229 juegos que funcionaban: tras repetir sospechosos, unico retroceso real Superman; los demas llegan a otras pantallas que antes (mismas capturas validas), de ahi sus FPS distintos.
+- Regresion NSME 30.0, NGEE 59.2, NFXE 30.0, NKTE 29.9; sintaxis arm64 OK.

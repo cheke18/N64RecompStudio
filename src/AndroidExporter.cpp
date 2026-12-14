@@ -2841,8 +2841,11 @@ bool buildWindowsExe(const std::string& projectDirArg, const std::string& outDir
     const fs::path exe = build / "Release" / (id + ".exe");
     if (!fs::exists(exe, ec)) { logs.push_back("ERROR: No se genero " + exe.string()); return false; }
     taskStep(task, "Copiando el .exe y sus recursos", 0.0f, 1.0f);
-    fs::remove_all(outDir, ec);
     fs::create_directories(outDir, ec);
+    // Solo se sustituye lo que genera esta compilacion: `data` (partidas, estados y ajustes) y `mods` son del jugador
+    fs::remove(fs::path(outDir) / (id + ".exe"), ec);
+    if (ec) { logs.push_back("ERROR: No se pudo sustituir el .exe (cierra el juego y vuelve a compilar): " + ec.message()); return false; }
+    fs::remove_all(fs::path(outDir) / "assets", ec);
     fs::copy_file(exe, fs::path(outDir) / (id + ".exe"), fs::copy_options::overwrite_existing, ec);
     if (ec) { logs.push_back("ERROR: No se pudo copiar el .exe: " + ec.message()); return false; }
     fs::copy(project / "assets", fs::path(outDir) / "assets", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
