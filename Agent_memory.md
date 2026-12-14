@@ -705,3 +705,12 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Regresion NSME, NGEE, NFXE, NKTE, NPNE: bien (NKTE dio 27,9 FPS una vez; repetido 30,1 y 29,3 sin huecos). arm64 de rcp_hle.cpp sin errores.
 - El usuario pide instalar y guardar todo en E:. Temporales en build/tmp. Cache de Gradle en E:\Programs\gradle-home (GRADLE_USER_HOME de usuario); findCachedGradleBat lo respeta. APK de SM64 compilado sin conexion desde alli.
 - Pendiente: borrar la cache vieja C:\Users\cheke\.gradle (habia un demonio de Gradle de otro proyecto abierto). NFBE/NSZE siguen en "EXPANSION PAK DETECTED".
+
+## 2026-12-13 (26) — cache vieja de Gradle borrada
+- C:\Users\cheke\.gradle eliminada (6,5 GB) con permiso del usuario; Gradle usa solo E:\Programs\gradle-home.
+
+## 2026-12-13 (27) — NFL Blitz 2001 y Special Edition atascados en "EXPANSION PAK DETECTED"
+- Sus "procesos" son hilos; el bucle principal solo da uno por terminado si OSThread.state (0x10) quedo en RUNNING (4), como al destruirse a si mismo en la consola. Se quedaba en RUNNABLE (2). Ahora runOsThreadEntry (al volver de la entrada) y n64_os_destroy_thread (sobre si mismo) escriben 4.
+- Despues el proceso nuevo giraba sin fin en osDestroyThread: la de depuracion de GCC tiene 72 instrucciones y la regla admitia 70. Ahora 80 solo con $fp.
+- NFBE y NSZE llegan al menu principal a 30 FPS. Avisan "NO VALID CONTROLLER PAKS" porque va puesto el Rumble Pak (como NBIE); desmarcandolo en el menu guardan en Controller Pak (sin probar).
+- Regresion de 25 ROMs: sin retrocesos; arm64 de main.cpp sin errores. El grupo "no entrega el turno" (NJFE, NMKE, NPXE, NRUE, NTIE, NWIE, NWWE) sigue igual: otra causa.

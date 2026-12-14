@@ -248,6 +248,9 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
         // El hilo puede empezar en codigo cargado en ejecucion (Resident Evil 2): entonces lo ejecuta el interprete
         LOOKUP_FUNC(entry)(g_rdram, &tctx);
         t_inCpu = 0;
+        // Al volver de su entrada el hilo se destruye a si mismo y su OSThread queda en OS_STATE_RUNNING, como en la
+        // consola: NFL Blitz 2001 solo da por terminados sus procesos cuando lo ve asi
+        if (gsched::active()) n64_mem_write16(g_rdram, (0x80000000u | key) + 0x10u, 4u);
     } else {
         t_inCpu = 0;
         LOGE("OSThread id=%u detenido por senal en lastFn=0x%08X", id, g_lastFuncCall.load());
@@ -1316,13 +1319,12 @@ extern "C" void n64_os_stop_thread(uint8_t* rdram, recomp_context* ctx) {  // (O
 }
 
 extern "C" void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx) {  // (OSThread* o NULL)
-    (void)rdram;
     uint32_t thread = (uint32_t)ctx->r4;
     if (!thread && gsched::currentKey()) thread = 0x80000000u | gsched::currentKey();
     if (thread < 0x80000400u || thread >= 0x807FFFE0u || !gsched::active()) return;
     const uint32_t key = thread & 0x007FFFFFu;
     std::unique_lock<std::mutex> lk(g_mqMutex);
-    if (key == gsched::currentKey()) savestate::threadEnd();
+    if (key == gsched::currentKey()) { n64_mem_write16(rdram, thread + 0x10u, 4u); savestate::threadEnd(); }  // OS_STATE_RUNNING
     gsched::destroy(lk, key);
     gsched::signal();
 }
