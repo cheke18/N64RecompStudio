@@ -349,7 +349,7 @@ void menu_win_imgui_render(int width, int height) {
                 if (ImGui::Checkbox("Rumble Pak (vibración)", &s.rumblePak)) notifyImGuiSettingsChanged();
                 ImGui::SameLine(innerW * 0.52f);
                 if (ImGui::Checkbox("Expansion Pak (8 MB)", &s.expansionPak)) notifyImGuiSettingsChanged();
-                ImGui::TextDisabled("Los accesorios se aplican al reiniciar el juego");
+                ImGui::TextDisabled("Sin Rumble queda el Controller Pak · se aplica al reiniciar");
 
                 ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
                 drawAtlasIcon(IC_SPEAKER, 28.f * sc); ImGui::SameLine(); ImGui::TextDisabled("Audio");

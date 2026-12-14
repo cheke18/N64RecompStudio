@@ -200,7 +200,7 @@ void saveSettings() {
         std::fprintf(f, "gfx %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %f %f %f\n", g_set.renderScale, g_set.msaaSamples, g_set.shaderCache ? 1 : 0, g_set.showFps ? 1 : 0, g_set.gyroMode, g_set.gyroSensitivity, g_set.gyroTriggerPad, g_set.gyroTarget, g_set.gyroInvertY ? 1 : 0, g_set.gyroDeadzone, g_set.gyroAimStyle, g_set.stickLeftDeadzone, g_set.stickRightDeadzone, g_set.gyroHorizMode, g_set.gyroCalibrated ? 1 : 0, g_set.gyroBiasX, g_set.gyroBiasY, g_set.gyroBiasZ);
         std::fprintf(f, "vr %d %d %d %d %d %d %d %d\n", g_set.vrDistance, g_set.vrSize, g_set.vrCurve, g_set.aimMode, g_set.aimSensitivity, g_set.vrFollow,
                      g_set.vrOffsetY, g_set.vrOffsetX);
-        std::fprintf(f, "pak %d %d\n", g_set.rumblePak ? 1 : 0, g_set.expansionPak ? 1 : 0);
+        std::fprintf(f, "pak2 %d %d\n", g_set.rumblePak ? 1 : 0, g_set.expansionPak ? 1 : 0);
         std::fclose(f);
         g_settingsUnsaved = false;
     }
@@ -231,7 +231,7 @@ void loadSettings() {
         }
         const int read = std::fscanf(f, " vr %d %d %d %d %d %d %d %d", &distance, &size, &curve, &mode, &sensitivity, &follow, &offsetY, &offsetX);
         int rumble = 1, expansion = 1;
-        if (std::fscanf(f, " pak %d %d", &rumble, &expansion) == 2) { g_set.rumblePak = rumble != 0; g_set.expansionPak = expansion != 0; }
+        if (std::fscanf(f, " pak2 %d %d", &rumble, &expansion) == 2) { g_set.rumblePak = rumble != 0; g_set.expansionPak = expansion != 0; }
         if (read >= 5) {
             g_set.vrFollow = follow != 0;
             if (read >= 8) { g_set.vrOffsetY = std::clamp(offsetY, 0, 100); g_set.vrOffsetX = std::clamp(offsetX, 0, 100); }
@@ -865,7 +865,7 @@ void composePanel(Painter& p, float height) {
         p.text("Guardado automático por juego (Game ID)", 450.f, 750.f, 24.f, kDim, j.alignCenter);
         button(p, RUMBLE_PAK, g_set.rumblePak ? "☑ Rumble Pak" : "☐ Rumble Pak", g_set.rumblePak, PIECE_COUNT, 27.f);
         button(p, EXPANSION_PAK, g_set.expansionPak ? "☑ Expansion Pak" : "☐ Expansion Pak", g_set.expansionPak, PIECE_COUNT, 27.f);
-        p.text("Los accesorios se aplican al reiniciar el juego", 450.f, 896.f, 22.f, kDim, j.alignCenter);
+        p.text("Sin Rumble queda el Controller Pak · se aplica al reiniciar", 450.f, 896.f, 22.f, kDim, j.alignCenter);
     } else if (g_tab == TAB_CONTROLS) {
         composeControlsTab(p);
     } else if (g_tab == TAB_GYRO) {

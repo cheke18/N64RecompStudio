@@ -714,3 +714,11 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Despues el proceso nuevo giraba sin fin en osDestroyThread: la de depuracion de GCC tiene 72 instrucciones y la regla admitia 70. Ahora 80 solo con $fp.
 - NFBE y NSZE llegan al menu principal a 30 FPS. Avisan "NO VALID CONTROLLER PAKS" porque va puesto el Rumble Pak (como NBIE); desmarcandolo en el menu guardan en Controller Pak (sin probar).
 - Regresion de 25 ROMs: sin retrocesos; arm64 de main.cpp sin errores. El grupo "no entrega el turno" (NJFE, NMKE, NPXE, NRUE, NTIE, NWIE, NWWE) sigue igual: otra causa.
+
+## 2026-12-14 (28) — Packs segun cada juego (regla del usuario)
+- Regla: marcar solo el pack que admite el juego; guardar la partida es la prioridad; Expansion Pak en todos los que lo admitan.
+- pak_table.h (964 cartuchos, por CRC1) generada de mupen64plus.ini (descargado con permiso y borrado). Bits: Controller, Rumble, sin Expansion, solo guarda en Controller Pak.
+- Solo guarda en Controller Pak: Rumble desmarcado. Solo Rumble: con el puesto no se presenta la memoria del Controller Pak. Sin lista (ROM modificada): como antes.
+- Con los dos presentes, NFL Blitz prueba antes la vibracion (0x8000: FE y 80) y ya no mira el Controller Pak: no pueden convivir.
+- menu.cfg pasa a "pak2" para que un "pak 1 1" guardado antes no tape los nuevos valores. Superman ya no necesita caso propio.
+- Regresion de 15 ROMs sin retrocesos; menu verificado en NBIE (Rumble quitado) y CZLE (los dos); arm64 sin errores.
