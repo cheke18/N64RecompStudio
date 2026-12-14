@@ -1454,6 +1454,21 @@ static void setTlbEntry(uint32_t index, uint32_t pageMask, uint32_t vaddr, uint3
     g_n64TlbUsed = std::max(g_n64TlbUsed, index * 2 + 2);
 }
 
+// tlbwi / tlbwr y tlbp ejecutados por el interprete (el osMapTLB del codigo sin recompilar, Acclaim), con los
+// registros de CP0 tal como quedan en la consola
+extern "C" void n64_tlb_write(uint32_t index, uint32_t pageMask, uint32_t entryHi, uint32_t lo0, uint32_t lo1) {
+    auto paddr = [](uint32_t lo) { return (lo & 2u) ? (lo >> 6) << 12 : 0xFFFFFFFFu; };  // bit 1: pagina valida
+    setTlbEntry(index, pageMask, entryHi, paddr(lo0), paddr(lo1));
+    static int s_logs = 0;
+    if ((lo0 | lo1) & 2u) if (s_logs < 12) { ++s_logs; LOGI("TLB escrita #%u: vaddr=0x%08X mascara=0x%X lo0=0x%08X lo1=0x%08X", index, entryHi, pageMask, lo0, lo1); }
+}
+extern "C" uint32_t n64_tlb_probe(uint32_t entryHi) {  // indice de la entrada que cubre la pagina, o el bit 31
+    for (uint32_t i = 0; i + 1 < g_n64TlbUsed; i += 2)
+        for (uint32_t half = 0; half < 2; ++half)
+            if ((entryHi & 0xFFFFE000u) - g_n64TlbPages[i + half].start < g_n64TlbPages[i + half].size) return i / 2;
+    return 0x80000000u;
+}
+
 extern "C" void n64_os_map_tlb(uint8_t* rdram, recomp_context* ctx) {  // (index, pageMask, vaddr, even, odd, asid)
     const uint32_t index = (uint32_t)ctx->r4, mask = (uint32_t)ctx->r5, vaddr = (uint32_t)ctx->r6, even = (uint32_t)ctx->r7;
     const uint32_t odd = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10));

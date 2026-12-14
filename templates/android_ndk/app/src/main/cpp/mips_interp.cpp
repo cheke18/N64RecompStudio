@@ -26,6 +26,7 @@ void n64_os_pi_start_dma(uint8_t*, recomp_context*); void n64_os_set_timer(uint8
 void n64_os_start_thread(uint8_t*, recomp_context*); void n64_os_set_thread_pri(uint8_t*, recomp_context*);
 void n64_os_stop_thread(uint8_t*, recomp_context*); void n64_os_destroy_thread(uint8_t*, recomp_context*); void n64_os_yield_thread(uint8_t*, recomp_context*);
 void n64_on_os_create_mesg_queue(uint8_t*, recomp_context*);
+void n64_tlb_write(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t); uint32_t n64_tlb_probe(uint32_t);
 void n64_on_os_get_thread(uint8_t*, recomp_context*); void n64_on_os_disable_int(uint8_t*, recomp_context*); void n64_on_os_restore_int(uint8_t*, recomp_context*);
 void n64_on_os_set_event_mesg(uint8_t*, recomp_context*); void n64_on_os_vi_set_event(uint8_t*, recomp_context*); void n64_on_send_display_list(uint8_t*, recomp_context*);
 void n64_os_cont_init(uint8_t*, recomp_context*); void n64_os_cont_start_read_data(uint8_t*, recomp_context*); void n64_os_cont_get_read_data(uint8_t*, recomp_context*);
@@ -52,6 +53,9 @@ thread_local Frame t_frames[kMaxDepth];
 thread_local size_t t_depth = 0;
 thread_local uint32_t t_pendingTarget = 0;
 thread_local uint32_t t_fcr31 = 0;
+thread_local uint32_t t_cp0[11] = {};  // registros de la TLB: Index(0), EntryLo0/1(2,3), PageMask(5), Wired(6), EntryHi(10)
+thread_local uint32_t t_tlbRandom = 31;
+inline bool isTlbRegister(unsigned rd) { return rd == 0 || rd == 2 || rd == 3 || rd == 5 || rd == 6 || rd == 10; }
 
 inline uint64_t sext32(uint32_t v) { return (uint64_t)(int64_t)(int32_t)v; }
 
@@ -492,12 +496,14 @@ private:
             else if (rd == 12) value = inException ? exceptionStatus : ctx->status_reg;
             else if (rd == 13) value = inException ? kCauseSyscall : 0u;
             else if (rd == 14) value = epc;
+            else if (isTlbRegister(rd)) value = t_cp0[rd];
             r[rt] = sext32(value);
             return Flow::Next;
         }
         if (rs == 4 || rs == 5) {  // mtc0, dmtc0
             if (rd == 12) { if (inException) exceptionStatus = (uint32_t)r[rt]; else ctx->status_reg = (uint32_t)r[rt]; }
             else if (rd == 14) epc = (uint32_t)r[rt];
+            else if (isTlbRegister(rd)) t_cp0[rd] = (uint32_t)r[rt];
             return Flow::Next;
         }
         if (rs == 16 && (insn & 63u) == 24u) {  // eret
@@ -505,7 +511,15 @@ private:
             ctx->status_reg = exceptionStatus & ~2u;
             return Flow::Eret;
         }
-        return rs == 16 ? Flow::Next : Flow::Bad;  // tlbr / tlbwi / tlbp: la TLB la gestionan los ganchos
+        if (rs != 16) return Flow::Bad;
+        const uint32_t funct = insn & 63u;
+        if (funct == 2u) n64_tlb_write(t_cp0[0] & 63u, t_cp0[5], t_cp0[10], t_cp0[2], t_cp0[3]);  // tlbwi
+        else if (funct == 6u) {                                                                    // tlbwr
+            if (t_tlbRandom <= (t_cp0[6] & 31u) || t_tlbRandom > 31u) t_tlbRandom = 31u; else --t_tlbRandom;
+            n64_tlb_write(t_tlbRandom, t_cp0[5], t_cp0[10], t_cp0[2], t_cp0[3]);
+        }
+        else if (funct == 8u) t_cp0[0] = n64_tlb_probe(t_cp0[10]);                                  // tlbp
+        return Flow::Next;  // tlbr: nadie usa lo leido
     }
 
     Flow cop1(uint32_t insn, uint32_t pc, uint32_t& target) {

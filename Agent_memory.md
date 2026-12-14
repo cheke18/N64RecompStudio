@@ -728,3 +728,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Gancho nuevo n64_on_os_create_mesg_queue (exportador y libultra_sig) + gsched::orphan: quien esperaba queda fuera, como en la consola. NFGE: 0 -> logos, ~537 draws.
 - Regresion sin cambios (el gancho no actua en los base). NFXE salio a 25 fps una vez por carga del PC; dos repeticiones 30.0 y sin silencios.
 - El resto del grupo "0 draws" tiene otra causa: NMXE y NKJE parados en el logo N64 Sports; NHLE/NHL99/NRVE muestran ruido (Acclaim); NM8E dibuja pero mal (no por este cambio).
+
+## 2026-12-14 (30) — tlbwi en el interprete (South Park: Chef's Luv Shack)
+- Los juegos de Acclaim ejecutan casi todo en el interprete (codigo en 0x00100000 por TLB) y el interprete ignoraba tlbwi: su osMapTLB no hacia nada y saltaban a memoria sin mapear (0x003008A4).
+- Ahora el interprete guarda Index/EntryLo/PageMask/Wired/EntryHi y ejecuta tlbwi, tlbwr y tlbp (n64_tlb_write / n64_tlb_probe en main.cpp).
+- NCYE: 0 -> pantallas de arranque a ~45 fps. NQCE manda ~990 draws pero se ve negro (pendiente). NQBE y NQ9E siguen sin dibujar (NQBE: jalr con v0=0 en 0x0011B60C); NRVE igual.
+- Regresion 24 ROMs sin retrocesos (Rush 2 y Shadowgate bajaron una pasada por carga del PC y al repetir volvieron). arm64 sin errores.
