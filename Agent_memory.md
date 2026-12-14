@@ -722,3 +722,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Con los dos presentes, NFL Blitz prueba antes la vibracion (0x8000: FE y 80) y ya no mira el Controller Pak: no pueden convivir.
 - menu.cfg pasa a "pak2" para que un "pak 1 1" guardado antes no tape los nuevos valores. Superman ya no necesita caso propio.
 - Regresion de 15 ROMs sin retrocesos; menu verificado en NBIE (Rumble quitado) y CZLE (los dos); arm64 sin errores.
+
+## 2026-12-14 (29) — Cola vuelta a crear con un hilo esperando (Fighter's Destiny 2)
+- NFGE repite el arranque de mandos: vuelve a crear la cola del SI (0x800BA234) con su hilo de entrada esperando. Aqui ese hilo seguia en la cola, se llevaba el aviso y el principal no volvia (draws=0).
+- Gancho nuevo n64_on_os_create_mesg_queue (exportador y libultra_sig) + gsched::orphan: quien esperaba queda fuera, como en la consola. NFGE: 0 -> logos, ~537 draws.
+- Regresion sin cambios (el gancho no actua en los base). NFXE salio a 25 fps una vez por carga del PC; dos repeticiones 30.0 y sin silencios.
+- El resto del grupo "0 draws" tiene otra causa: NMXE y NKJE parados en el logo N64 Sports; NHLE/NHL99/NRVE muestran ruido (Acclaim); NM8E dibuja pero mal (no por este cambio).

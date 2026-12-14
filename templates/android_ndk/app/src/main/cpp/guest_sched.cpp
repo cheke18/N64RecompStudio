@@ -155,6 +155,15 @@ void exit() {
 
 bool holds() { return t_self && g_running == t_self; }
 
+void orphan(std::unique_lock<std::mutex>& lk) {
+    Thread* self = t_self;
+    if (!self) return;
+    self->wait = Wait::Host;  // nunca esta listo
+    release(self);
+    schedule();
+    while (true) self->cv.wait(lk);
+}
+
 void waitSlice(std::unique_lock<std::mutex>& lk, Wait kind, uint32_t queue) {
     Thread* self = t_self;
     if (!self) return;

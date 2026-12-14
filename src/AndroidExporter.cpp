@@ -795,6 +795,12 @@ namespace
     const char* libultraEventHook(const std::string& body)
     {
         if (isViSetEvent(body)) return "n64_on_os_vi_set_event";
+        // osCreateMesgQueue: hoja que deja las dos listas en __osThreadTail y los contadores a cero
+        if (body.size() < 1500 && body.find("jal ") == std::string::npos && body.find("n64_on_os_") == std::string::npos &&
+            body.find("$zero, 0x8($a0)") != std::string::npos && body.find("$zero, 0xC($a0)") != std::string::npos &&
+            body.find("$a2, 0x10($a0)") != std::string::npos && body.find("$a1, 0x14($a0)") != std::string::npos &&
+            std::regex_search(body, std::regex(R"(sw\s+\$\w+, 0x0\(\$a0\))")))
+            return "n64_on_os_create_mesg_queue";
         if (body.size() > 6000 || body.find("addiu       $sp, $sp, -0x28") == std::string::npos ||
             body.find("sw          $a2, 0x30($sp)") == std::string::npos || body.find("$a3") != std::string::npos ||
             body.find("break       7") != std::string::npos || body.find("n64_on_os_") != std::string::npos)

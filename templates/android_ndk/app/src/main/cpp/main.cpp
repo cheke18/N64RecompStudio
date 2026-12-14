@@ -982,6 +982,18 @@ static void yieldToHigherPriority(uint8_t* rdram, std::unique_lock<std::mutex>& 
     while (savestate::outranked(rdram) && perfNowNs() < limit) g_mqCv.wait_for(lk, std::chrono::microseconds(200));
 }
 
+// Volver a crear una cola con un hilo esperando en ella: en la consola ese hilo queda fuera de su lista y ya no recibe
+// nada (Fighter's Destiny 2 repite el arranque de los mandos; el hilo antiguo se llevaba el aviso del SI y todo paraba)
+static std::map<uint32_t, uint32_t> g_queueEpoch;  // protegido por g_mqMutex
+extern "C" void n64_on_os_create_mesg_queue(uint8_t* rdram, recomp_context* ctx) {  // (cola, mensajes, cuantos)
+    (void)rdram;
+    const uint32_t mq = (uint32_t)ctx->r4;
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    if (!gsched::active() || !g_waitingQueues.count(mq)) return;
+    ++g_queueEpoch[mq];
+    LOGI("osCreateMesgQueue: 0x%08X vuelve a crearse con un hilo esperando; queda fuera de la cola", mq);
+}
+
 extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     uint32_t mq = (uint32_t)ctx->r4;
     uint32_t msgOutPtr = (uint32_t)ctx->r5;
@@ -1018,7 +1030,9 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     uint64_t start = perfNowNs();
     std::unique_lock<std::mutex> lk(g_mqMutex);  // se libera antes de que se destruya waitScope
     struct WaitMark { bool on = false; ~WaitMark() { if (on) savestate::waitLeave(); } } waitMark;  // con el mutex aun tomado
+    const uint32_t epoch = g_queueEpoch.count(mq) ? g_queueEpoch[mq] : 0u;
     for (;;) {
+        if (flag == 1 && gsched::isGuest() && epoch != (g_queueEpoch.count(mq) ? g_queueEpoch[mq] : 0u)) gsched::orphan(lk);
         int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
         int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
         int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));

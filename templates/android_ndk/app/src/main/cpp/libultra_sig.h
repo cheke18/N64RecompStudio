@@ -171,6 +171,11 @@ inline Match recognise(const detail::Text& t) {
         has(R"(sw \$\w+, 0x128\(\$)") && has(R"(sh \$\w+, 0x10\(\$)"))
         return observe("n64_on_os_create_thread");
 
+    // ---- osCreateMesgQueue: hoja que deja las dos listas en __osThreadTail y los contadores a cero
+    if (t.lines <= 12 && t.calls == 0 && has(R"(sw \$\w+, 0x0\(\$a0\)\n)") && has(R"(sw \$zero, 0x8\(\$a0\)\n)") &&
+        has(R"(sw \$zero, 0xC\(\$a0\)\n)") && has(R"(sw \$a2, 0x10\(\$a0\)\n)") && has(R"(sw \$a1, 0x14\(\$a0\)\n)"))
+        return observe("n64_on_os_create_mesg_queue");
+
     // ---- Mando
     {
         struct ContHook { const char* name; std::vector<const char*> needles; };

@@ -25,6 +25,7 @@ void n64_os_recv_mesg(uint8_t*, recomp_context*); void n64_os_send_mesg(uint8_t*
 void n64_os_pi_start_dma(uint8_t*, recomp_context*); void n64_os_set_timer(uint8_t*, recomp_context*);
 void n64_os_start_thread(uint8_t*, recomp_context*); void n64_os_set_thread_pri(uint8_t*, recomp_context*);
 void n64_os_stop_thread(uint8_t*, recomp_context*); void n64_os_destroy_thread(uint8_t*, recomp_context*); void n64_os_yield_thread(uint8_t*, recomp_context*);
+void n64_on_os_create_mesg_queue(uint8_t*, recomp_context*);
 void n64_on_os_get_thread(uint8_t*, recomp_context*); void n64_on_os_disable_int(uint8_t*, recomp_context*); void n64_on_os_restore_int(uint8_t*, recomp_context*);
 void n64_on_os_set_event_mesg(uint8_t*, recomp_context*); void n64_on_os_vi_set_event(uint8_t*, recomp_context*); void n64_on_send_display_list(uint8_t*, recomp_context*);
 void n64_os_cont_init(uint8_t*, recomp_context*); void n64_os_cont_start_read_data(uint8_t*, recomp_context*); void n64_os_cont_get_read_data(uint8_t*, recomp_context*);
@@ -112,7 +113,7 @@ const HookName kHooks[] = {
     { "n64_on_os_restore_int", n64_on_os_restore_int }, { "n64_on_os_set_event_mesg", n64_on_os_set_event_mesg },
     { "n64_on_os_vi_set_event", n64_on_os_vi_set_event }, { "n64_on_send_display_list", n64_on_send_display_list },
     { "n64_os_cont_init", n64_os_cont_init }, { "n64_os_cont_start_read_data", n64_os_cont_start_read_data },
-    { "n64_os_cont_get_read_data", n64_os_cont_get_read_data },
+    { "n64_os_cont_get_read_data", n64_os_cont_get_read_data }, { "n64_on_os_create_mesg_queue", n64_on_os_create_mesg_queue },
 };
 
 struct SigEntry { uint32_t vram = 0, check = 0; HookFn fn = nullptr; bool createThread = false, replaces = false, valid = false; };
