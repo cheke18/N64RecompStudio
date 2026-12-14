@@ -284,7 +284,7 @@ bool isNeadList(const uint8_t* r, uint32_t list, uint32_t size) {
 bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
     const uint32_t flags = (w0 >> 16) & 0xFFu, address = w1 & kRdramMask;
     switch (w0 >> 24) {
-        case 0x00: case 0x09: break;                                                     // sin efecto
+        case 0x00: break;                                                                // sin efecto
         case 0x07: {                                                                     // A_FILTER (NEAD FIR 7-tap)
             static int16_t s_fTap[8] = {};
             static uint32_t s_fCount = 0;
@@ -398,6 +398,9 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
             for (uint32_t i = 0; i < count; i += 2) dmemWrite(at + i, clamp16(((int32_t)dmemRead(at + i) * gain) >> 4));
             break;
         }
+        // DUPLICATE: Zelda lo pide como 0x09 (ondas sinteticas de los sonidos de menu); sin el, el resto del bufer
+        // era basura y sonaba un zumbido. Las demas NEAD no emiten 0x09 o lo usan sin operandos
+        case 0x09: if ((w1 & 0xFFFFu) != 0x80u) break; [[fallthrough]];
         case 0x1A: {                                                                     // duplicar un bloque de 128 bytes
             const uint32_t from = w0 & 0xFFFFu;
             uint32_t to = w1 >> 16;
