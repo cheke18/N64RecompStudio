@@ -19,6 +19,8 @@ void quest_shutdown();
 extern "C" {
 void n64_xr_pad(uint16_t buttons, int8_t stickX, int8_t stickY);  // mandos Touch -> puerto 1
 void n64_xr_menu_toggle(void);                                   // boton Menu del mando izquierdo
-void n64_xr_menu_back(void);                                     // boton B con el menu abierto
+int n64_xr_menu_capturing(void);                                 // 1 mientras el menu espera un boton para asignarlo
+void n64_xr_menu_capture_pad(int padInput);                      // asigna ese boton (PadInput de menu_overlay.h)
+void n64_xr_menu_key(int direction);                             // 1 arriba, 2 abajo, 3 izquierda, 4 derecha
 void n64_xr_menu_pointer(int phase, float x, float y, int width, int height);  // 0 pulsa, 1 mueve, 2 suelta (pixeles)
 }

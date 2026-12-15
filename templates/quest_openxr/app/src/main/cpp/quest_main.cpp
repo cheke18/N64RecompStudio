@@ -487,6 +487,28 @@ void processInput(XrTime time, bool focused, const Screen& screen) {
 
     static bool s_menuHeld = false, s_bHeld = false, s_triggerHeld = false, s_pointerDown = false;
     const bool menuNow = boolState(g_aMenu, -1);
+    // Asignando un boton: ningun boton hace nada salvo asignarse (B y Menu incluidos; el menu ni navega ni se cierra)
+    static bool s_capHeld[PAD_INPUT_COUNT] = {};
+    if (n64_xr_menu_capturing()) {
+        const float tl = floatState(g_aTrigger, 0), tr = floatState(g_aTrigger, 1);
+        bool now[PAD_INPUT_COUNT] = {};
+        now[PAD_SOUTH] = boolState(g_aA, -1); now[PAD_EAST] = boolState(g_aB, -1);
+        now[PAD_WEST] = boolState(g_aX, -1); now[PAD_NORTH] = boolState(g_aY, -1);
+        now[PAD_L1] = floatState(g_aSqueeze, 0) > 0.6f; now[PAD_R1] = floatState(g_aSqueeze, 1) > 0.6f;
+        now[PAD_L2] = tl > 0.7f; now[PAD_R2] = tr > 0.7f;
+        now[PAD_START] = menuNow;
+        now[PAD_L3] = boolState(g_aStickClick, 0); now[PAD_R3] = boolState(g_aStickClick, 1);
+        for (int p = 1; p < PAD_INPUT_COUNT; ++p) {
+            if (now[p] && !s_capHeld[p] && n64_xr_menu_capturing()) n64_xr_menu_capture_pad(p);
+            s_capHeld[p] = now[p];
+        }
+        // lo que siga apretado al terminar no cuenta como pulsacion nueva
+        s_menuHeld = menuNow; s_bHeld = boolState(g_aB, -1); s_triggerHeld = tl > 0.4f || tr > 0.4f;
+        if (s_pointerDown) { n64_xr_menu_pointer(2, -1.f, -1.f, kScreenW, kScreenH); s_pointerDown = false; }
+        n64_xr_pad(0, 0, 0);
+        return;
+    }
+    for (bool& held : s_capHeld) held = false;
     if (menuNow && !s_menuHeld) n64_xr_menu_toggle();
     s_menuHeld = menuNow;
 
@@ -532,9 +554,14 @@ void processInput(XrTime time, bool focused, const Screen& screen) {
             s_pointerDown = false;
         }
         s_triggerHeld = down;
-        const bool b = boolState(g_aB, -1);
-        if (b && !s_bHeld) n64_xr_menu_back();
-        s_bHeld = b;
+        // Navegar con los sticks (un paso por cada inclinacion); B no hace nada en el menu: solo se cierra con el boton Menu
+        static int s_stickStep = 0;
+        float mx = 0.f, my = 0.f; stickState(0, mx, my);
+        { float rx2 = 0.f, ry2 = 0.f; stickState(1, rx2, ry2); if (std::hypot(rx2, ry2) > std::hypot(mx, my)) { mx = rx2; my = ry2; } }
+        const int step = my > 0.6f ? 1 : my < -0.6f ? 2 : mx < -0.6f ? 3 : mx > 0.6f ? 4 : 0;
+        if (step && step != s_stickStep) n64_xr_menu_key(step);
+        s_stickStep = step;
+        s_bHeld = boolState(g_aB, -1);
         return;
     }
     if (s_pointerDown) { n64_xr_menu_pointer(2, -1.f, -1.f, kScreenW, kScreenH); s_pointerDown = false; }
@@ -913,8 +940,9 @@ void quest_frame(void (*render)(int width, int height)) {
             quad.size = { screen.width, screen.height };
             layers[layerCount++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad);
         }
-        // El rayo, solo con el menu abierto y el mando derecho localizado
-        if (menu_is_open() && g_pointer.aim.valid && g_eye[0].swap != XR_NULL_HANDLE && g_eye[1].swap != XR_NULL_HANDLE) {
+        // El rayo se quito a proposito (pegado a la cabeza no servia): el cursor es el punto sobre la imagen
+        constexpr bool kDrawLaser = false;
+        if (kDrawLaser && menu_is_open() && g_pointer.aim.valid && g_eye[0].swap != XR_NULL_HANDLE && g_eye[1].swap != XR_NULL_HANDLE) {
             XrView views[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } };
             XrViewState viewState{ XR_TYPE_VIEW_STATE };
             XrViewLocateInfo locate{ XR_TYPE_VIEW_LOCATE_INFO };

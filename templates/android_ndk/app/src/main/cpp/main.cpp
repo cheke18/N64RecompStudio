@@ -3051,9 +3051,29 @@ static void publishGamepad() {
 
 #ifndef N64_WINDOWS
 
+// Boton del mando -> entrada de la pagina de controles (para asignarlo); 0 si no es de mando
+static int padInputForKey(int32_t key) {
+    switch (key) {
+        case AKEYCODE_BUTTON_A: return PAD_SOUTH;   case AKEYCODE_BUTTON_B: return PAD_EAST;
+        case AKEYCODE_BUTTON_X: return PAD_WEST;    case AKEYCODE_BUTTON_Y: return PAD_NORTH;
+        case AKEYCODE_BUTTON_L1: return PAD_L1;     case AKEYCODE_BUTTON_R1: return PAD_R1;
+        case AKEYCODE_BUTTON_L2: return PAD_L2;     case AKEYCODE_BUTTON_R2: return PAD_R2;
+        case AKEYCODE_BUTTON_START: return PAD_START; case AKEYCODE_BUTTON_SELECT: return PAD_SELECT;
+        case AKEYCODE_BUTTON_THUMBL: return PAD_L3; case AKEYCODE_BUTTON_THUMBR: return PAD_R3;
+        case AKEYCODE_DPAD_UP: return PAD_DPAD_UP;  case AKEYCODE_DPAD_DOWN: return PAD_DPAD_DOWN;
+        case AKEYCODE_DPAD_LEFT: return PAD_DPAD_LEFT; case AKEYCODE_DPAD_RIGHT: return PAD_DPAD_RIGHT;
+        default: return 0;
+    }
+}
+
 static int32_t handleKey(const AInputEvent* ev) {
     const int32_t key = AKeyEvent_getKeyCode(ev);
     const bool down = AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN, first = down && AKeyEvent_getRepeatCount(ev) == 0;
+    // Asignando un boton: ninguna tecla hace nada salvo asignarse (ni B, ni Atras, ni Select abren o cierran nada)
+    if (menu_is_capturing()) {
+        if (first) { const int pad = padInputForKey(key); if (pad) applyMenu(menu_capture_pad(pad) ? MenuAction::SettingsChanged : MenuAction::None); }
+        return key == AKEYCODE_VOLUME_UP || key == AKEYCODE_VOLUME_DOWN ? 0 : 1;
+    }
     // Atras (tambien el gesto desde el borde) y Select / Mode del mando abren y cierran el menu
     if (key == AKEYCODE_BACK || key == AKEYCODE_BUTTON_SELECT || key == AKEYCODE_BUTTON_MODE) {
         if (first) applyMenu(menu_toggle());
@@ -3086,6 +3106,7 @@ static int32_t handleJoystick(const AInputEvent* ev) {
     const float scale = length > dead ? std::min(1.f, (length - dead) / (0.95f - dead)) / length : 0.f;  // zona muerta circular
     x *= scale; y *= scale;
     const float hatX = axis(AMOTION_EVENT_AXIS_HAT_X), hatY = axis(AMOTION_EVENT_AXIS_HAT_Y);
+    if (menu_is_capturing()) return 1;  // asignando un boton: el stick y la cruceta no navegan
     if (menu_is_open()) {
         // Un paso por cada inclinacion desde el centro (cruceta o stick)
         static int s_direction = 0;
@@ -3229,7 +3250,12 @@ extern "C" void n64_xr_pad(uint16_t buttons, int8_t stickX, int8_t stickY) {
     g_xrPad.buttons = buttons; g_xrPad.stickX = stickX; g_xrPad.stickY = stickY;
 }
 extern "C" void n64_xr_menu_toggle(void) { applyMenu(menu_toggle()); }
-extern "C" void n64_xr_menu_back(void) { applyMenu(menu_key(MenuKey::Back)); }
+extern "C" int n64_xr_menu_capturing(void) { return menu_is_capturing() ? 1 : 0; }
+extern "C" void n64_xr_menu_capture_pad(int padInput) { applyMenu(menu_capture_pad(padInput) ? MenuAction::SettingsChanged : MenuAction::None); }
+extern "C" void n64_xr_menu_key(int direction) {
+    static const MenuKey kKeys[] = { MenuKey::Up, MenuKey::Down, MenuKey::Left, MenuKey::Right };
+    if (direction >= 1 && direction <= 4) applyMenu(menu_key(kKeys[direction - 1]));
+}
 extern "C" void n64_xr_menu_pointer(int phase, float x, float y, int width, int height) {
     MenuAction action = MenuAction::None;
     if (phase == 0) menu_pointer_down(kXrPointer, x, y, width, height, action);

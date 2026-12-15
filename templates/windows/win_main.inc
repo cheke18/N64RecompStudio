@@ -432,14 +432,14 @@ bool pollDualSense() {
     g_dsPrevMenuBtn = menuBtn;
 
 
+    uint16_t curMask = 0;
+    if (st.dpad == 0 || st.dpad == 1 || st.dpad == 7) curMask |= 1 << 0;
+    if (st.dpad == 3 || st.dpad == 4 || st.dpad == 5) curMask |= 1 << 1;
+    if (st.dpad == 6) curMask |= 1 << 2;
+    if (st.dpad == 2) curMask |= 1 << 3;
+    if (st.cross) curMask |= 1 << 4;
+    if (st.circle || st.options_btn) curMask |= 1 << 5;
     if (menu_is_open() && !menu_is_capturing() && !imgui_is_capturing()) {
-        uint16_t curMask = 0;
-        if (st.dpad == 0 || st.dpad == 1 || st.dpad == 7) curMask |= 1 << 0;
-        if (st.dpad == 3 || st.dpad == 4 || st.dpad == 5) curMask |= 1 << 1;
-        if (st.dpad == 6) curMask |= 1 << 2;
-        if (st.dpad == 2) curMask |= 1 << 3;
-        if (st.cross) curMask |= 1 << 4;
-        if (st.circle || st.options_btn) curMask |= 1 << 5;
         const uint16_t pressed = static_cast<uint16_t>(curMask & ~g_dsPrevMenuMask);
         g_dsPrevMenuMask = curMask;
         if (pressed & (1 << 0)) applyMenu(menu_key(MenuKey::Up));
@@ -455,7 +455,8 @@ bool pollDualSense() {
         return true;
     }
     if (menuPressed) applyMenu(menu_toggle());
-    g_dsPrevMenuMask = 0; g_dsLastStickStep = 0;
+    // Durante el mapeo (menu abierto) se sigue la mascara actual: el boton recien asignado, aun apretado, no debe contar como pulsacion nueva (B cerraba el menu)
+    g_dsPrevMenuMask = menu_is_open() ? curMask : 0; g_dsLastStickStep = 0;
 
     bool act[PAD_INPUT_COUNT]{};
     act[PAD_SOUTH] = st.cross; act[PAD_EAST] = st.circle; act[PAD_WEST] = st.square; act[PAD_NORTH] = st.triangle;

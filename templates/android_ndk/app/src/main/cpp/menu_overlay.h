@@ -87,7 +87,11 @@ struct MenuSettings {
     int gyroTarget = 0;       // 0=Stick N64, 1=Botones C
     bool gyroInvertY = false; // invertir eje vertical
     int gyroDeadzone = 20;      // 0..35 % compensacion zona muerta
+#ifdef N64_QUEST
+    int gyroAimStyle = 1;       // 0=Velocidad, 1=Puntero Wii, 2=Inyeccion RDRAM (en el visor, el puntero Wii)
+#else
     int gyroAimStyle = 0;       // 0=Velocidad, 1=Puntero Wii, 2=Inyeccion RDRAM
+#endif
     int stickLeftDeadzone = 15; // 5..35 % zona muerta stick izquierdo
     int stickRightDeadzone = 50;// 10..75 % zona muerta stick derecho / C
     int gyroHorizMode = 0;      // 0=Puntero (Yaw), 1=Volante (Roll), 2=Combinado

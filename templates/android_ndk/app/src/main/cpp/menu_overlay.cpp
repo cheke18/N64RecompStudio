@@ -1302,14 +1302,11 @@ bool menu_pointer_up(int pointerId, float x, float y, int width, int height, Men
 
 void menu_pointer_cancel() { g_pointer = g_edgePointer = -1; g_pressed = NONE; g_dirty = true; }
 
-MenuAction menu_toggle() { return !j.ready ? MenuAction::None : g_open ? close() : open(); }
+MenuAction menu_toggle() { return !j.ready || menu_is_capturing() ? MenuAction::None : g_open ? close() : open(); }
 
 MenuAction menu_key(MenuKey key) {
     if (!g_open) return MenuAction::None;
-    if (g_captureSlot >= 0) {
-        if (key == MenuKey::Back) { g_captureSlot = -1; g_dirty = true; }
-        return MenuAction::None;
-    }
+    if (g_captureSlot >= 0 || g_captureGyroTrig) return MenuAction::None;  // asignando un boton: nada navega ni cierra (B tambien se asigna)
     if (key == MenuKey::Back) {
         if (g_tunePage) { g_dirty = true; return activate(DZ_BACK); }
     if (g_vrPage) { g_dirty = true; return activate(VR_BACK); }
