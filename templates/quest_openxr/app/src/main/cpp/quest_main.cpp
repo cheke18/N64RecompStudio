@@ -393,7 +393,7 @@ Pointer g_pointer;
 // Apuntado por orientacion: giro del mando respecto a donde estaba al empezar -> stick
 struct AimState { bool active = false; Quat reference; float x = 0, y = 0; } g_aiming;
 
-void aimToStick(const Aim& aim, bool wanted, float& sx, float& sy) {
+[[maybe_unused]] void aimToStick(const Aim& aim, bool wanted, float& sx, float& sy) {
     if (!wanted || !aim.valid) { g_aiming.active = false; return; }
     if (!g_aiming.active) { g_aiming.active = true; g_aiming.reference = aim.orientation; g_aiming.x = g_aiming.y = 0.f; }
     const Vec3 forward = normalize(rotate(multiply(conjugate(g_aiming.reference), aim.orientation), { 0, 0, -1 }));
@@ -407,6 +407,71 @@ void aimToStick(const Aim& aim, bool wanted, float& sx, float& sy) {
     // Suavizado ligero: el pulso de la mano no debe mover el stick
     g_aiming.x += (shape(yaw) - g_aiming.x) * 0.5f; g_aiming.y += (shape(pitch) - g_aiming.y) * 0.5f;
     sx += g_aiming.x; sy += g_aiming.y;
+}
+
+// Giroscopio del mando derecho: la velocidad de giro se saca del cambio de orientacion entre cuadros (los mandos Touch no
+// entregan el giroscopio en crudo) y pasa por el mismo reparto de ajustes que el DualSense de Windows: modo, destino,
+// eje vertical, zona muerta, estilo y modo horizontal. Boton activador: el de la pagina VR (sensor del pulgar o gatillo)
+struct GyroState {
+    bool havePrev = false, toggled = false, prevHeld = false, wasActive = false;
+    Quat prev; XrTime prevTime = 0;
+    float smoothX = 0, smoothY = 0, pointerX = 0, pointerY = 0, dt = 1.f / 72.f;
+} g_gyro;
+
+void gyroUpdate(const Aim& aim, XrTime time, bool held, float& sx, float& sy, uint16_t& buttons, bool apply) {
+    const MenuSettings& cfg = menu_settings();
+    if (menu_consume_gyro_recalibrate()) { g_gyro.pointerX = g_gyro.pointerY = 0.f; g_gyro.smoothX = g_gyro.smoothY = 0.f; }
+    float omegaX = 0.f, omegaY = 0.f, omegaZ = 0.f;
+    if (aim.valid && g_gyro.havePrev && time > g_gyro.prevTime) {
+        const float dt = g_gyro.dt = std::clamp((float)(time - g_gyro.prevTime) * 1e-9f, 0.004f, 0.05f);
+        Quat d = multiply(conjugate(g_gyro.prev), aim.orientation);  // giro en los ejes del propio mando
+        if (d.w < 0.f) d = { -d.x, -d.y, -d.z, -d.w };
+        const float s = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+        if (s > 1e-6f) {
+            const float angle = 2.f * std::atan2(s, d.w) / dt;
+            omegaX = d.x / s * angle; omegaY = d.y / s * angle; omegaZ = d.z / s * angle;
+        }
+    }
+    g_gyro.havePrev = aim.valid; g_gyro.prev = aim.orientation; g_gyro.prevTime = time;
+
+    // Mismos ejes que el DualSense: guinada a la derecha -> +X, cabeceo hacia arriba -> +Y (en rad/s del mando, 0,5 = escala de escritorio)
+    const int hMode = cfg.gyroHorizMode;
+    const float yawVal = -omegaY * 0.5f, rollVal = -omegaZ * 0.5f;
+    float rawX = hMode == 1 ? rollVal : hMode == 2 ? yawVal + rollVal * 0.45f : yawVal;
+    float rawY = omegaX * 0.5f * (cfg.gyroInvertY ? -1.f : 1.f);
+    menu_set_gyro_telemetry(rawX, rawY, 0.f, 0.f);
+
+    // Activacion: modo de la pestana Giroscopio; el boton, el de la pagina VR (Desactivado la apaga)
+    const int mode = cfg.aimMode == 2 ? 0 : cfg.gyroMode;
+    if (mode == 2 && held && !g_gyro.prevHeld) g_gyro.toggled = !g_gyro.toggled;
+    if (mode != 2) g_gyro.toggled = false;
+    g_gyro.prevHeld = held;
+    const bool active = apply && aim.valid && (mode == 3 || (mode == 1 && held) || (mode == 2 && g_gyro.toggled));
+    if (!active) { g_gyro.smoothX = g_gyro.smoothY = g_gyro.pointerX = g_gyro.pointerY = 0.f; g_gyro.wasActive = false; return; }
+    if (!g_gyro.wasActive) g_gyro.pointerX = g_gyro.pointerY = 0.f;
+    g_gyro.wasActive = true;
+
+    const float sens = (cfg.gyroSensitivity / 100.f) * 1.15f * (cfg.aimSensitivity / 50.f);
+    if (std::fabs(rawX) < 0.018f) rawX = 0.f;
+    if (std::fabs(rawY) < 0.018f) rawY = 0.f;
+    g_gyro.smoothX = g_gyro.smoothX * 0.25f + rawX * 0.75f;
+    g_gyro.smoothY = g_gyro.smoothY * 0.25f + rawY * 0.75f;
+    auto microBoost = [](float v) { const float m = std::fabs(v); return m < 0.014f ? 0.f : (v > 0.f ? 1.f : -1.f) * std::pow(m, 0.78f); };
+    if (cfg.gyroTarget == 1) {  // Botones C
+        const float threshold = 0.14f / std::max(0.4f, cfg.gyroSensitivity / 100.f * cfg.aimSensitivity / 50.f);
+        if (g_gyro.smoothX < -threshold) buttons |= 0x0002;
+        if (g_gyro.smoothX > threshold) buttons |= 0x0001;
+        if (g_gyro.smoothY > threshold) buttons |= 0x0008;
+        if (g_gyro.smoothY < -threshold) buttons |= 0x0004;
+    } else if (cfg.gyroAimStyle >= 1) {  // puntero virtual: el giro mueve un punto que empuja el stick
+        g_gyro.pointerX = std::clamp(g_gyro.pointerX + microBoost(g_gyro.smoothX) * sens * g_gyro.dt * 2.1f, -1.f, 1.f);
+        g_gyro.pointerY = std::clamp(g_gyro.pointerY + microBoost(g_gyro.smoothY) * sens * g_gyro.dt * 2.1f, -1.f, 1.f);
+        sx = std::clamp(sx + g_gyro.pointerX, -1.f, 1.f); sy = std::clamp(sy + g_gyro.pointerY, -1.f, 1.f);
+    } else {  // velocidad: el giro es el stick
+        const float floorDz = std::clamp(cfg.gyroDeadzone / 100.f, 0.f, 0.35f);
+        auto natural = [&](float v) { const float b = microBoost(v); return b == 0.f ? 0.f : (b > 0.f ? 1.f : -1.f) * std::min(1.f, floorDz + std::fabs(b) * sens); };
+        sx = std::clamp(sx + natural(g_gyro.smoothX), -1.f, 1.f); sy = std::clamp(sy + natural(g_gyro.smoothY), -1.f, 1.f);
+    }
 }
 
 void processInput(XrTime time, bool focused, const Screen& screen) {
@@ -451,7 +516,7 @@ void processInput(XrTime time, bool focused, const Screen& screen) {
                   aimed.valid, aimed.origin.x, aimed.origin.y, aimed.origin.z, aimed.direction.x, aimed.direction.y, aimed.direction.z,
                   g_pointer.hit, g_pointer.u, g_pointer.v, triggerAimed, g_anchor.x, g_anchor.z, g_yaw * 180.f / kPi);  // el rayo manda: el gatillo es el clic y B vuelve atras; el juego no recibe nada
         n64_xr_pad(0, 0, 0);
-        g_aiming.active = false;
+        { float nx = 0.f, ny = 0.f; uint16_t nb = 0; gyroUpdate(right, time, false, nx, ny, nb, false); }
         const bool down = triggerAimed > (s_triggerHeld ? 0.4f : 0.7f);
         if (g_pointer.hit) { s_lastX = g_pointer.u * kScreenW; s_lastY = g_pointer.v * kScreenH; }
         if (down && !s_pointerDown) {
@@ -493,10 +558,9 @@ void processInput(XrTime time, bool focused, const Screen& screen) {
     if (rx < -0.5f) buttons |= 0x0002;  // C izquierda
     if (rx > 0.5f) buttons |= 0x0001;   // C derecha
 
-    // Apuntado por orientacion con el mando derecho
-    const int mode = menu_settings().aimMode;
-    const bool wanted = mode == 0 ? boolState(g_aThumbRest, 1) : mode == 1 ? triggerRight > 0.5f : false;
-    aimToStick(right, wanted, sx, sy);
+    // Giroscopio del mando derecho
+    const int source = menu_settings().aimMode;
+    gyroUpdate(right, time, source == 0 ? boolState(g_aThumbRest, 1) : source == 1 && triggerRight > 0.5f, sx, sy, buttons, true);
     const float length = std::hypot(sx, sy);
     if (length > 1.f) { sx /= length; sy /= length; }
     n64_xr_pad(buttons, (int8_t)std::lround(sx * 80.f), (int8_t)std::lround(sy * 80.f));
@@ -510,6 +574,18 @@ void drawScreen(void (*render)(int, int)) {
     glBindFramebuffer(GL_FRAMEBUFFER, g_gameFbo);
     glViewport(0, 0, kScreenW, kScreenH);
     render(kScreenW, kScreenH);
+    {   // Diagnostico: que color tiene lo que el juego dibujo (negro aqui = fallo del dibujo; no negro = fallo del paso al visor)
+        static unsigned s_diag = 0;
+        if (s_diag++ % 360 == 0) {
+            unsigned long sum = 0; unsigned peak = 0; int n = 0;
+            for (int gy = 0; gy < 9; ++gy) for (int gx = 0; gx < 16; ++gx) {
+                unsigned char px[4] = { 0, 0, 0, 0 };
+                glReadPixels((gx * 2 + 1) * kScreenW / 32, (gy * 2 + 1) * kScreenH / 18, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                const unsigned v = px[0] + px[1] + px[2]; sum += v; if (v > peak) peak = v; ++n;
+            }
+            QLOGI("imagen del juego: brillo medio %.1f, maximo %u (de 765), glError=0x%X, fbo=%u", n ? (double)sum / n : 0.0, peak, glGetError(), g_gameFbo);
+        }
+    }
     if (!acquire(g_screenSwap, g_screenImages)) return;
     glViewport(0, 0, kScreenW, kScreenH);
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST); glDisable(GL_CULL_FACE);

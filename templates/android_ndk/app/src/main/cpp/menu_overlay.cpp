@@ -788,7 +788,7 @@ void composeControlsTab(Painter& p) {
 #ifdef N64_QUEST
 float vrMetres(int value, float lo, float hi) { return lo + (hi - lo) * value / 100.f; }
 std::string metresText(int value, float lo, float hi) { char t[16]; std::snprintf(t, sizeof(t), "%.1f m", vrMetres(value, lo, hi)); return t; }
-const char* aimModeName() { return g_set.aimMode == 0 ? "Sensor del pulgar" : g_set.aimMode == 1 ? "Mantener el gatillo" : "Desactivado"; }
+const char* aimModeName() { return g_set.aimMode == 0 ? "Giroscopio: sensor del pulgar" : g_set.aimMode == 1 ? "Giroscopio: mantener el gatillo" : "Giroscopio: desactivado"; }
 void composeVr(Painter& p) {
     p.icon(I_SCREEN, 70.f, 68.f, 46.f); p.text("Pantalla VR", 116.f, 85.f, 50.f, kWhite, j.alignLeft, true);
     button(p, VR_BACK, ""); p.icon(I_BACK, kBoxes[VR_BACK].x + 38.f, kBoxes[VR_BACK].y + 38.f, 36.f);
@@ -797,7 +797,7 @@ void composeVr(Painter& p) {
     p.text("Tamaño", 48.f, 463.f, 30.f, kWhite, j.alignLeft); p.text(metresText(g_set.vrSize, 1.f, 6.f), 852.f, 463.f, 30.f, kWhite, j.alignRight); slider(p, VR_SIZE, g_set.vrSize);
     p.text("Curvatura", 48.f, 623.f, 30.f, kWhite, j.alignLeft); p.text(g_set.vrCurve == 0 ? "plana" : std::to_string(g_set.vrCurve) + " %", 852.f, 623.f, 30.f, kWhite, j.alignRight); slider(p, VR_CURVE, g_set.vrCurve);
     button(p, VR_MODE, aimModeName(), g_set.aimMode != 2, PIECE_COUNT, 32.f);
-    p.text("Sensibilidad", 48.f, 810.f, 30.f, kWhite, j.alignLeft); p.text(std::to_string(g_set.aimSensitivity) + " %", 852.f, 810.f, 30.f, kWhite, j.alignRight); slider(p, VR_SENS, g_set.aimSensitivity);
+    p.text("Sensibilidad del giro", 48.f, 810.f, 30.f, kWhite, j.alignLeft); p.text(std::to_string(g_set.aimSensitivity) + " %", 852.f, 810.f, 30.f, kWhite, j.alignRight); slider(p, VR_SENS, g_set.aimSensitivity);
     slider(p, VR_HEIGHT, g_set.vrOffsetY); slider(p, VR_SIDE, g_set.vrOffsetX);
     focusOutline(p);
 }
@@ -870,12 +870,20 @@ void composePanel(Painter& p, float height) {
         composeControlsTab(p);
     } else if (g_tab == TAB_GYRO) {
         p.icon(I_PAD, 72.f, 200.f, 34.f);
+#ifdef N64_QUEST
+        p.text("Giroscopio de los mandos Touch (mando derecho)", 112.f, 210.f, 27.f, kGrey, j.alignLeft, true);
+#else
         p.text("Giroscopio DualSense PS5", 112.f, 210.f, 27.f, kGrey, j.alignLeft, true);
+#endif
         const char* kGyroNames[4] = { "Desactivado", "Mantener botón", "Toggle (Botón)", "Siempre activo" };
         p.text("Modo de activación", 48.f, 260.f, 25.f, kWhite, j.alignLeft);
         button(p, GYRO_MODE, kGyroNames[std::clamp(g_set.gyroMode, 0, 3)], g_set.gyroMode > 0, PIECE_COUNT, 23.f);
         p.text("Botón activador", 48.f, 320.f, 25.f, kWhite, j.alignLeft);
+#ifdef N64_QUEST
+        button(p, GYRO_TRIG, g_set.aimMode == 0 ? "Sensor del pulgar" : g_set.aimMode == 1 ? "Gatillo derecho" : "Ninguno", g_set.aimMode != 2 && (g_set.gyroMode == 1 || g_set.gyroMode == 2), PIECE_COUNT, 23.f);
+#else
         button(p, GYRO_TRIG, g_captureGyroTrig ? "Pulsa botón..." : padInputName(g_set.gyroTriggerPad), g_captureGyroTrig || g_set.gyroMode == 1 || g_set.gyroMode == 2, PIECE_COUNT, 23.f);
+#endif
         p.text("Sensibilidad", 48.f, 380.f, 25.f, kWhite, j.alignLeft);
         button(p, GYRO_SENS, std::to_string(g_set.gyroSensitivity) + " %", g_set.gyroMode > 0, PIECE_COUNT, 24.f);
         p.text("Controla (Destino)", 48.f, 440.f, 25.f, kWhite, j.alignLeft);
@@ -1091,7 +1099,11 @@ MenuAction activate(int item) {
         case MSAA_SAMPLES: g_set.msaaSamples = (g_set.msaaSamples == 0) ? 2 : (g_set.msaaSamples == 2 ? 4 : 0); return changed();
         case SHADER_CACHE: g_set.shaderCache = !g_set.shaderCache; return changed();
         case GYRO_MODE: g_set.gyroMode = (g_set.gyroMode + 1) % 4; g_captureGyroTrig = false; return changed();
+#ifdef N64_QUEST
+        case GYRO_TRIG: g_set.aimMode = (g_set.aimMode + 1) % 3; return changed();  // en el visor el activador es el sensor del pulgar o el gatillo
+#else
         case GYRO_TRIG: g_captureGyroTrig = !g_captureGyroTrig; g_captureSlot = -1; g_dirty = true; return MenuAction::None;
+#endif
         case GYRO_SENS: g_set.gyroSensitivity = (g_set.gyroSensitivity >= 200) ? 40 : g_set.gyroSensitivity + 40; return changed();
         case GYRO_TARGET: g_set.gyroTarget = (g_set.gyroTarget + 1) % 2; return changed();
         case GYRO_INVY: g_set.gyroInvertY = !g_set.gyroInvertY; return changed();

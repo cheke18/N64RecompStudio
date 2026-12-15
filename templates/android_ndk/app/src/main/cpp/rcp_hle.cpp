@@ -1432,7 +1432,14 @@ extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
     ++g_drawCalls;
 }
 
+#ifndef GL_FRAMEBUFFER_BINDING
+#define GL_FRAMEBUFFER_BINDING 0x8CA6
+#endif
 extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
+    // Destino del cuadro: el framebuffer que ya hubiera enlazado quien llama (en Meta Quest, la superficie de OpenXR); 0 es la ventana
+    GLint targetFboBinding = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &targetFboBinding);
+    const GLuint targetFbo = (GLuint)targetFboBinding;
     static std::vector<DrawBatch> s_batches;  // copia propia del hilo GL
     static std::vector<GLuint> s_glTex;       // textura GL por indice de g_textures
     static std::vector<uint32_t> s_glVersion; // version de la ranura que contiene cada textura GL
@@ -1590,7 +1597,7 @@ void main(){
     const bool useFbo = (s_drawFbo != 0);
     const int vw = useFbo ? fbW : dstW, vh = useFbo ? fbH : dstH;
     const int vx = useFbo ? 0 : dstX, vy = useFbo ? 0 : dstY;
-    glBindFramebuffer(GL_FRAMEBUFFER, useFbo ? s_drawFbo : 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, useFbo ? s_drawFbo : targetFbo);
     glViewport(vx, vy, vw, vh);
     glUseProgram(g_rcpProg);
     glDepthMask(GL_TRUE); glClearDepthf(1.f);
@@ -1681,34 +1688,11 @@ void main(){
             readFbo = s_resFbo;
         }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targetFbo);
         glBlitFramebuffer(0, 0, fbW, fbH, dstX, dstY, dstX + dstW, dstY + dstH, GL_COLOR_BUFFER_BIT, (fbW >= dstW || scale == 1) ? GL_NEAREST : GL_LINEAR);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    }
-    if (useFbo && glBlitFramebuffer) {
-        GLuint readFbo = s_drawFbo;
-        if (reqMsaa > 0) {
-            if (!s_resFbo) {
-                glGenFramebuffers(1, &s_resFbo);
-                glBindFramebuffer(GL_FRAMEBUFFER, s_resFbo);
-                glGenRenderbuffers(1, &s_resTex);
-                glBindRenderbuffer(GL_RENDERBUFFER, s_resTex);
-                glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, fbW, fbH);
-                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s_resTex);
-            }
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, s_drawFbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_resFbo);
-            glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            readFbo = s_resFbo;
-        }
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBlitFramebuffer(0, 0, fbW, fbH, dstX, dstY, dstX + dstW, dstY + dstH, GL_COLOR_BUFFER_BIT, (fbW >= dstW || scale == 1) ? GL_NEAREST : GL_LINEAR);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targetFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
     }
     glBindVertexArray((GLuint)prevVao); glBindBuffer(GL_ARRAY_BUFFER, 0);
     glViewport(0, 0, viewportW, viewportH);
