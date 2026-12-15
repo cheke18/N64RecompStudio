@@ -73,7 +73,7 @@ Vec3 g_anchor;
 bool g_recenter = true;       // recentrar en cuanto haya pose de la cabeza (al empezar, al cambiar el origen del sistema)
 bool g_menuAfterSystem = false, g_seenFocus = false;
 XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
-bool g_active = false, g_running = false, g_haveCylinder = false, g_srgb = false, g_perfSettings = false;
+bool g_active = false, g_running = false, g_haveCylinder = false, g_srgb = false, g_perfSettings = false, g_handInteraction = false;
 
 XrSwapchain g_screenSwap = XR_NULL_HANDLE;
 std::vector<XrSwapchainImageOpenGLESKHR> g_screenImages;
@@ -326,6 +326,20 @@ bool setupInput() {
     profile.suggestedBindings = suggested.data();
     profile.countSuggestedBindings = (uint32_t)suggested.size();
     if (!XR_OK(xrSuggestInteractionProfileBindings(g_instance, &profile))) return false;
+    if (g_handInteraction) {  // perfil de manos: mismo puntero y el pellizco/agarre como gatillo y agarre (si falla, solo se pierden las manos)
+        const Binding handBindings[] = {
+            { g_aTrigger, "/user/hand/left/input/pinch_ext/value" }, { g_aTrigger, "/user/hand/right/input/pinch_ext/value" },
+            { g_aSqueeze, "/user/hand/left/input/grasp_ext/value" }, { g_aSqueeze, "/user/hand/right/input/grasp_ext/value" },
+            { g_aAim, "/user/hand/left/input/aim/pose" }, { g_aAim, "/user/hand/right/input/aim/pose" },
+        };
+        std::vector<XrActionSuggestedBinding> handSuggested;
+        for (const Binding& b : handBindings) handSuggested.push_back({ b.action, path(b.path) });
+        XrInteractionProfileSuggestedBinding handProfile{ XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING };
+        handProfile.interactionProfile = path("/interaction_profiles/ext/hand_interaction_ext");
+        handProfile.suggestedBindings = handSuggested.data();
+        handProfile.countSuggestedBindings = (uint32_t)handSuggested.size();
+        if (XR_FAILED(xrSuggestInteractionProfileBindings(g_instance, &handProfile))) QLOGI("manos: el visor no acepto el perfil de manos");
+    }
 
     for (int hand = 0; hand < 2; ++hand) {
         XrActionSpaceCreateInfo space{ XR_TYPE_ACTION_SPACE_CREATE_INFO };
@@ -407,27 +421,38 @@ void processInput(XrTime time, bool focused, const Screen& screen) {
     if (menuNow && !s_menuHeld) n64_xr_menu_toggle();
     s_menuHeld = menuNow;
 
-    const Aim right = locateAim(1, time);
-    g_pointer = {};
-    g_pointer.aim = right;
-    if (menu_settings().vrFollow) {
-        const Aim inView = locateAim(1, time, g_viewSpace);
-        if (inView.valid) g_pointer.hit = intersectScreen(screen, inView.origin, inView.direction, g_pointer.u, g_pointer.v, g_pointer.distance);
-    } else if (right.valid) {
-        g_pointer.hit = intersectScreen(screen, right.origin, right.direction, g_pointer.u, g_pointer.v, g_pointer.distance);
-    }
+    const Aim right = locateAim(1, time), left = locateAim(0, time);
     const float triggerRight = floatState(g_aTrigger, 1), triggerLeft = floatState(g_aTrigger, 0);
+    // Mano del puntero: la derecha; si no esta localizada (mando apagado, solo manos) o la izquierda aprieta y la derecha no, la otra
+    static int s_pointerHand = 1;
+    if (s_pointerHand == 1 && (!right.valid || (left.valid && triggerLeft > 0.7f && triggerRight < 0.3f))) { if (left.valid) s_pointerHand = 0; }
+    else if (s_pointerHand == 0 && (!left.valid || (right.valid && triggerRight > 0.7f && triggerLeft < 0.3f))) { if (right.valid) s_pointerHand = 1; }
+    const Aim& aimed = s_pointerHand == 1 ? right : left;
+    const float triggerAimed = s_pointerHand == 1 ? triggerRight : triggerLeft;
+    static bool s_loggedValid = false; static int s_loggedHand = -1;
+    if (aimed.valid != s_loggedValid || s_pointerHand != s_loggedHand) {
+        s_loggedValid = aimed.valid; s_loggedHand = s_pointerHand;
+        QLOGI("puntero: mano %s %s (derecha %d, izquierda %d)", s_pointerHand ? "derecha" : "izquierda", aimed.valid ? "localizada" : "SIN localizar", right.valid, left.valid);
+    }
+    g_pointer = {};
+    g_pointer.aim = aimed;
+    if (menu_settings().vrFollow) {
+        const Aim inView = locateAim(s_pointerHand, time, g_viewSpace);
+        if (inView.valid) g_pointer.hit = intersectScreen(screen, inView.origin, inView.direction, g_pointer.u, g_pointer.v, g_pointer.distance);
+    } else if (aimed.valid) {
+        g_pointer.hit = intersectScreen(screen, aimed.origin, aimed.direction, g_pointer.u, g_pointer.v, g_pointer.distance);
+    }
 
     static float s_lastX = -1.f, s_lastY = -1.f;  // ultimo punto sobre la pantalla con el gatillo pulsado
     if (menu_is_open()) {
         static int s_diag = 0;
         if (s_diag++ % 72 == 0)
             QLOGI("puntero: mando=%d origen=(%.2f %.2f %.2f) dir=(%.2f %.2f %.2f) toca=%d u=%.2f v=%.2f gatillo=%.2f ancla=(%.2f %.2f) rumbo=%.0f",
-                  right.valid, right.origin.x, right.origin.y, right.origin.z, right.direction.x, right.direction.y, right.direction.z,
-                  g_pointer.hit, g_pointer.u, g_pointer.v, triggerRight, g_anchor.x, g_anchor.z, g_yaw * 180.f / kPi);  // el rayo manda: el gatillo es el clic y B vuelve atras; el juego no recibe nada
+                  aimed.valid, aimed.origin.x, aimed.origin.y, aimed.origin.z, aimed.direction.x, aimed.direction.y, aimed.direction.z,
+                  g_pointer.hit, g_pointer.u, g_pointer.v, triggerAimed, g_anchor.x, g_anchor.z, g_yaw * 180.f / kPi);  // el rayo manda: el gatillo es el clic y B vuelve atras; el juego no recibe nada
         n64_xr_pad(0, 0, 0);
         g_aiming.active = false;
-        const bool down = triggerRight > (s_triggerHeld ? 0.4f : 0.7f);
+        const bool down = triggerAimed > (s_triggerHeld ? 0.4f : 0.7f);
         if (g_pointer.hit) { s_lastX = g_pointer.u * kScreenW; s_lastY = g_pointer.v * kScreenH; }
         if (down && !s_pointerDown) {
             if (g_pointer.hit) { n64_xr_menu_pointer(0, s_lastX, s_lastY, kScreenW, kScreenH); s_pointerDown = true; }
@@ -618,7 +643,15 @@ void pollEvents() {
         if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
             handleSessionState(reinterpret_cast<XrEventDataSessionStateChanged*>(&event)->state);
         else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) { g_running = false; if (g_app) ANativeActivity_finish(g_app->activity); }
-        else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) QLOGI("mandos: perfil de interaccion cambiado");
+        else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            for (int hand = 0; hand < 2; ++hand) {
+                XrInteractionProfileState state{ XR_TYPE_INTERACTION_PROFILE_STATE };
+                char text[XR_MAX_PATH_LENGTH] = "ninguno"; uint32_t used = 0;
+                if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(g_session, g_hand[hand], &state)) && state.interactionProfile != XR_NULL_PATH)
+                    xrPathToString(g_instance, state.interactionProfile, sizeof(text), &used, text);
+                QLOGI("mandos: perfil de interaccion cambiado (%s): %s", hand ? "derecha" : "izquierda", text);
+            }
+        }
         else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) g_recenter = true;  // el espectador recentro con el boton Quest
     }
 }
@@ -658,6 +691,9 @@ bool quest_init(struct android_app* app, EGLDisplay display, EGLConfig config, E
     if (g_perfSettings) extensions.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
     g_haveCylinder = has(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
     if (g_haveCylinder) extensions.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+    // Manos sin mandos (el visor pasa a seguimiento de manos cuando se dejan los mandos): el rayo y el pellizco hacen de gatillo
+    g_handInteraction = has(XR_EXT_HAND_TRACKING_EXTENSION_NAME) && has(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+    if (g_handInteraction) { extensions.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME); extensions.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME); }
 
     XrInstanceCreateInfoAndroidKHR androidInfo{ XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR };
     androidInfo.applicationVM = app->activity->vm;
