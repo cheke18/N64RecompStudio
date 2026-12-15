@@ -734,3 +734,9 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Ahora el interprete guarda Index/EntryLo/PageMask/Wired/EntryHi y ejecuta tlbwi, tlbwr y tlbp (n64_tlb_write / n64_tlb_probe en main.cpp).
 - NCYE: 0 -> pantallas de arranque a ~45 fps. NQCE manda ~990 draws pero se ve negro (pendiente). NQBE y NQ9E siguen sin dibujar (NQBE: jalr con v0=0 en 0x0011B60C); NRVE igual.
 - Regresion 24 ROMs sin retrocesos (Rush 2 y Shadowgate bajaron una pasada por carga del PC y al repetir volvieron). arm64 sin errores.
+
+## 2026-12-14 (31) — Fallos de TLB para el paginador del juego (NFL Quarterback Club 2001) y espera del SI (Armorines)
+- NQCE proyecta sus archivos RNC en 0x008xxxxx y los carga bajo demanda: su hilo paginador espera OS_EVENT_FAULT. Aqui las lecturas sin mapear daban 0 (pantalla negra). Ahora una carga sin mapear del interprete, en un juego que escribe la TLB desde el interprete, deja __osFaultedThread, causa y badvaddr, manda el evento 12 y detiene el hilo (n64_tlb_fault en main.cpp).
+- Tras Start seguia negro: el hilo de audio (MP3 interpretado) no dejaba CPU por las busquedas lineales de TLB. Cache de pagina de codigo en mips_interp.cpp: de ~9 a 45-59 M instr/s. NQCE llega a la demo a 60 FPS (el cesped sale negro, pendiente).
+- Al ir mas rapido, Armorines (NARE) se quedaba negro tras el texto legal: ~100 accesos al SI y al cartucho con el candado de mandos tomado acaban en 2 ms, sin que entre un retrazo en el que el hilo de mandos vuelva a leer; el principal hace osRecvMesg de la cola del SI sin lectura pendiente. Si un hilo que usa el SI por registros espera esa cola vacia 8 retrazos sin ningun acceso, se entrega el aviso (g_siDmaTick en main.cpp).
+- Regresion de 19 ROMs sin retrocesos (NQ8E salio en otro menu a media transicion; al repetir, 30 FPS y bien). arm64 de main.cpp y mips_interp.cpp sin errores.

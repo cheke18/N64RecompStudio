@@ -336,6 +336,8 @@ static void leaveScheduledThread() {
     gsched::exit();
 }
 static uint32_t g_vblankTick = 0;       // protegido por g_mqMutex
+static uint32_t g_siDmaTick = 0;        // retrazo del ultimo acceso directo al SI (protegido por g_mqMutex)
+static thread_local bool t_siUser = false;  // este hilo hace accesos al SI por si mismo
 // Una cola atendida por pulsos periodicos guarda, como en la consola, el evento que llego mientras nadie
 // esperaba: la siguiente espera lo recibe sin aguardar otro VBlank. Protegido por g_mqMutex.
 struct QueueHistory { uint32_t tick = 0; bool periodic = false, pulsed = false; uint64_t sentNs = 0; };  // sentNs: ultimo mensaje real
@@ -1075,6 +1077,17 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         if (paused) start = perfNowNs();  // la pausa no cuenta para el plazo
         const uint64_t waited = perfNowNs() - start;
         if (waited >= 5000000000ull && !gsched::active()) break;  // en la consola una espera no caduca
+        // Recogida de una lectura del SI que nadie ha pedido. En la consola cada acceso al SI o al cartucho tarda, y entre
+        // medias llega un retrazo en el que el hilo de los mandos vuelve a leer; aqui son instantaneos y Armorines esperaba
+        // ese aviso con el candado de los mandos tomado, para siempre. Solo para un hilo que usa el SI, tras 8 retrazos
+        // sin un solo acceso
+        if (scheduled && t_siUser && !paused && mq == g_osEvents[OS_EVENT_SI].mq && n64_mem_read32(rdram, (uint64_t)(mq + 0x08u)) <= 0 &&
+            g_vblankTick - g_siDmaTick >= 8u) {
+            g_siDmaTick = g_vblankTick;
+            static int s_logs = 0;
+            if (s_logs < 8) { ++s_logs; LOGI("Espera del SI sin accesos en curso (cola 0x%08X): se entrega el aviso", mq); }
+            if (postEventLocked(rdram, g_osEvents[OS_EVENT_SI])) continue;
+        }
         const bool firstWait = !waitMark.on;
         savestate::waitEnter(mq, msgOutPtr, paused); waitMark.on = true;
         if (firstWait) g_mqCv.notify_all();
@@ -1454,9 +1467,50 @@ static void setTlbEntry(uint32_t index, uint32_t pageMask, uint32_t vaddr, uint3
     g_n64TlbUsed = std::max(g_n64TlbUsed, index * 2 + 2);
 }
 
+// __osFaultedThread: se localiza en el manejador de excepciones de libultra (vector 0x80000180: lui k0 / addiu k0 /
+// jr k0), donde hace `sw k0, __osFaultedThread` justo antes de marcar el hilo como detenido y con fallo
+static uint32_t findFaultedThreadVar(const uint8_t* rdram) {
+    auto word = [rdram](uint32_t p) { return *(const uint32_t*)(rdram + p); };
+    if ((word(0x180) & 0xFFFF0000u) != 0x3C1A0000u || (word(0x184) & 0xFFFF0000u) != 0x275A0000u) return 0;
+    const uint32_t handler = n64_vaddr_to_paddr((word(0x180) << 16) + (uint32_t)(int32_t)(int16_t)word(0x184)) & 0x1FFFFFFFu;
+    for (uint32_t p = handler; p < handler + 0x1000u && p + 16u <= 0x00800000u; p += 4) {
+        if ((word(p) & 0xFFFF0000u) == 0x3C010000u && (word(p + 4) & 0xFFFF0000u) == 0xAC3A0000u &&
+            word(p + 8) == 0x24090001u && word(p + 12) == 0xA7490010u)
+            return (word(p) << 16) + (uint32_t)(int32_t)(int16_t)word(p + 4);
+    }
+    return 0;
+}
+
+// Carga del codigo sin recompilar en una pagina que la TLB no cubre: paginacion bajo demanda (NFL Quarterback Club 2001
+// lee sus archivos proyectados en memoria virtual). Hace lo que __osException: anota el fallo en el OSThread, avisa a
+// OS_EVENT_FAULT y detiene el hilo hasta que el gestor de memoria del juego cargue la pagina y lo reanude
+static std::atomic<bool> g_interpWritesTlb{false};
+extern "C" void n64_tlb_fault(uint8_t* rdram, uint32_t vaddr) {
+    constexpr int OS_EVENT_FAULT = 12;
+    if (!g_interpWritesTlb.load(std::memory_order_relaxed) || !gsched::isGuest()) return;
+    static std::atomic<uint32_t> s_var{0};
+    uint32_t var = s_var.load(std::memory_order_relaxed);
+    if (!var) s_var.store(var = findFaultedThreadVar(rdram), std::memory_order_relaxed);
+    if (var < 0x80000400u || var >= 0x80800000u) return;
+    std::unique_lock<std::mutex> lk(g_mqMutex);
+    if (!g_osEvents[OS_EVENT_FAULT].mq) return;
+    const uint32_t key = gsched::currentKey(), thread = 0x80000000u | key;
+    n64_mem_write32(rdram, var, thread);
+    n64_mem_write32(rdram, thread + 0x120u, 2u << 2);  // Cause: TLBL
+    n64_mem_write32(rdram, thread + 0x124u, vaddr);    // BadVAddr
+    n64_mem_write16(rdram, thread + 0x10u, 1u);        // OS_STATE_STOPPED
+    n64_mem_write16(rdram, thread + 0x12u, 2u);        // OS_FLAG_FAULT
+    if (!postEventLocked(rdram, g_osEvents[OS_EVENT_FAULT])) { n64_mem_write16(rdram, thread + 0x10u, 2u); return; }
+    static int s_logs = 0;
+    if (s_logs < 8) { ++s_logs; LOGI("Fallo de TLB en 0x%08X: lo resuelve el juego", vaddr); }
+    g_mqCv.notify_all();
+    gsched::stop(lk, key);  // vuelve cuando el gestor llama a osStartThread
+}
+
 // tlbwi / tlbwr y tlbp ejecutados por el interprete (el osMapTLB del codigo sin recompilar, Acclaim), con los
 // registros de CP0 tal como quedan en la consola
 extern "C" void n64_tlb_write(uint32_t index, uint32_t pageMask, uint32_t entryHi, uint32_t lo0, uint32_t lo1) {
+    g_interpWritesTlb.store(true, std::memory_order_relaxed);
     auto paddr = [](uint32_t lo) { return (lo & 2u) ? (lo >> 6) << 12 : 0xFFFFFFFFu; };  // bit 1: pagina valida
     setTlbEntry(index, pageMask, entryHi, paddr(lo0), paddr(lo1));
     static int s_logs = 0;
@@ -1686,6 +1740,8 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
             g_pifChallenged = false;
             for (uint32_t i = 0; i < 64; ++i) g_rdram[(g_siDramAddr + i) ^ 3u] = g_pifRam[i];
         }
+        t_siUser = true;
+        { std::lock_guard<std::mutex> lk(g_mqMutex); g_siDmaTick = g_vblankTick; }
         postOsEvent(g_rdram, OS_EVENT_SI);
         return;
     }

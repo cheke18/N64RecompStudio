@@ -26,7 +26,7 @@ void n64_os_pi_start_dma(uint8_t*, recomp_context*); void n64_os_set_timer(uint8
 void n64_os_start_thread(uint8_t*, recomp_context*); void n64_os_set_thread_pri(uint8_t*, recomp_context*);
 void n64_os_stop_thread(uint8_t*, recomp_context*); void n64_os_destroy_thread(uint8_t*, recomp_context*); void n64_os_yield_thread(uint8_t*, recomp_context*);
 void n64_on_os_create_mesg_queue(uint8_t*, recomp_context*);
-void n64_tlb_write(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t); uint32_t n64_tlb_probe(uint32_t);
+void n64_tlb_write(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t); uint32_t n64_tlb_probe(uint32_t); void n64_tlb_fault(uint8_t*, uint32_t);
 void n64_on_os_get_thread(uint8_t*, recomp_context*); void n64_on_os_disable_int(uint8_t*, recomp_context*); void n64_on_os_restore_int(uint8_t*, recomp_context*);
 void n64_on_os_set_event_mesg(uint8_t*, recomp_context*); void n64_on_os_vi_set_event(uint8_t*, recomp_context*); void n64_on_send_display_list(uint8_t*, recomp_context*);
 void n64_os_cont_init(uint8_t*, recomp_context*); void n64_os_cont_start_read_data(uint8_t*, recomp_context*); void n64_os_cont_get_read_data(uint8_t*, recomp_context*);
@@ -85,9 +85,27 @@ inline bool inBootWindow(uint32_t a) { return a - 0x70000000u < 0x00800000u; }
 // Por debajo de 0x80000000 solo hay codigo si algo lo mapea: un puntero sin reubicar no debe ejecutar nada
 inline bool hasMemory(uint32_t a) { return a >= 0x80000000u || n64_tlb_lookup(a) != 0xFFFFFFFFu || inBootWindow(a); }
 
+// El codigo enlazado por TLB (Acclaim) se lee a traves de ella: se prueba primero la ultima entrada que sirvio, porque
+// recorrer la tabla en cada instruccion dejaba el interprete en 10 M/s. La entrada se vuelve a comprobar cada vez
+thread_local uint32_t t_codeSlot = 0;
+inline uint32_t codeLookup(uint32_t vaddr) {
+    const N64TlbPage& last = g_n64TlbPages[t_codeSlot];
+    if (vaddr - last.start < last.size) return last.paddr + (vaddr - last.start);
+    for (uint32_t i = 0; i < g_n64TlbUsed; ++i) {
+        const N64TlbPage& page = g_n64TlbPages[i];
+        if (vaddr - page.start < page.size) { t_codeSlot = i; return page.paddr + (vaddr - page.start); }
+    }
+    return 0xFFFFFFFFu;
+}
+
 inline bool fetch(const uint8_t* rdram, uint32_t pc, uint32_t& insn) {
-    if ((pc & 3u) || !hasMemory(pc)) return false;
-    const uint32_t p = (inBootWindow(pc) && n64_tlb_lookup(pc) == 0xFFFFFFFFu) ? (pc & 0x007FFFFFu) : n64_vaddr_to_paddr(pc);
+    if (pc & 3u) return false;
+    uint32_t p;
+    if (pc >= 0x80000000u) p = n64_vaddr_to_paddr(pc);
+    else if ((p = codeLookup(pc)) == 0xFFFFFFFFu) {
+        if (!inBootWindow(pc)) return false;
+        p = pc & 0x007FFFFFu;
+    }
     if (p >= 0x00800000u) return false;
     std::memcpy(&insn, rdram + p, 4);
     return true;
@@ -348,6 +366,10 @@ private:
         const int64_t imm = (int16_t)insn;
         const uint32_t uimm = insn & 0xFFFFu;
         const uint64_t addr = r[rs] + (uint64_t)imm;
+        // Carga de una pagina virtual sin mapear (por encima de la RDRAM, fuera de KSEG): fallo de TLB, la trae el juego
+        constexpr uint64_t kLoads = (3ull << 26) | (0xFFull << 32) | (3ull << 48) | (1ull << 52) | (1ull << 53) | (1ull << 55);
+        if ((uint32_t)addr - 0x00800000u < 0x7F800000u && ((kLoads >> op) & 1u) && !inBootWindow((uint32_t)addr) &&
+            n64_tlb_lookup((uint32_t)addr) == 0xFFFFFFFFu) n64_tlb_fault(rdram, (uint32_t)addr);
         switch (op) {
         case 0: return special(insn, pc, target, link);
         case 1: {  // REGIMM
