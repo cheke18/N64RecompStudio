@@ -879,25 +879,26 @@ namespace
     //  - cambio: guarda $ra y $sp en una estructura (`sw $ra, X($rb)`, `sw $sp, Y($rb)`), llama a otras rutinas y termina con
     //    `j longjmp`. La estructura del proceso que se va no tiene por que ser $a0
     struct StaticSwitch { std::string longjmpName; uint32_t longjmpAddr = 0; uint32_t raOffset = 0; uint32_t entry = 0; };
-    struct StaticCoro { std::map<std::string, uint32_t> longjmps; std::map<std::string, StaticSwitch> switches; };
+    struct StaticCoro { std::map<std::string, uint32_t> longjmps; std::map<std::string, StaticSwitch> switches; std::set<std::string> recompiled; };
 
-    StaticCoro findStaticTaskSwitch(const std::filesystem::path& dir, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom,
-                                    const std::unordered_set<std::string>& defined)
+    StaticCoro findStaticTaskSwitch(const std::filesystem::path& dir, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom)
     {
         StaticCoro result;
         std::error_code ec;
         // Destinos sin traducir: `static_N_XXXXXXXX` o, en los juegos con bloques comprimidos, `func_xxxxxxxx_cN` sin cuerpo
         const std::regex call(R"(\b(static_(\d+)_([0-9A-F]{8})|func_([0-9a-f]{8})_c(\d+))\(rdram, ctx\);)");
         std::map<std::string, std::pair<size_t, uint32_t>> names;  // nombre -> (seccion, vram)
+        std::set<std::string> defined;                              // funciones con cuerpo recompilado
+        const std::regex body(R"(RECOMP_FUNC void (\w+)\()");
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
         {
             if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
             std::ifstream in(entry.path(), std::ios::binary);
             const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            for (std::sregex_iterator it(code.begin(), code.end(), body), end; it != end; ++it) defined.insert((*it)[1].str());
             for (std::sregex_iterator it(code.begin(), code.end(), call), end; it != end; ++it)
             {
                 const bool isStatic = (*it)[2].matched;
-                if (!isStatic && defined.count((*it)[1].str())) continue;
                 names[(*it)[1].str()] = { std::strtoul((*it)[isStatic ? 2 : 5].str().c_str(), nullptr, 10),
                                           static_cast<uint32_t>(std::strtoul((*it)[isStatic ? 3 : 4].str().c_str(), nullptr, 16)) };
             }
@@ -926,12 +927,16 @@ namespace
                     if (rt == 31u) loadedRa = static_cast<int16_t>(insn & 0xFFFFu);
                 }
             }
-            if (leaf && ended && loads.size() == 10 && loadedRa >= 0) result.longjmps[item.first] = static_cast<uint32_t>(loadedRa);
+            if (leaf && ended && loads.size() == 10 && loadedRa >= 0)
+            {
+                result.longjmps[item.first] = static_cast<uint32_t>(loadedRa);
+                if (defined.count(item.first)) result.recompiled.insert(item.first);
+            }
         }
         if (result.longjmps.empty()) return result;
         for (const auto& item : names)
         {
-            if (result.longjmps.count(item.first)) continue;
+            if (result.longjmps.count(item.first) || defined.count(item.first)) continue;
             bool saveRa = false, saveSp = false;
             uint32_t base = 99, raOffset = 0;
             std::set<uint32_t> targets;
@@ -1761,15 +1766,20 @@ return false;
 }
 if (!next("Adaptando el código C recompilado", 0.15f, 0.7f)) return false;
 std::map<std::string, std::string> guards;
+StaticCoro staticCoro;  // cambio de proceso propio del motor (Acclaim)
 {
     std::filesystem::path image = std::filesystem::path(recompOutputDir) / "recomp_rom.z64";
     if (!std::filesystem::exists(image, ec)) image = std::filesystem::path(recompOutputDir) / "normalized.z64";
     std::ifstream in(image, std::ios::binary);
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     guards = overlayGuards(std::filesystem::path(recompOutputDir) / "symbols.toml", bytes, header.loadAddress);
+    staticCoro = findStaticTaskSwitch(recompOutputDir, readRomSections(std::filesystem::path(recompOutputDir) / "symbols.toml"), bytes);
 }
 std::map<std::string, int> setjmps, longjmps;
 findGuestSetjmp(recompOutputDir, setjmps, longjmps);
+// El longjmp del motor se recompila como una funcion normal: lleva la entrada de n64_longjmp, y el cambio (interpretado) lo usa
+if (!staticCoro.switches.empty())
+    for (const auto& name : staticCoro.recompiled) longjmps[name] = static_cast<int>(staticCoro.longjmps[name]);
 const StackSwitches stack = findStackSwitches(recompOutputDir);
 for (const auto& found : stack.switches) logs.push_back("Cambio de tarea del juego: " + found);
 const std::regex stackStore(R"(// 0x[0-9A-F]+: sw\s+\$sp, \S+\(\$(?!sp)\w+\))"), stackLoad(R"(// 0x[0-9A-F]+: lw\s+\$sp, \S+\(\$(?!sp)\w+\))"),
@@ -1817,7 +1827,7 @@ return false;
                 std::set<std::string> jumpVariables;
                 bool inSwitch = false, inSaver = false, switchJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
-                bool needsCoro = !setjmps.empty() || !stack.switches.empty();
+                bool needsCoro = !setjmps.empty() || !stack.switches.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
                 uint32_t lastJal = 0;
                 while (std::getline(inC, lineC))
                 {
@@ -2382,7 +2392,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         if (stubsOut.is_open())
         {
             stubsOut << "#include \"recomp.h\"\n#include \"funcs.h\"\n";
-            const StaticCoro staticCoro = findStaticTaskSwitch(recompOutputDir, romSections, romBytes, definedFuncs);
+            const StaticCoro staticCoro = findStaticTaskSwitch(recompOutputDir, romSections, romBytes);
             if (!staticCoro.switches.empty())
             {
                 stubsOut << "#include \"n64_coro.h\"\n";
