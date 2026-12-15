@@ -2105,6 +2105,18 @@ copiedCount++;
                             logs.push_back("Gancho de hilos: n64_on_os_get_thread");
                         }
                     }
+                    // osSetIntMask: lee y escribe Status y la mascara del MI (0xA430000C), devuelve la anterior en $v0 (0xFF01)
+                    if (body.size() < 9000 && body.find("cop0_status_write") != std::string::npos && body.find("jal ") == std::string::npos &&
+                        body.find("n64_on_os_") == std::string::npos && body.find("n64_os_") == std::string::npos &&
+                        body.find("0xA430") != std::string::npos && std::regex_search(body, std::regex(R"(andi\s+\$v0, \$\w+, 0xFF01\b)")))
+                    {
+                        const std::string hook = "\n    n64_on_os_set_int_mask(rdram, ctx);";
+                        fullC.insert(bodyStart + 1, hook);
+                        bodyEnd += hook.size();
+                        body.insert(1, hook);
+                        modifiedOs = true;
+                        logs.push_back("Gancho de interrupciones: n64_on_os_set_int_mask");
+                    }
                     // __osDisableInt / __osRestoreInt: hojas cortas que quitan o devuelven el bit IE del registro Status
                     if (body.size() < 3000 && body.find("cop0_status_write") != std::string::npos && body.find("jal ") == std::string::npos &&
                         body.find("n64_on_os_") == std::string::npos && body.find("n64_os_") == std::string::npos)

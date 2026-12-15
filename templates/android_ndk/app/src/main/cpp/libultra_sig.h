@@ -265,6 +265,10 @@ inline Match recognise(const detail::Text& t) {
         if (has(R"(andi \$v0, \$\w+, 0x1\n)")) return observe("n64_on_os_disable_int");
         if (has(R"(or \$\w+, \$\w+, \$a0\n)")) return observe("n64_on_os_restore_int");
     }
+    // ---- osSetIntMask: devuelve la mascara anterior (Status 0xFF01 + la del MI) y pone la nueva
+    if (t.lines >= 25 && t.lines <= 70 && !t.find("jal ") && has(R"(mtc0 \$\w+, \$12\n)") && has(R"(mfc0 \$\w+, \$12\n)") &&
+        has(R"(andi \$v0, \$\w+, 0xFF01\n)") && has(R"(lui \$\w+, 0xA430\n)"))
+        return observe("n64_on_os_set_int_mask");
 
     // ---- libultra de GCC: copia los argumentos con `addu` y reparte los registros de otra forma
     if (has(R"(addu \$s\d, \$a0, \$zero\n)")) {

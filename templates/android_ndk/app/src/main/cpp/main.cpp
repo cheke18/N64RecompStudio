@@ -1364,6 +1364,14 @@ extern "C" void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx) {  //
 // tarea grafica dentro de una de esas secciones y apunta despues quien espera su final
 extern "C" void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ctx->r2 = gsched::interruptsEnabled() ? 1 : 0; gsched::interrupts(false); }
 extern "C" void n64_on_os_restore_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; gsched::interrupts((ctx->r4 & 1) != 0); }
+// osSetIntMask(mascara): OS_IM_NONE (solo el bit IE) deja a nadie interrumpir al hilo. La libreria de audio protege con el sus
+// listas de eventos; si el planificador cedia el turno ahi dentro, otro hilo cambiaba la lista a medias y un nodo acababa
+// apuntandose a si mismo (el hilo de audio de los juegos de Acclaim giraba para siempre)
+extern "C" void n64_on_os_set_int_mask(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    const uint32_t mask = (uint32_t)ctx->r4;
+    gsched::interrupts((mask & 1u) != 0u && (mask & 0x003FFF00u) != 0u);
+}
 
 // osGetThreadPri / osGetThreadId con NULL: "el hilo actual". Sin esto leian __osRunningThread, que aqui nadie
 // actualiza, y Donkey Kong 64 "restauraba" una prioridad basura que dejaba sin turno al audio
@@ -1434,14 +1442,20 @@ void n64_missing_func_stub(uint8_t* rdram, recomp_context* ctx) {
     if (++s_miss <= 25) LOGI("LOOKUP_FUNC fallback #%d -> r2=1 (t5Fn=0x%08X)", s_miss, g_lastThread5Fn.load());
     ctx->r2 = 1;
 }
+    // `j self` del juego (el bucle ocioso de un hilo que baja su prioridad a 0, o la espera final del arranque): en la
+    // consola no termina nunca. Si volvia tras la pausa, la ejecucion caia en el codigo que sigue en memoria, que suele
+    // ser el cuerpo del hilo siguiente: el hilo ocioso repetia la inicializacion del audio, el reproductor se anadia dos
+    // veces a su propia lista y esta quedaba ciclica (el hilo de audio de NTIE, NWIE y NWWE giraba para siempre)
     void pause_self(uint8_t* r) {
         (void)r;
-        if (g_background.load()) waitWhileBackground();
-        else if (gsched::isGuest()) {  // bucle ocioso: no retiene el turno
-            std::unique_lock<std::mutex> lk(g_mqMutex);
-            gsched::sleep(lk, 16);
+        for (;;) {
+            if (g_background.load()) waitWhileBackground();
+            else if (gsched::isGuest()) {  // bucle ocioso: no retiene el turno
+                std::unique_lock<std::mutex> lk(g_mqMutex);
+                gsched::sleep(lk, 16);
+            }
+            else std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
-        else std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
 }
 

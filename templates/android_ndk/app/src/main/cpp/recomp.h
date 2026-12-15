@@ -480,6 +480,7 @@ void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx);
 void n64_os_jam_mesg(uint8_t* rdram, recomp_context* ctx);
 void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx);
 void n64_on_os_restore_int(uint8_t* rdram, recomp_context* ctx);
+void n64_on_os_set_int_mask(uint8_t* rdram, recomp_context* ctx);
 void n64_log_jalr(uint32_t vram, int found);
 // Interprete de respaldo (mips_interp.cpp): codigo cargado en ejecucion sin funcion recompilada
 recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn);

@@ -27,7 +27,7 @@ void n64_os_start_thread(uint8_t*, recomp_context*); void n64_os_set_thread_pri(
 void n64_os_stop_thread(uint8_t*, recomp_context*); void n64_os_destroy_thread(uint8_t*, recomp_context*); void n64_os_yield_thread(uint8_t*, recomp_context*);
 void n64_on_os_create_mesg_queue(uint8_t*, recomp_context*);
 void n64_tlb_write(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t); uint32_t n64_tlb_probe(uint32_t); void n64_tlb_fault(uint8_t*, uint32_t);
-void n64_on_os_get_thread(uint8_t*, recomp_context*); void n64_on_os_disable_int(uint8_t*, recomp_context*); void n64_on_os_restore_int(uint8_t*, recomp_context*);
+void n64_on_os_get_thread(uint8_t*, recomp_context*); void n64_on_os_disable_int(uint8_t*, recomp_context*); void n64_on_os_restore_int(uint8_t*, recomp_context*); void n64_on_os_set_int_mask(uint8_t*, recomp_context*);
 void n64_on_os_set_event_mesg(uint8_t*, recomp_context*); void n64_on_os_vi_set_event(uint8_t*, recomp_context*); void n64_on_send_display_list(uint8_t*, recomp_context*);
 void n64_os_cont_init(uint8_t*, recomp_context*); void n64_os_cont_start_read_data(uint8_t*, recomp_context*); void n64_os_cont_get_read_data(uint8_t*, recomp_context*);
 extern uint8_t* n64_rdram_base;
@@ -132,7 +132,7 @@ const HookName kHooks[] = {
     { "n64_os_set_thread_pri", n64_os_set_thread_pri }, { "n64_os_stop_thread", n64_os_stop_thread },
     { "n64_os_destroy_thread", n64_os_destroy_thread }, { "n64_os_yield_thread", n64_os_yield_thread },
     { "n64_on_os_get_thread", n64_on_os_get_thread }, { "n64_on_os_disable_int", n64_on_os_disable_int },
-    { "n64_on_os_restore_int", n64_on_os_restore_int }, { "n64_on_os_set_event_mesg", n64_on_os_set_event_mesg },
+    { "n64_on_os_restore_int", n64_on_os_restore_int }, { "n64_on_os_set_int_mask", n64_on_os_set_int_mask }, { "n64_on_os_set_event_mesg", n64_on_os_set_event_mesg },
     { "n64_on_os_vi_set_event", n64_on_os_vi_set_event }, { "n64_on_send_display_list", n64_on_send_display_list },
     { "n64_os_cont_init", n64_os_cont_init }, { "n64_os_cont_start_read_data", n64_os_cont_start_read_data },
     { "n64_os_cont_get_read_data", n64_os_cont_get_read_data }, { "n64_on_os_create_mesg_queue", n64_on_os_create_mesg_queue },
