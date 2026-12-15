@@ -873,6 +873,88 @@ namespace
         if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); }
     }
 
+    // Cambio de proceso propio en una sola rutina (WWF Attitude, ECW Hardcore Revolution), cuando esta y su longjmp son destinos
+    // `static_N_XXXXXXXX` (el juego los carga con el resto de su codigo y el recompilador no los traduce). Se leen de la ROM:
+    //  - longjmp: hoja que carga $s0-$s7, $sp y $ra de la estructura que apunta $a0
+    //  - cambio: guarda $ra y $sp en una estructura (`sw $ra, X($rb)`, `sw $sp, Y($rb)`), llama a otras rutinas y termina con
+    //    `j longjmp`. La estructura del proceso que se va no tiene por que ser $a0
+    struct StaticSwitch { std::string longjmpName; uint32_t longjmpAddr = 0; uint32_t raOffset = 0; uint32_t entry = 0; };
+    struct StaticCoro { std::map<std::string, uint32_t> longjmps; std::map<std::string, StaticSwitch> switches; };
+
+    StaticCoro findStaticTaskSwitch(const std::filesystem::path& dir, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom,
+                                    const std::unordered_set<std::string>& defined)
+    {
+        StaticCoro result;
+        std::error_code ec;
+        // Destinos sin traducir: `static_N_XXXXXXXX` o, en los juegos con bloques comprimidos, `func_xxxxxxxx_cN` sin cuerpo
+        const std::regex call(R"(\b(static_(\d+)_([0-9A-F]{8})|func_([0-9a-f]{8})_c(\d+))\(rdram, ctx\);)");
+        std::map<std::string, std::pair<size_t, uint32_t>> names;  // nombre -> (seccion, vram)
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            for (std::sregex_iterator it(code.begin(), code.end(), call), end; it != end; ++it)
+            {
+                const bool isStatic = (*it)[2].matched;
+                if (!isStatic && defined.count((*it)[1].str())) continue;
+                names[(*it)[1].str()] = { std::strtoul((*it)[isStatic ? 2 : 5].str().c_str(), nullptr, 10),
+                                          static_cast<uint32_t>(std::strtoul((*it)[isStatic ? 3 : 4].str().c_str(), nullptr, 16)) };
+            }
+        }
+        auto fetch = [&](size_t section, uint32_t vram, size_t k, uint32_t& insn) {
+            if (section >= sections.size() || vram < sections[section].vram || vram - sections[section].vram >= sections[section].size) return false;
+            const size_t at = static_cast<size_t>(sections[section].rom) + (vram - sections[section].vram) + k * 4;
+            if (at + 4 > rom.size()) return false;
+            insn = (static_cast<uint32_t>(rom[at]) << 24) | (static_cast<uint32_t>(rom[at + 1]) << 16) | (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
+            return true;
+        };
+        for (const auto& item : names)
+        {
+            std::set<uint32_t> loads;
+            int loadedRa = -1;
+            bool leaf = true, ended = false;
+            for (size_t k = 0; k < 64; ++k)
+            {
+                uint32_t insn = 0;
+                if (!fetch(item.second.first, item.second.second, k, insn)) { leaf = false; break; }
+                const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u;
+                if (op == 3 || op == 2) { leaf = false; break; }
+                if (insn == 0x03E00008u) { ended = true; break; }
+                if (op == 0x23 && rs == 4u && (rt == 31u || rt == 29u || (rt >= 16u && rt <= 23u))) {
+                    loads.insert(rt);
+                    if (rt == 31u) loadedRa = static_cast<int16_t>(insn & 0xFFFFu);
+                }
+            }
+            if (leaf && ended && loads.size() == 10 && loadedRa >= 0) result.longjmps[item.first] = static_cast<uint32_t>(loadedRa);
+        }
+        if (result.longjmps.empty()) return result;
+        for (const auto& item : names)
+        {
+            if (result.longjmps.count(item.first)) continue;
+            bool saveRa = false, saveSp = false;
+            uint32_t base = 99, raOffset = 0;
+            std::set<uint32_t> targets;
+            for (size_t k = 0; k < 96; ++k)
+            {
+                uint32_t insn = 0;
+                if (!fetch(item.second.first, item.second.second, k, insn)) break;
+                const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u;
+                if (insn == 0x03E00008u) break;
+                if (op == 2) { targets.insert((item.second.second & 0xF0000000u) | ((insn & 0x3FFFFFFu) << 2)); continue; }
+                if (op == 0x2B && rs != 29u && rs != 31u) {
+                    if (rt == 31u) { saveRa = true; base = rs; raOffset = static_cast<uint32_t>(insn & 0xFFFFu); }
+                    else if (rt == 29u && base == rs) saveSp = true;
+                }
+            }
+            if (targets.empty() || !saveRa || !saveSp) continue;
+            for (const auto& lj : result.longjmps)
+                if (targets.count(names[lj.first].second) && names[lj.first].first == item.second.first && lj.second == raOffset)
+                    result.switches[item.first] = { lj.first, names[lj.first].second, raOffset, item.second.second };
+        }
+        return result;
+    }
+
     // Cambio de tarea propio (Chopper Attack): una rutina guarda $sp en una estructura, lo carga de otra y salta con un
     // registro que no es $ra a la direccion guardada en la pila nueva. `switches` hacen ese salto; `savers` guardan su
     // contexto y llaman a una de ellas
@@ -2299,7 +2381,29 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         std::ofstream stubsOut(recompDir / "missing_stubs.c", std::ios::trunc);
         if (stubsOut.is_open())
         {
-            stubsOut << "#include \"recomp.h\"\n#include \"funcs.h\"\n\n";
+            stubsOut << "#include \"recomp.h\"\n#include \"funcs.h\"\n";
+            const StaticCoro staticCoro = findStaticTaskSwitch(recompOutputDir, romSections, romBytes, definedFuncs);
+            if (!staticCoro.switches.empty())
+            {
+                stubsOut << "#include \"n64_coro.h\"\n";
+                for (const auto& found : staticCoro.switches) logs.push_back("Cambio de proceso del juego: " + found.first + " (longjmp " + found.second.longjmpName + ")");
+            }
+            stubsOut << "\n";
+            // Los cambios de proceso y sus longjmp van por las corrutinas del runtime
+            auto stubText = [&](const std::string& name) {
+                const auto sw = staticCoro.switches.find(name);
+                if (sw != staticCoro.switches.end())
+                {
+                    char text[320];
+                    std::snprintf(text, sizeof(text), "{ n64_task_switch(rdram, ctx, 0x%.8Xu, 0x%.8Xu, %s, %uu); }", sw->second.entry, sw->second.longjmpAddr, sw->second.longjmpName.c_str(), sw->second.raOffset);
+                    return std::string(text);
+                }
+                std::string body = stubBody(name);
+                const auto jump = staticCoro.longjmps.find(name);
+                if (!staticCoro.switches.empty() && jump != staticCoro.longjmps.end() && body.rfind("{ n64_interp_call", 0) == 0)
+                    body = "{ if (n64_longjmp(rdram, ctx, " + name + ", " + std::to_string(jump->second) + "u)) return; n64_longjmp_tail" + body.substr(body.find('('));
+                return body;
+            };
             int stubCount = 0;
 
             std::ifstream hf(recompDir / "funcs.h");
@@ -2325,7 +2429,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                                 continue;
                             }
                         }
-                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << stubBody(fname) << "\n";
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << stubText(fname) << "\n";
                         stubCount++;
                     }
                 }
@@ -2359,7 +2463,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                                 continue;
                             }
                         }
-                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << stubBody(fname) << "\n";
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << stubText(fname) << "\n";
                         stubCount++;
                     }
                 }

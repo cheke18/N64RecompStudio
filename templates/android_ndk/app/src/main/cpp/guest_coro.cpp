@@ -3,6 +3,8 @@
 #include "n64_mmio.h"
 
 extern "C" void n64_run_guest(uint8_t* rdram, recomp_context* ctx, uint32_t vram);  // mips_interp.cpp
+extern "C" void n64_interp_restore(uint8_t* rdram, recomp_context* ctx, uint32_t vram);
+extern "C" int n64_interp_run_to(uint8_t* rdram, recomp_context* ctx, uint32_t vram, uint32_t stopAt, uint32_t raOffset, uint32_t* saved);
 
 #ifdef N64_WINDOWS
 
@@ -43,6 +45,7 @@ thread_local Task t_task{};
 thread_local Pending t_pending{};
 thread_local Start t_start{};
 thread_local bool t_restoring = false;
+thread_local bool t_justRestored = false;  // el longjmp del juego se esta ejecutando para restaurar registros (ver n64_longjmp_tail)
 
 void* currentFiber() {
     if (!IsThreadAFiber()) ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
@@ -69,7 +72,14 @@ void arrive(uint8_t* rdram, recomp_context* ctx, recomp_func_t* self) {
 void CALLBACK fiberMain(void*) {
     const Start start = t_start;
     restoreRegisters(start.rdram, start.ctx, start.self, start.buffer, start.value);
-    n64_run_guest(start.rdram, start.ctx, (uint32_t)start.ctx->r31);
+    // Si la funcion del proceso vuelve, lo hace a donde diga $ra, que el motor deja apuntando a su propio inicio: vuelve a empezar
+    // (WWF Attitude tiene procesos que acaban su trabajo y se relanzan despues de ceder el turno)
+    uint32_t at = (uint32_t)start.ctx->r31;
+    for (;;) {
+        n64_run_guest(start.rdram, start.ctx, at);
+        const uint32_t back = (uint32_t)start.ctx->r31;
+        if (back != at || back < 0x80000400u || back >= 0x80800000u) break;
+    }
     // Un proceso no deberia volver: se aparca esta fibra y sigue la que estuviera esperando
     for (;;) {
         void* other = nullptr;
@@ -152,7 +162,7 @@ extern "C" jmp_buf* n64_setjmp_mark(uint8_t* rdram, recomp_context* ctx, uint32_
 }
 
 extern "C" int n64_longjmp(uint8_t* rdram, recomp_context* ctx, recomp_func_t* self, uint32_t raOffset) {
-    if (t_restoring) { t_restoring = false; return 0; }
+    if (t_restoring) { t_restoring = false; t_justRestored = true; return 0; }
     const uint32_t buffer = (uint32_t)ctx->r4, value = (uint32_t)ctx->r5;
     const uint32_t token = (uint32_t)n64_mem_read32(rdram, (uint64_t)(int32_t)(buffer + raOffset));
     void* here = currentFiber();
@@ -195,10 +205,41 @@ extern "C" int n64_longjmp(uint8_t* rdram, recomp_context* ctx, recomp_func_t* s
     return 1;
 }
 
+// Resto del longjmp del juego cuando esta sin traducir: si es una restauracion de registros, se interpreta hasta su `jr ra`
+extern "C" void n64_longjmp_tail(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
+    if (t_justRestored) { t_justRestored = false; n64_interp_restore(rdram, ctx, vram); }
+    else n64_interp_call(rdram, ctx, vram);
+}
+
+// Cambio de proceso de una sola rutina: la mitad que guarda el contexto se ejecuta en el interprete hasta el salto al longjmp.
+// Aqui el proceso que se va queda marcado como un setjmp (su marco de host es este) y el salto va por n64_longjmp
+extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t longjmpAddr, recomp_func_t* longjmpFn, uint32_t raOffset) {
+    uint32_t cur = 0;
+    const uint32_t returnTo = (uint32_t)ctx->r31;  // un llamador interpretado sigue en $ra al volver
+    if (!n64_interp_run_to(rdram, ctx, entry, longjmpAddr, raOffset, &cur) || !cur) return;  // termino sola: nada que cambiar
+    const uint32_t next = (uint32_t)ctx->r4;
+    jmp_buf* jb = nullptr;
+    {
+        void* fiber = currentFiber();
+        std::lock_guard<std::mutex> lk(g_mutex);
+        Point*& point = g_points[cur];
+        if (!point) { point = new Point(); point->token = kToken | (++g_nextToken & 0xFFFFFu); }
+        point->fiber = fiber;
+        n64_mem_write32(rdram, (uint64_t)(int32_t)(cur + raOffset), point->token);
+        jb = &point->host;
+    }
+    if (setjmp(*jb)) { ctx->r2 = (gpr)(int32_t)cur; ctx->r31 = (gpr)(int32_t)returnTo; return; }  // volvemos: el longjmp del juego deja en v0 la estructura del proceso
+    ctx->r4 = (gpr)(int32_t)next;
+    ctx->r5 = 0;
+    n64_longjmp(rdram, ctx, longjmpFn, raOffset);
+}
+
 #else
 
+extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t, recomp_func_t*, uint32_t) { n64_run_guest(rdram, ctx, entry); }
 extern "C" jmp_buf* n64_setjmp_mark(uint8_t*, recomp_context*, uint32_t) { return nullptr; }
 extern "C" int n64_longjmp(uint8_t*, recomp_context*, recomp_func_t*, uint32_t) { return 0; }
+extern "C" void n64_longjmp_tail(uint8_t* rdram, recomp_context* ctx, uint32_t vram) { n64_interp_call(rdram, ctx, vram); }
 extern "C" void n64_switch_enter(recomp_context*) {}
 extern "C" void n64_switch_save(recomp_context*) {}
 extern "C" void n64_switch_load(recomp_context*) {}

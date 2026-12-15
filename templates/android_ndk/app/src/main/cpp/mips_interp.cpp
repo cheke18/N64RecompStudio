@@ -179,6 +179,9 @@ enum class Flow { Next, Jump, Call, Branch, Skip, Syscall, Eret, Bad };
 
 class Cpu {
 public:
+    uint32_t stopAt = 0, watchRa = 0, savedBase = 0;  // ver n64_interp_run_to
+    bool stopped = false;
+    bool stopAtReturn = false;  // longjmp del juego dentro de una restauracion: se detiene en su `jr ra` dejando $ra cargado
     Cpu(uint8_t* rdramIn, recomp_context* ctxIn) : rdram(rdramIn), ctx(ctxIn), r(&ctxIn->r0), f(&ctxIn->f0) {}
 
     void run(uint32_t entry) {
@@ -213,6 +216,8 @@ public:
                     continue;
                 }
                 if (target == kReturn) break;
+                if (stopAt && target == stopAt) { stopped = true; break; }  // cambio de proceso: se detiene antes del longjmp
+                if (stopAtReturn && flow == Flow::Jump && (insn >> 26) == 0 && ((insn >> 21) & 31u) == 31u) { stopped = true; keepRa = true; break; }
                 // Entrada a mitad de funcion (salto indirecto desde codigo recompilado): el `ra` que guardo su
                 // principio es el del host, no una direccion a la que seguir. Al deshacerse la pila, se retorna
                 const bool isReturn = flow == Flow::Jump && (insn >> 26) == 0 && ((insn >> 21) & 31u) == 31u;
@@ -257,7 +262,7 @@ public:
         }
         g_executed.fetch_add(executed, std::memory_order_relaxed);
         --t_depth;
-        r[31] = savedRa;
+        if (!keepRa) r[31] = savedRa;
     }
 
 private:
@@ -268,6 +273,7 @@ private:
     bool inException = false;
     uint32_t epc = 0, exceptionStatus = 0;
     uint32_t jumpedFrom = 0;  // ultimo salto, para el diagnostico
+    bool keepRa = false;
 
     void fail(uint32_t pc, uint32_t insn, const char* what) {
         if (logOnce(pc))
@@ -412,7 +418,10 @@ private:
         case 40: n64_mem_write8(rdram, addr, (uint8_t)r[rt]); break;
         case 41: n64_mem_write16(rdram, addr, (uint16_t)r[rt]); break;
         case 42: storePartial(addr, r[rt], 4, true); break;
-        case 43: n64_mem_write32(rdram, addr, (uint32_t)r[rt]); break;
+        case 43:
+            n64_mem_write32(rdram, addr, (uint32_t)r[rt]);
+            if (watchRa && rt == 31u && (uint32_t)(int32_t)(int16_t)(insn & 0xFFFFu) == watchRa) savedBase = (uint32_t)r[rs];
+            break;
         case 44: storePartial(addr, r[rt], 8, true); break;
         case 45: storePartial(addr, r[rt], 8, false); break;
         case 46: storePartial(addr, r[rt], 4, false); break;
@@ -616,6 +625,28 @@ extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vr
     n64_trace_func(vram);
     if (applyLibultraHook(rdram, ctx, vram) == 2) return;
     Cpu(rdram, ctx).run(vram);
+}
+
+// Cambio de proceso propio del juego (guest_coro.cpp): ejecuta `vram` hasta que salte a `stopAt` (su longjmp) sin hacer el salto.
+// `saved` es la estructura del proceso que se va (la base del `sw $ra, raOffset(base)` que ejecuto). 0 si la rutina termino sola
+extern "C" int n64_interp_run_to(uint8_t* rdram, recomp_context* ctx, uint32_t vram, uint32_t stopAt, uint32_t raOffset, uint32_t* saved) {
+    vram = virtualCode(vram);
+    if (logOnce(vram)) INTERP_LOGI("Interprete: codigo sin recompilar en 0x%08X", vram);
+    n64_trace_func(vram);
+    Cpu cpu(rdram, ctx);
+    cpu.stopAt = stopAt; cpu.watchRa = raOffset;
+    cpu.run(vram);
+    *saved = cpu.savedBase;
+    return cpu.stopped ? 1 : 0;
+}
+
+// Restaura el contexto con la rutina longjmp del propio juego (interpretada): corre hasta su `jr ra` sin seguirlo, para que la
+// fibra arranque despues en la funcion a la que apunta $ra
+extern "C" void n64_interp_restore(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
+    vram = virtualCode(vram);
+    Cpu cpu(rdram, ctx);
+    cpu.stopAtReturn = true;
+    cpu.run(vram);
 }
 
 // Arranque de una corrutina del juego (guest_coro.cpp): la funcion recompilada o, si no la hay, el interprete
