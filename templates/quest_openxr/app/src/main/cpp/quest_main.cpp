@@ -418,6 +418,8 @@ struct GyroState {
     float smoothX = 0, smoothY = 0, pointerX = 0, pointerY = 0, dt = 1.f / 72.f;
 } g_gyro;
 
+constexpr float kGyroScale = 1.5f;  // rad/s del mando -> unidades del DualSense (0,5 era demasiado flojo en el visor)
+
 void gyroUpdate(const Aim& aim, XrTime time, bool held, float& sx, float& sy, uint16_t& buttons, bool apply) {
     const MenuSettings& cfg = menu_settings();
     if (menu_consume_gyro_recalibrate()) { g_gyro.pointerX = g_gyro.pointerY = 0.f; g_gyro.smoothX = g_gyro.smoothY = 0.f; }
@@ -434,11 +436,11 @@ void gyroUpdate(const Aim& aim, XrTime time, bool held, float& sx, float& sy, ui
     }
     g_gyro.havePrev = aim.valid; g_gyro.prev = aim.orientation; g_gyro.prevTime = time;
 
-    // Mismos ejes que el DualSense: guinada a la derecha -> +X, cabeceo hacia arriba -> +Y (en rad/s del mando, 0,5 = escala de escritorio)
+    // Mismos ejes que el DualSense: guinada a la derecha -> +X, cabeceo hacia arriba -> +Y (rad/s del mando por kGyroScale)
     const int hMode = cfg.gyroHorizMode;
-    const float yawVal = -omegaY * 0.5f, rollVal = -omegaZ * 0.5f;
+    const float yawVal = -omegaY * kGyroScale, rollVal = -omegaZ * kGyroScale;
     float rawX = hMode == 1 ? rollVal : hMode == 2 ? yawVal + rollVal * 0.45f : yawVal;
-    float rawY = omegaX * 0.5f * (cfg.gyroInvertY ? -1.f : 1.f);
+    float rawY = omegaX * kGyroScale * (cfg.gyroInvertY ? -1.f : 1.f);
     menu_set_gyro_telemetry(rawX, rawY, 0.f, 0.f);
 
     // Activacion: modo de la pestana Giroscopio; el boton, el de la pagina VR (Desactivado la apaga)
@@ -450,6 +452,8 @@ void gyroUpdate(const Aim& aim, XrTime time, bool held, float& sx, float& sy, ui
     if (!active) { g_gyro.smoothX = g_gyro.smoothY = g_gyro.pointerX = g_gyro.pointerY = 0.f; g_gyro.wasActive = false; return; }
     if (!g_gyro.wasActive) g_gyro.pointerX = g_gyro.pointerY = 0.f;
     g_gyro.wasActive = true;
+    static int s_logCount = 0;
+    if (++s_logCount % 144 == 0) QLOGI("giroscopio activo: giro %.2f %.2f rad/s (mando %.2f %.2f %.2f)", rawX, rawY, omegaX, omegaY, omegaZ);
 
     const float sens = (cfg.gyroSensitivity / 100.f) * 1.15f * (cfg.aimSensitivity / 50.f);
     if (std::fabs(rawX) < 0.018f) rawX = 0.f;
