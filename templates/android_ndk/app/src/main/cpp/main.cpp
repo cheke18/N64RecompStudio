@@ -238,7 +238,9 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
     tctx.r4 = (int32_t)arg;
     // Como libultra (context.sp = sp - 16): la funcion de entrada guarda su argumento por encima de su marco, y sin
     // ese hueco pisaba lo que hubiera tras la pila (Cruis'n World: el tipo de los avisos de retrazo de su planificador)
-    tctx.r29 = (sp >= 0x80000410u && sp < 0x80800000u) ? (int64_t)(int32_t)(sp - 16u) : 0xFFFFFFFF807EF000ULL;
+    // La pila puede estar en memoria que la TLB mapea bajo 0x80000000 (Indiana Jones: 0x40050000): se conserva la direccion virtual
+    const bool tlbStack = sp >= 0x00000410u && sp < 0x80000000u && g_n64TlbUsed != 0 && n64_tlb_lookup(sp - 16u) < 0x00800000u;
+    tctx.r29 = ((sp >= 0x80000410u && sp < 0x80800000u) || tlbStack) ? (int64_t)(int32_t)(sp - 16u) : 0xFFFFFFFF807EF000ULL;
     tctx.f_odd = &tctx.f0.u32h;  // FR=0: $f(n) impar = mitad alta de $f(n-1)
     tctx.status_reg = 0x0000FF01u;  // SR de un hilo de libultra: interrupciones habilitadas (algunos juegos lo comprueban)
 
@@ -269,6 +271,13 @@ static bool isCodeAddress(uint32_t a) {
 }
 
 static std::mutex g_mqMutex;  // colas de mensajes y planificador
+
+// Colas e hilos del juego en memoria que la TLB mapea bajo 0x80000000 (Indiana Jones: pila e hilos en 0x40050000): se trabaja
+// con la direccion de KSEG0 equivalente para las comprobaciones de rango
+static inline uint32_t tlbRam(uint32_t a) {
+    if (a < 0x80000000u && g_n64TlbUsed != 0) { const uint32_t m = n64_tlb_lookup(a); if (m < 0x00800000u) return 0x80000000u | m; }
+    return a;
+}
 
 extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t id, uint32_t entry, uint32_t arg, uint32_t sp) {
     (void)rdram;
@@ -824,12 +833,12 @@ static void pifRunCommands() {
 }
 
 extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
-    uint32_t mb      = (uint32_t)ctx->r4;
+    uint32_t mb      = tlbRam((uint32_t)ctx->r4);
     int32_t  dir     = (int32_t)ctx->r6;
     uint32_t devAddr = (uint32_t)ctx->r7;
-    uint32_t vAddr   = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10u));
+    uint32_t vAddr   = tlbRam((uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10u)));
     uint32_t nbytes  = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x14u));
-    uint32_t mq      = (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x18u));
+    uint32_t mq      = tlbRam((uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x18u)));
 
     const uint32_t device = devAddr & 0x1FFFFFFFu;
     if (isSramAddress(device) && nbytes > 0 && nbytes <= 0x20000u && vAddr >= 0x80000000u && vAddr < 0x80800000u) {
@@ -866,7 +875,7 @@ static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg, bool fro
     int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
     int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
     int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
-    uint32_t msgArr    = (uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u));
+    uint32_t msgArr    = tlbRam((uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u)));
 
     if (msgCount <= 0) msgCount = 1;
     if (validCount >= msgCount) return -1;
@@ -884,7 +893,7 @@ static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg, bool fro
 }
 
 static void sendMesg(uint8_t* rdram, recomp_context* ctx, bool front) {
-    uint32_t mq = (uint32_t)ctx->r4;
+    uint32_t mq = tlbRam((uint32_t)ctx->r4);
     uint32_t msg = (uint32_t)ctx->r5;
     if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
     // Envio bloqueante (OS_MESG_BLOCK) a una cola llena: el hilo espera hueco, como en la consola
@@ -959,11 +968,11 @@ extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) { 
         // Eventos que este runtime no genera (RDB 18/19...): su cola no debe recibir mensajes inventados, o el hilo que la
         // atiende (rmon de Harvest Moon, pri 149, lee un puerto de depuracion sin fin) se pone a girar y deja sin CPU al juego
         std::lock_guard<std::mutex> lk(g_mqMutex);
-        g_silentQueues.insert((uint32_t)ctx->r5);
+        g_silentQueues.insert(tlbRam((uint32_t)ctx->r5));
         return;
     }
     std::lock_guard<std::mutex> lk(g_mqMutex);
-    g_osEvents[event] = { (uint32_t)ctx->r5, (uint32_t)ctx->r6 };
+    g_osEvents[event] = { tlbRam((uint32_t)ctx->r5), (uint32_t)ctx->r6 };
     { static int s_logs = 0; if (s_logs < 24) { ++s_logs; LOGI("osSetEventMesg evento=%u cola=0x%08X", event, (uint32_t)ctx->r5); } }
     updateNativeEventsLocked();
 }
@@ -971,7 +980,7 @@ extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) { 
 extern "C" void n64_on_os_vi_set_event(uint8_t* rdram, recomp_context* ctx) {  // (cola, mensaje, cada cuantos VBlank)
     (void)rdram;
     std::lock_guard<std::mutex> lk(g_mqMutex);
-    g_viEvent = { (uint32_t)ctx->r4, (uint32_t)ctx->r5 };
+    g_viEvent = { tlbRam((uint32_t)ctx->r4), (uint32_t)ctx->r5 };
     g_viRetrace = std::max(1u, (uint32_t)ctx->r6 & 0xFFFFu);
     updateNativeEventsLocked();
 }
@@ -989,7 +998,7 @@ static void yieldToHigherPriority(uint8_t* rdram, std::unique_lock<std::mutex>& 
 static std::map<uint32_t, uint32_t> g_queueEpoch;  // protegido por g_mqMutex
 extern "C" void n64_on_os_create_mesg_queue(uint8_t* rdram, recomp_context* ctx) {  // (cola, mensajes, cuantos)
     (void)rdram;
-    const uint32_t mq = (uint32_t)ctx->r4;
+    const uint32_t mq = tlbRam((uint32_t)ctx->r4);
     std::lock_guard<std::mutex> lk(g_mqMutex);
     if (!gsched::active() || !g_waitingQueues.count(mq)) return;
     ++g_queueEpoch[mq];
@@ -997,8 +1006,8 @@ extern "C" void n64_on_os_create_mesg_queue(uint8_t* rdram, recomp_context* ctx)
 }
 
 extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
-    uint32_t mq = (uint32_t)ctx->r4;
-    uint32_t msgOutPtr = (uint32_t)ctx->r5;
+    uint32_t mq = tlbRam((uint32_t)ctx->r4);
+    uint32_t msgOutPtr = tlbRam((uint32_t)ctx->r5);
     int32_t flag = (int32_t)ctx->r6;
     if (mq < 0x80000400u || mq >= 0x80800000u) { ctx->r2 = -1; return; }
 
@@ -1038,7 +1047,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
         int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
         int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
-        uint32_t msgArr    = (uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u));
+        uint32_t msgArr    = tlbRam((uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u)));
         if (msgCount <= 0) msgCount = 1;
 
         const bool scheduled = gsched::isGuest();
@@ -1307,7 +1316,7 @@ extern "C" void n64_on_os_start_thread(uint8_t* rdram, uint32_t tAddr) {
 
 // ---- Hilos de libultra con planificador (ganchos que sustituyen a la funcion original) --------
 extern "C" void n64_os_start_thread(uint8_t* rdram, recomp_context* ctx) {  // (OSThread*)
-    const uint32_t thread = (uint32_t)ctx->r4;
+    const uint32_t thread = tlbRam((uint32_t)ctx->r4);
     if (thread < 0x80000400u || thread >= 0x807FFFE0u || !gsched::active()) return;
     const uint32_t key = thread & 0x007FFFFFu;
     OsThreadInfo info{};
@@ -1328,7 +1337,7 @@ extern "C" void n64_os_start_thread(uint8_t* rdram, recomp_context* ctx) {  // (
 }
 
 extern "C" void n64_os_set_thread_pri(uint8_t* rdram, recomp_context* ctx) {  // (OSThread* o NULL, prioridad)
-    uint32_t thread = (uint32_t)ctx->r4;
+    uint32_t thread = tlbRam((uint32_t)ctx->r4);
     std::unique_lock<std::mutex> lk(g_mqMutex);
     if (!thread && gsched::currentKey()) thread = 0x80000000u | gsched::currentKey();
     if (thread < 0x80000400u || thread >= 0x807FFFE0u) return;
@@ -1339,7 +1348,7 @@ extern "C" void n64_os_set_thread_pri(uint8_t* rdram, recomp_context* ctx) {  //
 }
 
 extern "C" void n64_os_stop_thread(uint8_t* rdram, recomp_context* ctx) {  // (OSThread* o NULL)
-    uint32_t thread = (uint32_t)ctx->r4;
+    uint32_t thread = tlbRam((uint32_t)ctx->r4);
     if (!thread && gsched::currentKey()) thread = 0x80000000u | gsched::currentKey();
     if (thread < 0x80000400u || thread >= 0x807FFFE0u || !gsched::active()) return;
     std::unique_lock<std::mutex> lk(g_mqMutex);
@@ -1349,7 +1358,7 @@ extern "C" void n64_os_stop_thread(uint8_t* rdram, recomp_context* ctx) {  // (O
 }
 
 extern "C" void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx) {  // (OSThread* o NULL)
-    uint32_t thread = (uint32_t)ctx->r4;
+    uint32_t thread = tlbRam((uint32_t)ctx->r4);
     if (!thread && gsched::currentKey()) thread = 0x80000000u | gsched::currentKey();
     if (thread < 0x80000400u || thread >= 0x807FFFE0u || !gsched::active()) return;
     const uint32_t key = thread & 0x007FFFFFu;

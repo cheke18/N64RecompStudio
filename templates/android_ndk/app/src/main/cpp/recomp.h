@@ -485,6 +485,7 @@ void n64_log_jalr(uint32_t vram, int found);
 // Interprete de respaldo (mips_interp.cpp): codigo cargado en ejecucion sin funcion recompilada
 recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn);
 void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram);
+void n64_interp_call_if_changed(uint8_t* rdram, recomp_context* ctx, uint32_t vram, uint32_t romWord);
 static inline recomp_func_t* n64_lookup_safe(int32_t vram) {
     return n64_resolve_lookup((uint32_t)vram, get_function(vram));
 }

@@ -478,6 +478,35 @@ namespace
         return nullptr;  // p. ej. osMapTLBRdb: solo depuracion
     }
 
+    // Rutina propia del juego que escribe una entrada de la TLB (mtc0 PageMask y EntryHi + tlbwi/tlbwr), sin ser ninguna de las
+    // de libultra que sustituye el runtime (Indiana Jones, Battle for Naboo: mapean su codigo en 0x40000000 en el arranque).
+    // Se interpreta: el interprete ya emula tlbwi con los registros de CP0
+    bool writesTlbEntry(const std::string& fname, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom)
+    {
+        if (fname.size() < 13) return false;
+        const bool inBlock = fname.rfind("func_", 0) == 0 && fname.size() > 13;
+        const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + (inBlock ? 5 : fname.size() - 8), nullptr, 16));
+        size_t start = 0;
+        for (const RomSection& s : sections)
+            if (vram >= s.vram && vram - s.vram < s.size) { start = static_cast<size_t>(s.rom) + (vram - s.vram); break; }
+        if (start == 0) return false;
+        bool entryHi = false, pageMask = false, write = false;
+        for (size_t off = start; off + 4 <= rom.size() && off < start + 64 * 4; off += 4)
+        {
+            const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
+                                  (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
+            if (insn == 0x42000002u || insn == 0x42000006u) write = true;
+            else if ((insn & 0xFFE007FFu) == 0x40800000u)
+            {
+                const uint32_t reg = (insn >> 11) & 0x1Fu;
+                entryHi = entryHi || reg == 10;
+                pageMask = pageMask || reg == 5;
+            }
+            if (insn == 0x03E00008u) break;
+        }
+        return write && entryHi && pageMask;
+    }
+
     // Huella de cada funcion para distinguir overlays: FNV-1a de sus instrucciones (de 64 repartidas si es mayor)
     // `first` y `second`: sus dos primeras instrucciones; `hardware`: toca el coprocesador del sistema o la cache
     struct FunctionSignature { uint32_t words = 0, hash = 0, first = 0, second = 0; bool hardware = false; };
@@ -2336,6 +2365,14 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 ++cover.runtime;
                 return std::string("{ ") + hook + "(rdram, ctx); }";
             }
+            if (fname.rfind("func_", 0) == 0 && writesTlbEntry(fname, romSections, romBytes))
+            {
+                char call[64];
+                std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8su); }", fname.c_str() + 5);
+                logs.push_back("Mapa de TLB propio del juego: " + fname);
+                ++cover.interpreted;
+                return call;
+            }
             // Codigo que el recompilador no supo traducir: se interpreta, salvo las rutinas de hardware (coprocesador
             // del sistema o cache), que en este runtime no tienen nada que hacer
             if (signature != stubSignatures.end() && !signature->second.hardware && signature->second.first != 0 &&
@@ -2369,6 +2406,17 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                         char call[64];
                         std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8Xu); }", vram);
                         ++cover.interpreted;
+                        return call;
+                    }
+                    // Parece de hardware, pero el juego puede haber descomprimido codigo encima (Extreme-G): se decide al llamarla
+                    const size_t at = static_cast<size_t>(romSections[index].rom) + (vram - romSections[index].vram);
+                    if (at + 4 <= romBytes.size())
+                    {
+                        const uint32_t romWord = (static_cast<uint32_t>(romBytes[at]) << 24) | (static_cast<uint32_t>(romBytes[at + 1]) << 16) |
+                                                 (static_cast<uint32_t>(romBytes[at + 2]) << 8) | static_cast<uint32_t>(romBytes[at + 3]);
+                        char call[96];
+                        std::snprintf(call, sizeof(call), "{ n64_interp_call_if_changed(rdram, ctx, 0x%.8Xu, 0x%.8Xu); }", vram, romWord);
+                        ++cover.hardware;
                         return call;
                     }
                     hardware = kind == 2;

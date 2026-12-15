@@ -118,7 +118,10 @@ bool looksLikeCode(const uint8_t* rdram, uint32_t vram) {
     if (!mapped && vram < 0x80000400u && !(vram >= 0x70000400u && vram < 0x7F800000u) && !(n64_vram_shift && vram >= 0x400u && vram < 0x00800000u)) return false;
     if (vram >= 0x80800000u) return false;
     uint32_t insn = 0;
-    if (!fetch(rdram, vram, insn) || insn == 0u) return false;
+    if (!fetch(rdram, vram, insn)) return false;
+    // Unos `nop` delante de la primera instruccion (la entrada de Madden NFL 2002 apunta dos palabras antes del codigo)
+    for (uint32_t skipped = 0; insn == 0u; ++skipped)
+        if (skipped >= 3u || !fetch(rdram, vram + 4u * (skipped + 1u), insn)) return false;
     const uint32_t op = insn >> 26;
     return op != 18 && op != 19 && op != 28 && op != 29 && op != 30 && op != 31 && op != 50 && op != 54 && op != 58 && op != 62;
 }
@@ -617,6 +620,14 @@ void runPending(uint8_t* rdram, recomp_context* ctx) { n64_interp_call(rdram, ct
 // virtual 0x002xxxxx, que la TLB lleva a RAM. El interprete lo lee por la direccion virtual
 static inline uint32_t virtualCode(uint32_t v) {
     return (n64_vram_shift && v >= 0x80000000u + n64_vram_shift && v < 0x80800000u) ? (v & 0x7FFFFFFFu) : v;
+}
+
+// Rutina que en el cartucho parece de hardware (o no es reconocible) pero que el juego puede haber descomprimido o cargado
+// encima (Extreme-G: el arranque descomprime el programa sobre su propia zona): si lo que hay ahora en memoria ya no es
+// lo del cartucho, es codigo del juego y se interpreta; si no, es la rutina de hardware sin efecto aqui
+extern "C" void n64_interp_call_if_changed(uint8_t* rdram, recomp_context* ctx, uint32_t vram, uint32_t romWord) {
+    if (n64_mem_read32(rdram, (uint64_t)vram) != (int32_t)romWord && n64_mem_read32(rdram, (uint64_t)vram) != 0) { n64_interp_call(rdram, ctx, vram); return; }
+    ctx->r2 = 0;
 }
 
 extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
