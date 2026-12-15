@@ -752,3 +752,10 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - NJFE: 0 draws -> ~1000; NMLE: 0 -> ~1400. Los dos usan el microcodigo grafico propio de Rare (el de Diddy Kong Racing), que el dibujante lee como Fast3D: faltan las 3D (pendiente).
 - El juego reescribe en RDRAM 56 `jal` hacia los modulos (los cubre la funcion anterior) y 4 `li` que solo guardan quien pide memoria.
 - Regresion de los 4 base sin retrocesos.
+
+## 2026-12-14 (34) — Diddy Kong Racing, Jet Force Gemini y Mickey's Speedway USA en 3D
+- Microcodigo grafico de Rare (F3DDKR / F3DJFG) en rcp_hle.cpp. No trae nombre: se reconoce por la CRC32 de sus primeros 4 KB (0x6E6FC893 / 0x8D91244F = DKR, 0xBDE9D1FB = JFG y Mickey). Matrices por ranura (G_DMA_MTX), vertices de 10 bytes, triangulos de 16 bytes con sus propias coordenadas de textura, listas por longitud (G_DMA_DL) y carteles. Sin hacer: G_DMA_TEX_OFFSET (alguna textura animada puede quedar quieta).
+- DKR no respondia al mando: osContGetReadData no se reconocia porque lee __osMaxControllers con desplazamiento negativo (`lbu $t7, -0x2CAF`) y la firma pedia `0x`. Con start_read_data sustituido y get_read_data no, no llegaba ningun boton.
+- DKR no dibujaba los personajes (ni su pila de matrices tenia punteros): la funcion que la inicializa (0x800660E0, un static_) se sustituia por un cuerpo vacio. classifyStatic la daba por rutina de hardware porque lee PI_STATUS y el cartucho por 0xB0000000 (comprobacion antipiracy). Ahora esa lectura cuenta como emulada y va al interprete. Tambien: lwc1/swc1/ldc1/sdc1 con $f26/$f27 ya no cuentan como $k0/$k1. La regla vale para cualquier juego: puede arreglar otros.
+- Herramienta: build/tmp/trabajo/fotos_pm.ps1 manda las teclas con PostMessage a la ventana del juego; funciona aunque el usuario tenga el foco en otra cosa.
+- Regresion: 4 base + los 3 de Rare bien (NFXE 27,6 FPS con audio cortado solo mientras se recompilaba el estudio a la vez; a solas 30 FPS y 0 silencio). arm64 de rcp_hle.cpp sin errores.

@@ -923,6 +923,8 @@ namespace
             if (op == 16u || (op == 47u && rt != 13u)) return true;                       // COP0, cache (0x0D no cuenta)
             if (op == 15u && ((high >= 0xA300u && high <= 0xA8FFu) || (high >= 0xBF00u && high <= 0xBFFFu))) return true;  // MMIO
             if (op == 2u || op == 3u || op == 17u) return false;
+            // En las cargas y guardados del FPU, rt es un registro de coma flotante: $f26 no es $k0
+            if (op == 49u || op == 53u || op == 57u || op == 61u) return rs == 26u || rs == 27u;
             return rs == 26u || rs == 27u || rt == 26u || rt == 27u || (op == 0u && (rd == 26u || rd == 27u));  // $k0, $k1
         };
         // Una rutina que solo toca los registros del VI (emulados) y llama a otras no es de bajo nivel: __osViInit deja
@@ -945,7 +947,8 @@ namespace
             const uint32_t insn = word(start + i * 4ull), op = insn >> 26, rs = (insn >> 21) & 31u;
             note(insn);
             calls = calls || op == 3u;
-            romBase = romBase || (op == 35u && (insn & 0xFFFFu) == 0x0308u);  // lw ?, osRomBase
+            romBase = romBase || (op == 35u && (insn & 0xFFFFu) == 0x0308u) ||  // lw ?, osRomBase
+                      (op == 15u && (insn & 0xFFFFu) == 0xB000u);  // o el cartucho directamente (Diddy Kong Racing)
             const bool branch = op == 1u || (op >= 4u && op <= 7u) || (op >= 20u && op <= 23u) || (op == 17u && rs == 8u);
             const int32_t offset = static_cast<int16_t>(insn & 0xFFFFu);
             if (branch && offset > 0) farthest = (std::max)(farthest, i + 1u + static_cast<uint32_t>(offset));
@@ -1902,7 +1905,7 @@ copiedCount++;
                         static const std::vector<ContHook> contHooks = {
                             { "n64_os_cont_init", { "addiu       $sp, $sp, -0x80", "0xA120", "sw          $a2, 0x88($sp)" } },
                             { "n64_os_cont_start_read_data", { "addiu       $sp, $sp, -0x20", "slti        $at, $t1, 0x10", "addiu       $t7, $zero, 0xFF", "addiu       $t2, $zero, 0x1\n" } },
-                            { "n64_os_cont_get_read_data", { "lwl         $at, 0x0($t9)", "andi        $t3, $t2, 0xC0", "addiu       $a0, $a0, 0x6\n", "lbu         $t7, 0x" } },
+                            { "n64_os_cont_get_read_data", { "lwl         $at, 0x0($t9)", "andi        $t3, $t2, 0xC0", "addiu       $a0, $a0, 0x6\n", "lbu         $t7, " } },  // el desplazamiento puede ser negativo (Diddy Kong Racing)
                         };
                         for (const ContHook& ch : contHooks)
                         {

@@ -345,6 +345,96 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
     }
 }
 
+// ---- Microcodigo grafico de Rare (Diddy Kong Racing, Jet Force Gemini, Mickey's Speedway USA) ----------------------
+// Parte de Fast3D, pero el juego calcula las matrices enteras y las elige por ranura, los vertices son de 10 bytes sin
+// coordenadas de textura y cada triangulo trae las suyas
+static int g_dkr = 0;                        // 0 = otro microcodigo, 1 = Diddy Kong Racing, 2 = la variante de Jet Force Gemini
+static uint32_t g_dkrMtxBase = 0, g_dkrVtxBase = 0, g_dkrNext = 0;
+static bool g_dkrBillboard = false;
+static float g_dkrAnchor[4] = {};            // vertice 0 antes del encuadre: los carteles se colocan sobre el
+
+// El microcodigo no lleva su nombre en los datos: se reconoce por la suma de control de sus primeros 4 KB
+static int dkrMicrocode(const uint8_t* rdram, uint32_t text) {
+    text &= 0x007FFFF8u;
+    if (text == 0 || text + 4096u > 0x00800000u) return 0;
+    static uint32_t s_at[4] = {}, s_head[4][2] = {}; static int s_kind[4] = {}, s_next = 0;
+    uint32_t head[2]; std::memcpy(head, rdram + text, 8);
+    for (int i = 0; i < 4; ++i) if (s_at[i] == text && s_head[i][0] == head[0] && s_head[i][1] == head[1]) return s_kind[i];
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < 4096u; ++i) { crc ^= rdram[text + i]; for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u))); }
+    crc = ~crc;
+    const int kind = (crc == 0x6E6FC893u || crc == 0x8D91244Fu) ? 1 : (crc == 0xBDE9D1FBu ? 2 : 0);
+    const int slot = s_next++ & 3;
+    s_at[slot] = text; s_head[slot][0] = head[0]; s_head[slot][1] = head[1]; s_kind[slot] = kind;
+    if (kind) { static int s_logs = 0; if (s_logs < 1) { ++s_logs; RCP_LOGI("RCP microcodigo: Rare (%s)", kind == 1 ? "Diddy Kong Racing" : "Jet Force Gemini"); } }
+    return kind;
+}
+
+// G_DMA_MTX: matriz completa (modelo, vista y proyeccion) a una ranura; con `multiplica`, sobre la de la ranura 0
+static void dkrMatrix(const uint8_t* r, uint32_t w0, uint32_t w1) {
+    if ((w0 & 0xFFFFu) != 64u) return;
+    uint32_t slot = (w0 >> 16) & 0xFu; bool multiply = false;
+    if (slot == 0) slot = (w0 >> 22) & 3u; else multiply = (w0 & 0x00800000u) != 0;
+    const uint32_t at = (g_dkrMtxBase + resolveAddr(w1)) & 0x007FFFFFu;
+    if (at == 0 || at + 64u > 0x00800000u) return;
+    float m[16]; loadN64Matrix(r, at, m);
+    g_stats.mtx++;
+    if (multiply) mulMat4(g_mvStack[slot], g_mvStack[0], m); else std::memcpy(g_mvStack[slot], m, 64);
+    setIdentity(g_projMtx); g_mvTop = (int)slot; updateMvp();
+}
+
+static void dkrVertices(const uint8_t* r, uint32_t w0, uint32_t w1) {
+    const uint32_t n = ((w0 >> 19) & 31u) + (g_dkr == 1 ? 1u : 0u), field = (w0 >> 9) & 31u;
+    if (!(w0 & 0x00010000u)) g_dkrNext = 0;  // sin el indicador de anadir se empieza de nuevo
+    else if (g_dkrBillboard) g_dkrNext = 1;  // el 0 es el punto de apoyo de los carteles
+    const uint32_t first = g_dkrNext + field, va = (g_dkrVtxBase + resolveAddr(w1)) & 0x007FFFFFu;
+    g_dkrNext += n;
+    if (n == 0 || first + n > 64u || va == 0 || va + n * 10u > 0x00800000u) return;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t vp = va + i * 10u;
+        const float vx = (float)rdBE16S(r, vp), vy = (float)rdBE16S(r, vp + 2), vz = (float)rdBE16S(r, vp + 4);
+        float cx = g_mvp[0]*vx + g_mvp[4]*vy + g_mvp[8]*vz + g_mvp[12];
+        float cy = g_mvp[1]*vx + g_mvp[5]*vy + g_mvp[9]*vz + g_mvp[13];
+        float cz = g_mvp[2]*vx + g_mvp[6]*vy + g_mvp[10]*vz + g_mvp[14];
+        float cw = g_mvp[3]*vx + g_mvp[7]*vy + g_mvp[11]*vz + g_mvp[15];
+        if (g_dkrBillboard && first + i != 0) { cx += g_dkrAnchor[0]; cy += g_dkrAnchor[1]; cz += g_dkrAnchor[2]; cw += g_dkrAnchor[3]; }
+        if (first + i == 0) { g_dkrAnchor[0] = cx; g_dkrAnchor[1] = cy; g_dkrAnchor[2] = cz; g_dkrAnchor[3] = cw; }
+        float alpha = rdByte(r, vp + 9) / 255.f;
+        if (g_geomMode & GEO_FOG) {
+            const float depth = cw > 0.0001f ? std::max(-1.f, std::min(1.f, cz / cw)) : -1.f;
+            alpha = std::max(0.f, std::min(255.f, depth * g_fogMul + g_fogOffset)) / 255.f;
+        }
+        cx = cx * g_viewport.sx + cw * g_viewport.tx; cy = cy * g_viewport.sy + cw * g_viewport.ty;
+        g_vtxBuf[first + i] = { cx, cy, cz, cw, rdByte(r, vp + 6) / 255.f, rdByte(r, vp + 7) / 255.f, rdByte(r, vp + 8) / 255.f, alpha, 0.f, 0.f, 0.f, 0.f };
+        g_stats.vtx++;
+    }
+}
+
+static void pushTri(FrameBuild& f, int i0, int i1, int i2);
+
+// G_DMA_TRI: hasta 16 triangulos de 16 bytes {indicadores, v0, v1, v2, s0, t0, s1, t1, s2, t2}; 0x40 = dos caras
+static void dkrTriangles(FrameBuild& f, const uint8_t* r, uint32_t w0, uint32_t w1) {
+    const uint32_t n = ((w0 >> 20) & 0xFu) + 1u, at = resolveAddr(w1);
+    const bool textured = ((w0 >> 16) & 0xFu) != 0;
+    g_dkrNext = 0;
+    if (at == 0 || at + n * 16u > 0x00800000u) return;
+    if (textured != g_texOn) { g_texOn = textured; g_texDirty = true; }
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t tri = at + k * 16u;
+        const uint32_t index[3] = { rdByte(r, tri + 1), rdByte(r, tri + 2), rdByte(r, tri + 3) };
+        if (index[0] >= 64u || index[1] >= 64u || index[2] >= 64u) continue;
+        g_geomMode &= ~0x3000u;
+        if (!(rdByte(r, tri) & 0x40u)) g_geomMode |= g_viewport.sx >= 0.f ? 0x2000u : 0x1000u;
+        const GlVertex saved[3] = { g_vtxBuf[index[0]], g_vtxBuf[index[1]], g_vtxBuf[index[2]] };
+        for (int c = 0; c < 3; ++c) {
+            GlVertex& v = g_vtxBuf[index[c]];
+            v.u = v.u1 = rdBE16S(r, tri + 4u + c * 4u) / 32.f; v.v = v.v1 = rdBE16S(r, tri + 6u + c * 4u) / 32.f;
+        }
+        pushTri(f, (int)index[0], (int)index[1], (int)index[2]);
+        for (int c = 2; c >= 0; --c) g_vtxBuf[index[c]] = saved[c];
+    }
+}
+
 // G_MV_VIEWPORT: Vp { s16 vscale[4]; s16 vtrans[4]; } en cuartos de pixel; el RSP invierte el eje Y
 static void loadViewport(const uint8_t* r, uint32_t a) {
     if (a == 0 || a + 16 > 0x00800000u) return;
@@ -1045,6 +1135,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     PerfScope perfSubmit(g_perfSubmitNs); ++g_perfTasks;
     const Ucode ucode = detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
     bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
+    g_dkr = ucode == UCODE_FAST3D ? dkrMicrocode(rdram, rcp_hle_read_dmem(0xFD0u)) : 0;
+    g_dkrMtxBase = g_dkrVtxBase = g_dkrNext = 0; g_dkrBillboard = false;
     // Fast3D preliminar de Wave Race 64 y Shadows of the Empire: G_VTX lleva (n << 9 | 16n - 1) y los indices van x5.
     // Se reconoce por esa longitud: en el Fast3D normal es multiplo de 16
     bool beta = false;
@@ -1063,7 +1155,10 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     // Borrado por franjas de otro framebuffer despues de dibujar: [primer vertice, final), filas cubiertas
     uint32_t nextImage = 0; size_t nextFrom = 0, nextEnd = 0; float nextTop = 0.f, nextBottom = 0.f;
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
+    int limit = -1, stkLimit[18] = {0};  // ordenes que quedan de una lista llamada por longitud (G_DMA_DL de Rare)
     while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768)) {
+        if (limit == 0) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } break; }
+        if (limit > 0) --limit;
         uint32_t w0 = rdBE32(rdram, pc), w1 = rdBE32(rdram, pc+4); pc += 8; uint8_t op = (uint8_t)(w0 >> 24);
 #ifdef N64_WINDOWS
         {   // depuracion: que comandos grafico envia el juego (histograma de codigos, cada 400 tareas)
@@ -1086,8 +1181,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (op == 0x09u || op == 0x0Au) drawBackground(frame, rdram, resolveAddr(w1), op == 0x0Au);
             else if (op == 0x05u) loadObjectTexture(rdram, resolveAddr(w1));
         } else if (f2) {
-            if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; continue; } break; }
-            else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) stk[sp++]=pc; pc=t; }
+            if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } break; }
+            else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) { stkLimit[sp] = limit; limit = -1; stk[sp++]=pc; } pc=t; }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==6) { uint32_t s=(w0&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0xDAu) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)(w0&0xFFu), true);
             else if (op == 0xD8u) { g_mvTop = std::max(0, g_mvTop - (int)(w1/64u)); updateMvp(); }
@@ -1112,9 +1207,21 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==10u) setLightColor((w0&0xFFFFu), 24u, w1);  // G_MW_LIGHTCOL
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==2u) g_numDirLights = std::min((int)(w1/24u), 7);
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
+        } else if (g_dkr && (op == 0x01u || op == 0x02u || op == 0x04u || op == 0x05u || op == 0x07u || op == 0xBFu ||
+                             (op == 0xBCu && ((w0 & 0xFFu) == 2u || (w0 & 0xFFu) == 10u)))) {
+            if (op == 0x01u) dkrMatrix(rdram, w0, w1);
+            else if (op == 0x04u) dkrVertices(rdram, w0, w1);
+            else if (op == 0x05u) dkrTriangles(frame, rdram, w0, w1);
+            else if (op == 0x07u) {
+                const uint32_t t = resolveAddr(w1);
+                if (t != 0 && sp < 18) { stkLimit[sp] = limit; stk[sp++] = pc; pc = t; limit = (int)((w0 >> 16) & 0xFFu); }
+            }
+            else if (op == 0xBFu) { g_dkrMtxBase = w0 & 0x00FFFFFFu; g_dkrVtxBase = w1 & 0x00FFFFFFu; }
+            else if (op == 0xBCu && (w0 & 0xFFu) == 2u) g_dkrBillboard = (w1 & 1u) != 0;
+            else if (op == 0xBCu) { g_mvTop = (int)((w1 >> 6) & 3u); updateMvp(); }
         } else {
-            if (op == 0xB8u) { if (sp > 0) { pc = stk[--sp]; continue; } break; }
-            else if (op == 0x06u) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) stk[sp++]=pc; pc=t; }
+            if (op == 0xB8u) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } break; }
+            else if (op == 0x06u) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) { stkLimit[sp] = limit; limit = -1; stk[sp++]=pc; } pc=t; }
             else if (op == 0xBCu && (w0&0xFFu)==6) { uint32_t s=((w0>>8)&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0x01u) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)((w0>>16)&0xFFu), false);
             else if (op == 0xBDu) { if (g_mvTop > 0) { g_mvTop--; updateMvp(); } }
