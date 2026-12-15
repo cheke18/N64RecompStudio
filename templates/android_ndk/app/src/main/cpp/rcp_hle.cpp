@@ -805,6 +805,9 @@ static DrawState rdpState() {
         // pasa asi un rectangulo por encima de cada linea de texto y salian barras blancas
         const uint32_t k = st.cycle == 1 ? 0u : 2u;  // manda el ultimo ciclo: bits 24/20/16 (2o) o 26/22/18 (1 ciclo)
         if (((g_otherL >> (24u + k)) & 3u) == 3u && ((g_otherL >> (20u + k)) & 3u) == 1u && ((g_otherL >> (16u + k)) & 3u) == 2u) st.blend = 2;
+        // Con el color de entrada en las dos ramas (G_RM_OPA_SURF) sale ese color sea cual sea el alfa: es opaco. El cesped
+        // de NFL Quarterback Club 2001 va asi con alfa 0 y no se veia. El alfa con ruido (fundidos) sigue mezclando
+        else if (((g_otherL >> (28u + k)) & 3u) == 0u && ((g_otherL >> (20u + k)) & 3u) == 0u && (g_otherL & 3u) != 3u) st.blend = 0;
     }
     st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || (g_otherL & 3u) == 1u);  // CVG_X_ALPHA o comparacion de alfa
     // Niebla del mezclador (primer ciclo): P = color de niebla, factor = alfa del vertice o de la propia niebla

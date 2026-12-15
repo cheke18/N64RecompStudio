@@ -740,3 +740,8 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - Tras Start seguia negro: el hilo de audio (MP3 interpretado) no dejaba CPU por las busquedas lineales de TLB. Cache de pagina de codigo en mips_interp.cpp: de ~9 a 45-59 M instr/s. NQCE llega a la demo a 60 FPS (el cesped sale negro, pendiente).
 - Al ir mas rapido, Armorines (NARE) se quedaba negro tras el texto legal: ~100 accesos al SI y al cartucho con el candado de mandos tomado acaban en 2 ms, sin que entre un retrazo en el que el hilo de mandos vuelva a leer; el principal hace osRecvMesg de la cola del SI sin lectura pendiente. Si un hilo que usa el SI por registros espera esa cola vacia 8 retrazos sin ningun acceso, se entrega el aviso (g_siDmaTick en main.cpp).
 - Regresion de 19 ROMs sin retrocesos (NQ8E salio en otro menu a media transicion; al repetir, 30 FPS y bien). arm64 de main.cpp y mips_interp.cpp sin errores.
+
+## 2026-12-14 (32) — Superficie opaca tratada como translucida (cesped de NFL Quarterback Club 2001)
+- rdpState ponia mezcla con solo ver FORCE_BL. En G_RM_OPA_SURF (color de entrada en P y en M) el N64 saca ese color sea cual sea el alfa; el cesped va asi con alfa = PRIM_LOD_FRAC = 0 y desaparecia. Ahora ese modo es opaco, salvo con alfa de ruido (G_AC_DITHER), que sigue mezclando.
+- Arregla tambien Paper Mario (NMQE): en el titulo solo se veia el telon.
+- Regresion de 48 ROMs sin retrocesos (los cinco que salian distintos se repitieron: falta de foco o momento de las teclas; NMIE comprobado hasta elegir mision). arm64 de rcp_hle.cpp sin errores.
