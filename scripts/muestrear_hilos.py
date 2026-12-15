@@ -51,7 +51,7 @@ k32.OpenProcess.restype = wt.HANDLE
 k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
 
 # pid
-out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + exe, "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + exe.replace("\\", "/").split("/")[-1], "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace").stdout
 pid = int(out.split(",")[1].strip('"'))
 
 # map: simbolos con direccion "Rva+Base" y preferred load address
