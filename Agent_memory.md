@@ -745,3 +745,10 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - rdpState ponia mezcla con solo ver FORCE_BL. En G_RM_OPA_SURF (color de entrada en P y en M) el N64 saca ese color sea cual sea el alfa; el cesped va asi con alfa = PRIM_LOD_FRAC = 0 y desaparecia. Ahora ese modo es opaco, salvo con alfa de ruido (G_AC_DITHER), que sigue mezclando.
 - Arregla tambien Paper Mario (NMQE): en el titulo solo se veia el telon.
 - Regresion de 48 ROMs sin retrocesos (los cinco que salian distintos se repitieron: falta de foco o momento de las teclas; NMIE comprobado hasta elegir mision). arm64 de rcp_hle.cpp sin errores.
+
+## 2026-12-14 (33) — Enlazador en ejecucion de Rare (Jet Force Gemini y Mickey's Speedway USA)
+- Las llamadas a modulos sin cargar van a una funcion (0x80054530 en NJFE) que calcula `$ra - 8` para buscar en su tabla que modulo cargar. El codigo recompilado no rellena $ra: no encontraba nada, la llamada se perdia y el juego acababa girando en una animacion sin datos (punteros nulos).
+- El exportador detecta esas funciones (findCallerReaders: `addiu $rt, $ra, -0x8`) y escribe ctx->r31 antes de cada llamada. Solo cambia el codigo de esos dos juegos.
+- NJFE: 0 draws -> ~1000; NMLE: 0 -> ~1400. Los dos usan el microcodigo grafico propio de Rare (el de Diddy Kong Racing), que el dibujante lee como Fast3D: faltan las 3D (pendiente).
+- El juego reescribe en RDRAM 56 `jal` hacia los modulos (los cubre la funcion anterior) y 4 `li` que solo guardan quien pide memoria.
+- Regresion de los 4 base sin retrocesos.

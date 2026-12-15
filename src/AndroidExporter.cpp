@@ -556,6 +556,28 @@ namespace
         return std::regex_search(a, jump) && std::regex_search(b, offset);
     }
 
+    // Funciones que calculan `$ra - 8` para saber desde que `jal` las llaman
+    std::set<std::string> findCallerReaders(const std::filesystem::path& recompDir)
+    {
+        std::set<std::string> names;
+        static const std::regex reads(R"(: addiu\s+\$\w+, \$ra, -0x8\b)");
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(recompDir, ec))
+        {
+            const std::string file = entry.path().filename().string();
+            if (file.rfind("funcs_", 0) != 0 || entry.path().extension() != ".c") continue;
+            std::ifstream in(entry.path());
+            std::string line, current;
+            while (std::getline(in, line))
+            {
+                const size_t tag = line.rfind("RECOMP_FUNC void ", 0) == 0 ? line.find('(') : std::string::npos;
+                if (tag != std::string::npos) current = line.substr(17, tag - 17);
+                else if (!current.empty() && line.find("$ra, -0x8") != std::string::npos && std::regex_search(line, reads)) names.insert(current);
+            }
+        }
+        return names;
+    }
+
     // Matematicas de Rare y rutinas en ensamblador: `or $a1, $ra, $zero; jal x; jr $a1`. El recompilador trata ese
     // `jr` como un salto indirecto; en codigo nativo es un retorno (seguirlo repetiria el resto de quien llamo)
     int fixReturnThroughRegister(std::string& fullC)
@@ -1669,6 +1691,11 @@ const std::regex stackStore(R"(// 0x[0-9A-F]+: sw\s+\$sp, \S+\(\$(?!sp)\w+\))"),
     stackJump(R"(// 0x[0-9A-F]+: jr\s+\$(?!ra)\w+)");
 for (const auto& found : setjmps) logs.push_back("setjmp del juego: " + found.first);
 for (const auto& found : longjmps) logs.push_back("longjmp del juego: " + found.first);
+// Enlazador en ejecucion de Rare (Jet Force Gemini, Mickey's Speedway USA): las llamadas a un modulo sin cargar van a
+// una funcion que busca el modulo segun desde donde la llaman (`addiu $t5, $ra, -8`). El codigo recompilado no rellena
+// $ra: se escribe antes de cada llamada a esas funciones
+const std::set<std::string> callerReaders = findCallerReaders(recompOutputDir);
+for (const auto& name : callerReaders) logs.push_back("Funcion que mira quien la llama: " + name);
 size_t sourceCount = 0, sourceIndex = 0;
 for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec)) sourceCount += entry.path().extension() == ".c";
 for (const auto& entry : std::filesystem::directory_iterator(recompOutputDir, ec))
@@ -1706,8 +1733,26 @@ return false;
                 bool inSwitch = false, inSaver = false, switchJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
                 bool needsCoro = !setjmps.empty() || !stack.switches.empty();
+                uint32_t lastJal = 0;
                 while (std::getline(inC, lineC))
                 {
+                    if (!callerReaders.empty())
+                    {
+                        const size_t jal = lineC.find(": jal ");
+                        const size_t text = lineC.find_first_not_of(" \t");
+                        if (jal != std::string::npos && jal >= 10 && lineC.compare(jal - 10, 2, "0x") == 0)
+                            lastJal = static_cast<uint32_t>(std::strtoul(lineC.c_str() + jal - 10, nullptr, 16));
+                        else if (lastJal && text != std::string::npos)
+                            for (const auto& name : callerReaders)
+                                if (lineC.compare(text, name.size(), name) == 0 && lineC.compare(text + name.size(), 13, "(rdram, ctx);") == 0)
+                                {
+                                    char set[48];
+                                    std::snprintf(set, sizeof(set), "ctx->r31 = (int32_t)0x%08Xu; ", lastJal + 8u);
+                                    lineC.insert(text, set);
+                                    lastJal = 0;
+                                    break;
+                                }
+                    }
                                         size_t fnTag = lineC.find("void func_");
                     if (fnTag != std::string::npos && lineC.find("(uint8_t* rdram, recomp_context* ctx) {") != std::string::npos && fnTag + 18 <= lineC.size())
                     {
