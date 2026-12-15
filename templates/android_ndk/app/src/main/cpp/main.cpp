@@ -832,6 +832,13 @@ static void pifRunCommands() {
     }
 }
 
+extern "C" { uint8_t n64_code_dirty[2048]; }
+static void markCodeDirty(uint32_t dramOff, uint32_t nbytes) {
+    if (!nbytes || dramOff >= 0x800000u) return;
+    const uint32_t last = (std::min)(dramOff + nbytes - 1u, 0x7FFFFFu);
+    for (uint32_t page = dramOff >> 12; page <= (last >> 12); ++page) n64_code_dirty[page & 0x7FFu] = 1;
+}
+
 extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
     uint32_t mb      = tlbRam((uint32_t)ctx->r4);
     int32_t  dir     = (int32_t)ctx->r6;
@@ -851,6 +858,7 @@ extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
                 rdram[(dramOff + i) ^ 3u] = g_romCopy[romOff + i];
             }
         }
+        markCodeDirty(dramOff, nbytes);
         uint32_t c = ++g_dmaCount;
         if (c <= 25 || (c % 50 == 0)) {
             LOGI("osPiStartDma #%u: rom=0x%08X -> vaddr=0x%08X (%u bytes)", c, romOff, vAddr, nbytes);
@@ -1745,6 +1753,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
             if (cartOff < g_romCopy.size() && g_piDramAddr < 0x00800000u) {
                 const size_t n = std::min<size_t>(len, std::min(g_romCopy.size() - cartOff, (size_t)(0x00800000u - g_piDramAddr)));
                 for (size_t i = 0; i < n; ++i) g_rdram[(g_piDramAddr + i) ^ 3u] = g_romCopy[cartOff + i];
+                markCodeDirty(g_piDramAddr, (uint32_t)n);
                 g_dmaCount++;
             }
         }

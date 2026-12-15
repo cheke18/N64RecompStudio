@@ -1881,6 +1881,8 @@ return false;
                     if (fnTag != std::string::npos && lineC.find("(uint8_t* rdram, recomp_context* ctx) {") != std::string::npos && fnTag + 18 <= lineC.size())
                     {
                         std::string hexAddr = lineC.substr(fnTag + 10, 8);
+                        // Una llamada directa puede caer en codigo que el juego ha cargado encima (N64_STALE, recomp.h)
+                        lineC += " if (N64_STALE(0x" + hexAddr + "u)) { n64_interp_call(rdram, ctx, 0x" + hexAddr + "u); return; }";
                         lineC += " n64_trace_func(0x" + hexAddr + "u);";
                         const std::string name = lineC.substr(fnTag + 5, lineC.find('(', fnTag) - fnTag - 5);
                         const auto guard = guards.find(name);

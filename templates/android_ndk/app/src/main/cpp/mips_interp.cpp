@@ -666,6 +666,9 @@ extern "C" void n64_run_guest(uint8_t* rdram, recomp_context* ctx, uint32_t vram
     else n64_interp_call(rdram, ctx, vram);
 }
 
+// 1 si la funcion recompilada en `vram` ya no es lo que hay en RDRAM (llamadas directas, ver N64_STALE)
+extern "C" int n64_code_stale(uint32_t vram) { return n64_function_matches && !n64_function_matches(vram) ? 1 : 0; }
+
 // Resultado de LOOKUP_FUNC: la funcion recompilada o, si no la hay para lo que esta en memoria, el interprete.
 // La llamada ocurre justo despues, asi que el destino se pasa por una variable del hilo
 extern "C" recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn) {
