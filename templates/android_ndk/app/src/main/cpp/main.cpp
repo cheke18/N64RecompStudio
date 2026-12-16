@@ -347,6 +347,7 @@ static void leaveScheduledThread() {
 static uint32_t g_vblankTick = 0;       // protegido por g_mqMutex
 static uint32_t g_siDmaTick = 0;        // retrazo del ultimo acceso directo al SI (protegido por g_mqMutex)
 static thread_local bool t_siUser = false;  // este hilo hace accesos al SI por si mismo
+static thread_local bool t_siPending = false;  // este hilo inicio un acceso al SI y aun no ha recogido su aviso
 // Una cola atendida por pulsos periodicos guarda, como en la consola, el evento que llego mientras nadie
 // esperaba: la siguiente espera lo recibe sin aguardar otro VBlank. Protegido por g_mqMutex.
 struct QueueHistory { uint32_t tick = 0; bool periodic = false, pulsed = false; uint64_t sentNs = 0; };  // sentNs: ultimo mensaje real
@@ -945,9 +946,14 @@ static void deliverDeferredLocked(uint8_t* rdram) {
     }
 }
 
+// Cola del SI que registro este hilo con osSetEventMesg: sus accesos al SI avisan a esa, aunque otro hilo registre la suya
+// despues (Aidyn Chronicles: el hilo de la partida registra una cola de su pila y el de los mandos se quedaba esperando)
+static thread_local OsEvent t_siOwn = { 0u, 0u };
+static std::map<uint32_t, uint32_t> g_siQueuesEver;  // colas que algun hilo registro para el SI -> su mensaje (g_mqMutex)
 static void postOsEvent(uint8_t* rdram, int event) {
     std::unique_lock<std::mutex> lk(g_mqMutex);
-    const bool sent = postEventLocked(rdram, g_osEvents[event]);
+    const OsEvent target = (event == OS_EVENT_SI && t_siOwn.mq) ? t_siOwn : g_osEvents[event];
+    const bool sent = postEventLocked(rdram, target);
     if (!sent && gsched::active() && (event == OS_EVENT_SP || event == OS_EVENT_DP) && g_osEvents[event].mq) {
         ++g_deferredEvents[event == OS_EVENT_DP ? 1 : 0];
         static int s_logs = 0;
@@ -958,7 +964,7 @@ static void postOsEvent(uint8_t* rdram, int event) {
     // Como la interrupcion de la consola: el hilo mas prioritario que esperaba el aviso corre antes de que siga quien lo
     // provoca. Sin esto el planificador grafico de Hybrid Heaven recogia el aviso SP que esperaba el de audio. Solo en
     // ese caso: relevar en todos los avisos frenaba a Hot Wheels (60 -> 32 FPS) y South Park (20 -> 17)
-    if (gsched::active() && gsched::waiterAbove(g_osEvents[event].mq)) {
+    if (gsched::active() && gsched::waiterAbove(target.mq)) {
         gsched::signal();
         gsched::checkpoint(lk);
     }
@@ -981,6 +987,8 @@ extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) { 
     }
     std::lock_guard<std::mutex> lk(g_mqMutex);
     g_osEvents[event] = { tlbRam((uint32_t)ctx->r5), (uint32_t)ctx->r6 };
+    if (event == OS_EVENT_SI) g_siQueuesEver[g_osEvents[event].mq] = g_osEvents[event].msg;
+    if (event == OS_EVENT_SI && gsched::isGuest()) t_siOwn = g_osEvents[event];
     { static int s_logs = 0; if (s_logs < 24) { ++s_logs; LOGI("osSetEventMesg evento=%u cola=0x%08X", event, (uint32_t)ctx->r5); } }
     updateNativeEventsLocked();
 }
@@ -1057,6 +1065,20 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         // instantaneo: un hilo de mandos que sondea sin esperar a ningun retrazo (Nightmare Creatures, prioridad 15) no
         // soltaba nunca el turno y el hilo principal (prioridad 10) no llegaba a correr. Tras 24 esperas del SI en un
         // mismo retrazo, cada una cede 1 ms
+        // Varios hilos usan el SI con la misma cola de aviso, pero otro hilo registro despues la suya (Aidyn Chronicles: un
+        // trabajo del hilo de pila 0x800E3A20 queda como destino del evento y el aviso nunca llegaba a la cola que esperan
+        // el hilo de los mandos y el principal). Quien inicio un acceso al SI y espera en una cola que fue de SI recibe
+        // su aviso aunque el evento vaya ahora a otra
+        if (flag == 1 && t_siPending && g_siQueuesEver.count(mq)) {
+            t_siPending = false;
+            if (mq != g_osEvents[OS_EVENT_SI].mq && n64_mem_read32(rdram, (uint64_t)(mq + 0x08u)) <= 0) {
+                if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) n64_mem_write32(rdram, (uint64_t)msgOutPtr, g_siQueuesEver[mq]);
+                static int s_logs = 0;
+                if (s_logs < 4) { ++s_logs; LOGI("Aviso del SI entregado a la cola 0x%08X (el evento iba a 0x%08X)", mq, g_osEvents[OS_EVENT_SI].mq); }
+                ctx->r2 = 0;
+                return;
+            }
+        }
         if (!siPaced && flag == 1 && t_siUser && gsched::isGuest() && mq == g_osEvents[OS_EVENT_SI].mq) {
             static thread_local uint32_t t_siTick = ~0u, t_siCount = 0;
             if (t_siTick != g_vblankTick) { t_siTick = g_vblankTick; t_siCount = 0; }
@@ -1138,6 +1160,9 @@ static void pulseOsEventQueues(uint8_t* rdram, bool vblank) {
         const uint64_t now = perfNowNs();
         for (auto it = g_waitingQueues.begin(); it != g_waitingQueues.end(); it = g_waitingQueues.upper_bound(*it)) {
             if (g_silentQueues.count(*it)) continue;
+            // Una cola que el juego aun no ha creado (msgCount 0) no se puede despertar: libultra no la habria dejado esperar
+            // (Aidyn Chronicles: el hilo principal pide el semaforo del gestor de DMA antes de que su hilo lo cree)
+            if (n64_mem_read32(rdram, (uint64_t)(*it + 0x10u)) <= 0) continue;
             const auto h = g_queueHistory.find(*it);
             if (h != g_queueHistory.end() && h->second.sentNs && now - h->second.sentNs < 500000000ull) continue;  // tiene remitente real
             if (n64_mem_read32(rdram, (uint64_t)(*it + 0x08u)) <= 0 && enqueueMesgLocked(rdram, *it, 0) == 0) g_queueHistory[*it].pulsed = true;
@@ -1389,8 +1414,18 @@ extern "C" void n64_os_destroy_thread(uint8_t* rdram, recomp_context* ctx) {  //
 // __osDisableInt / __osRestoreInt: se siguen ejecutando (llevan el registro Status), pero el planificador necesita
 // saberlo: en la consola nadie quita el turno a un hilo con las interrupciones desactivadas. Resident Evil 2 lanza la
 // tarea grafica dentro de una de esas secciones y apunta despues quien espera su final
-extern "C" void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ctx->r2 = gsched::interruptsEnabled() ? 1 : 0; gsched::interrupts(false); }
-extern "C" void n64_on_os_restore_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; gsched::interrupts((ctx->r4 & 1) != 0); }
+static thread_local bool t_intDisabledByHook = false;
+extern "C" void n64_on_os_disable_int(uint8_t* rdram, recomp_context* ctx) { (void)rdram; ctx->r2 = gsched::interruptsEnabled() ? 1 : 0; t_intDisabledByHook = true; gsched::interrupts(false); }
+// Si el juego trae un __osDisableInt que el exportador no engancha, el Status que devuelve (IE a 0 en el contexto recompilado) llega aqui como
+// "las interrupciones estaban apagadas" y el hilo se quedaba sin interrupciones para siempre: osStartThread no cedia el turno al hilo
+// recien creado y mas prioritario (Aidyn Chronicles pedia el semaforo del gestor de DMA antes de que su hilo lo creara). Solo se
+// apagan al restaurar si el apagado paso por el gancho
+extern "C" void n64_on_os_restore_int(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    const bool on = (ctx->r4 & 1) != 0;
+    if (on || t_intDisabledByHook) gsched::interrupts(on);
+    if (on) t_intDisabledByHook = false;
+}
 // osSetIntMask(mascara): OS_IM_NONE (solo el bit IE) deja a nadie interrumpir al hilo. La libreria de audio protege con el sus
 // listas de eventos; si el planificador cedia el turno ahi dentro, otro hilo cambiaba la lista a medias y un nodo acababa
 // apuntandose a si mismo (el hilo de audio de los juegos de Acclaim giraba para siempre)
@@ -1782,7 +1817,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
             g_pifChallenged = false;
             for (uint32_t i = 0; i < 64; ++i) g_rdram[(g_siDramAddr + i) ^ 3u] = g_pifRam[i];
         }
-        t_siUser = true;
+        t_siUser = true; t_siPending = true;
         { std::lock_guard<std::mutex> lk(g_mqMutex); g_siDmaTick = g_vblankTick; }
         postOsEvent(g_rdram, OS_EVENT_SI);
         return;
