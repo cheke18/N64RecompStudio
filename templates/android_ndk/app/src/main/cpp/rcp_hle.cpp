@@ -1127,15 +1127,35 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     return v2 ? UCODE_F3DEX2 : UCODE_F3DEX;
 }
 
+// Lista de comandos del RDP que la CPU envia directamente (osDpSetNextBuffer: DPC_START/DPC_END). Se ejecuta con el mismo
+// interprete que una tarea grafica, sin cabecera de tarea: direccion fisica y longitud en bytes (0 = no es una lista)
+static uint32_t g_rdpListAddr = 0, g_rdpListBytes = 0;
+static Ucode g_lastUcode = UCODE_FAST3D;
+static std::vector<GlVertex> g_listVerts;     // lo dibujado por la ultima lista del RDP: se antepone a la tarea grafica siguiente
+static std::vector<DrawBatch> g_listBatches;
+extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize);
+extern "C" void rcp_hle_submit_rdp_list(const uint8_t* rdram, uint32_t physAddr, uint32_t bytes) {
+    if (!rdram || physAddr == 0 || bytes < 8u || physAddr + bytes > 0x00800000u) return;
+    {
+        std::lock_guard<std::mutex> parseLock(g_parseMutex);
+        g_rdpListAddr = physAddr; g_rdpListBytes = bytes;
+    }
+    rcp_hle_submit_task(rdram, 0x00800000u);
+    std::lock_guard<std::mutex> parseLock(g_parseMutex);
+    g_rdpListAddr = 0; g_rdpListBytes = 0;
+}
+
 extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     std::lock_guard<std::mutex> parseLock(g_parseMutex);
-    if (!rdram || !(rdramSize >= 0x00800000u) || rcp_hle_read_dmem(0xFC0u) != 1u) return;
-    uint32_t rawDl = rcp_hle_read_dmem(0xFF0u), dlAddr = resolveAddr(rawDl);
+    const bool rdpList = g_rdpListAddr != 0;
+    if (!rdram || !(rdramSize >= 0x00800000u) || (!rdpList && rcp_hle_read_dmem(0xFC0u) != 1u)) return;
+    uint32_t rawDl = rdpList ? (0x80000000u | g_rdpListAddr) : rcp_hle_read_dmem(0xFF0u), dlAddr = rdpList ? g_rdpListAddr : resolveAddr(rawDl);
     if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
-    PerfScope perfSubmit(g_perfSubmitNs); ++g_perfTasks;
-    const Ucode ucode = detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
+    PerfScope perfSubmit(g_perfSubmitNs); if (!rdpList) ++g_perfTasks;
+    const Ucode ucode = rdpList ? g_lastUcode : detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
+    if (!rdpList) g_lastUcode = ucode;
     bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
-    g_dkr = ucode == UCODE_FAST3D ? dkrMicrocode(rdram, rcp_hle_read_dmem(0xFD0u)) : 0;
+    g_dkr = (ucode == UCODE_FAST3D && !rdpList) ? dkrMicrocode(rdram, rcp_hle_read_dmem(0xFD0u)) : 0;
     g_dkrMtxBase = g_dkrVtxBase = g_dkrNext = 0; g_dkrBillboard = false;
     // Fast3D preliminar de Wave Race 64 y Shadows of the Empire: G_VTX lleva (n << 9 | 16n - 1) y los indices van x5.
     // Se reconoce por esa longitud: en el Fast3D normal es multiplo de 16
@@ -1152,10 +1172,13 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     g_drawImage = g_paintImage = 0;
     g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
     FrameBuild frame; frame.verts.reserve(8192);
+    if (!rdpList && !g_listVerts.empty()) {  // el borrado que la CPU envio por el RDP antes de esta tarea
+        frame.verts = std::move(g_listVerts); frame.batches = std::move(g_listBatches); g_listVerts.clear(); g_listBatches.clear();
+    }
     // Borrado por franjas de otro framebuffer despues de dibujar: [primer vertice, final), filas cubiertas
     uint32_t nextImage = 0; size_t nextFrom = 0, nextEnd = 0; float nextTop = 0.f, nextBottom = 0.f;
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
-    int limit = -1, stkLimit[18] = {0};  // ordenes que quedan de una lista llamada por longitud (G_DMA_DL de Rare)
+    int limit = rdpList ? (int)(g_rdpListBytes / 8u) : -1, stkLimit[18] = {0};  // ordenes que quedan de una lista llamada por longitud (G_DMA_DL de Rare)
     while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768)) {
         if (limit == 0) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } break; }
         if (limit > 0) --limit;
@@ -1331,6 +1354,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (cycleType() >= 2u) g_paintImage = painted;  // un relleno liso no cuenta como dibujo
         }
     }
+    if (rdpList) { g_listVerts = std::move(frame.verts); g_listBatches = std::move(frame.batches); return; }  // se dibuja con la tarea siguiente
     // La tarea termina borrando el framebuffer del cuadro siguiente (WCW-nWo Revenge): aqui solo hay una superficie y
     // ese borrado taparia el cuadro recien dibujado. La siguiente empieza en limpio de todos modos
     if (nextImage != 0 && nextImage != g_paintImage && nextEnd == frame.verts.size() && nextTop <= 1.f && nextBottom >= g_screenH - 2.f) {

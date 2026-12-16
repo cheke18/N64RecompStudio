@@ -1765,6 +1765,20 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
         }
         return;
     }
+    // DPC_START / DPC_END: la CPU entrega al RDP una lista de comandos (osDpSetNextBuffer; Killer Instinct Gold antepone una a
+    // cada tarea grafica para borrar el framebuffer). Se ejecuta aqui y, si lleva Full Sync, llega el aviso de dibujo terminado
+    static uint32_t s_dpcStart = 0;
+    if (paddr == 0x04100000u) { s_dpcStart = val & 0x00FFFFF8u; return; }
+    if (paddr == 0x04100004u) {
+        const uint32_t end = val & 0x00FFFFF8u;
+        if (end > s_dpcStart && end - s_dpcStart <= 0x10000u && end <= 0x00800000u) {
+            bool fullSync = false;
+            for (uint32_t at = s_dpcStart; at + 8u <= end && !fullSync; at += 8u) fullSync = (g_rdram[(at ^ 3u)] & 0x3Fu) == 0x29u;
+            rcp_hle_submit_rdp_list(g_rdram, s_dpcStart, end - s_dpcStart);
+            if (fullSync) scheduleDpInterrupt(g_rdram);
+        }
+        return;
+    }
     if (paddr == 0x04040010u) {
         if ((val & 0x01u) != 0u) {  // SP_CLR_HALT: ejecutar la tarea del RSP
             std::unique_lock<std::mutex> rsp(g_rspMutex);
