@@ -1050,8 +1050,18 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     std::unique_lock<std::mutex> lk(g_mqMutex);  // se libera antes de que se destruya waitScope
     struct WaitMark { bool on = false; ~WaitMark() { if (on) savestate::waitLeave(); } } waitMark;  // con el mutex aun tomado
     const uint32_t epoch = g_queueEpoch.count(mq) ? g_queueEpoch[mq] : 0u;
+    bool siPaced = false;
     for (;;) {
         if (flag == 1 && gsched::isGuest() && epoch != (g_queueEpoch.count(mq) ? g_queueEpoch[mq] : 0u)) gsched::orphan(lk);
+        // Cada acceso al SI tarda en la consola (unos 0,3 ms) y mientras corren los hilos menos prioritarios. Aqui es
+        // instantaneo: un hilo de mandos que sondea sin esperar a ningun retrazo (Nightmare Creatures, prioridad 15) no
+        // soltaba nunca el turno y el hilo principal (prioridad 10) no llegaba a correr. Tras 24 esperas del SI en un
+        // mismo retrazo, cada una cede 1 ms
+        if (!siPaced && flag == 1 && t_siUser && gsched::isGuest() && mq == g_osEvents[OS_EVENT_SI].mq) {
+            static thread_local uint32_t t_siTick = ~0u, t_siCount = 0;
+            if (t_siTick != g_vblankTick) { t_siTick = g_vblankTick; t_siCount = 0; }
+            if (++t_siCount > 24u && gsched::holds()) { siPaced = true; gsched::sleep(lk, 1); continue; }
+        }
         int32_t validCount = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u));
         int32_t first      = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu));
         int32_t msgCount   = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
