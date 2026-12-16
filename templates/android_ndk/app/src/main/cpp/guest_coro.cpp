@@ -246,3 +246,27 @@ extern "C" void n64_switch_load(recomp_context*) {}
 extern "C" void n64_switch_leave(uint8_t* rdram, recomp_context* ctx, uint32_t target) { n64_run_guest(rdram, ctx, target); }
 
 #endif
+
+// Salida de proceso al estilo longjmp (ver n64_coro.h): marcas anidadas de este hilo, la mas reciente primero
+namespace {
+thread_local n64_esc_mark* t_escTop = nullptr;
+}
+
+extern "C" void n64_esc_enter(n64_esc_mark* mark, recomp_context* ctx) {
+    mark->sp = (uint32_t)ctx->r29;
+    mark->prev = t_escTop;
+    t_escTop = mark;
+}
+
+extern "C" void n64_esc_leave(n64_esc_mark* mark) {
+    if (t_escTop == mark) t_escTop = mark->prev;
+}
+
+extern "C" void n64_esc_after(recomp_context* ctx) {
+    const uint32_t sp = (uint32_t)ctx->r29;
+    for (n64_esc_mark* mark = t_escTop; mark; mark = mark->prev) {
+        if (mark->sp != sp) continue;
+        t_escTop = mark->prev;
+        longjmp(mark->jb, 1);
+    }
+}

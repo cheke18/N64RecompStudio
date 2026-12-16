@@ -1024,6 +1024,46 @@ namespace
         return result;
     }
 
+    // Salida de proceso al estilo longjmp (Mortal Kombat 4, motor de Midway): una rutina "marca" guarda $ra, $fp y $sp en una
+    // estructura fija y llama al proceso con `jalr`; la rutina "salida" (hoja: carga $sp, $fp y $ra de esa estructura y hace
+    // `jr $ra`) devuelve el control a quien llamo a la marca, abandonando las pilas del proceso. Recompilado, la salida solo
+    // volvia a su llamador con la pila cambiada y el proceso seguia con basura (el hilo giraba sin pedir graficos)
+    struct StackEscapes { std::set<std::string> escapes, marks; };
+
+    StackEscapes findStackEscapes(const std::filesystem::path& dir)
+    {
+        StackEscapes result;
+        std::error_code ec;
+        const std::regex loadSp(R"(: lw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)(\w+)\))"), storeSp(R"(: sw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)(\w+)\))"),
+            loadRa(R"(: lw\s+\$ra, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)(\w+)\))"), storeRa(R"(: sw\s+\$ra, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)(\w+)\))");
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string start = "RECOMP_FUNC void ";
+            for (size_t at = code.find(start); at != std::string::npos;)
+            {
+                const size_t next = code.find(start, at + start.size());
+                const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
+                at = next;
+                if (body.size() > 6000 || body.find("$sp, ") == std::string::npos) continue;
+                const std::string name = body.substr(start.size(), body.find('(') - start.size());
+                std::smatch a, b;
+                if (body.find(": jalr") != std::string::npos)
+                {   // marca: guarda $sp y $ra con la misma base (no $sp)
+                    if (std::regex_search(body, a, storeSp) && std::regex_search(body, b, storeRa) && a[2] == b[2]) result.marks.insert(name);
+                }
+                else if (body.find(": jal") == std::string::npos && body.find(": jr          $ra") != std::string::npos && body.find("sw          $sp, ") == std::string::npos)
+                {   // salida: hoja que carga $sp y $ra con la misma base
+                    if (std::regex_search(body, a, loadSp) && std::regex_search(body, b, loadRa) && a[2] == b[2]) result.escapes.insert(name);
+                }
+            }
+        }
+        if (result.escapes.empty() || result.marks.empty()) { result.escapes.clear(); result.marks.clear(); }
+        return result;
+    }
+
     // `static_N_XXXXXXXX`: destino de un `jal` sin funcion propia en el mapa de simbolos. Se recorre su codigo
     // alcanzable: 1 = codigo corriente del juego (se puede interpretar), 2 = rutina de hardware (coprocesador del
     // sistema, cache, registros de perifericos o del nucleo; se deja vacia), 0 = no parece una funcion
@@ -1813,6 +1853,9 @@ findGuestSetjmp(recompOutputDir, setjmps, longjmps);
 if (!staticCoro.switches.empty())
     for (const auto& name : staticCoro.recompiled) longjmps[name] = static_cast<int>(staticCoro.longjmps[name]);
 const StackSwitches stack = findStackSwitches(recompOutputDir);
+const StackEscapes escapeInfo = findStackEscapes(recompOutputDir);
+for (const auto& found : escapeInfo.escapes) logs.push_back("Salida de proceso del juego: " + found);
+for (const auto& found : escapeInfo.marks) logs.push_back("Marca de salida de proceso del juego: " + found);
 for (const auto& found : stack.switches) logs.push_back("Cambio de tarea del juego: " + found);
 const std::regex stackStore(R"(// 0x[0-9A-F]+: sw\s+\$sp, \S+\(\$(?!sp)\w+\))"), stackLoad(R"(// 0x[0-9A-F]+: lw\s+\$sp, \S+\(\$(?!sp)\w+\))"),
     stackJump(R"(// 0x[0-9A-F]+: jr\s+\$(?!ra)\w+)");
@@ -1859,7 +1902,7 @@ return false;
                 std::set<std::string> jumpVariables;
                 bool inSwitch = false, inSaver = false, switchJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
-                bool needsCoro = !setjmps.empty() || !stack.switches.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
+                bool needsCoro = !setjmps.empty() || !stack.switches.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
                 uint32_t lastJal = 0;
                 while (std::getline(inC, lineC))
                 {
@@ -1925,6 +1968,20 @@ return false;
                             for (const auto& name : stack.switches)
                                 if (lineC.compare(text, name.size(), name) == 0 && lineC.compare(text + name.size(), 13, "(rdram, ctx);") == 0)
                                     lineC += " return;";
+                        }
+                    }
+                    if (!escapeInfo.escapes.empty())
+                    {
+                        const size_t text = lineC.find_first_not_of(" \t");
+                        if (text != std::string::npos && lineC.compare(0, 6, "RECOMP") != 0)
+                        {
+                            const size_t paren = lineC.find("(rdram, ctx);", text);
+                            if (paren != std::string::npos && lineC.compare(text, 5, "func_") == 0)
+                            {
+                                const std::string callee = lineC.substr(text, paren - text);
+                                if (escapeInfo.marks.count(callee)) lineC.replace(text, paren + 13 - text, "N64_ESC_MARK(" + callee + ");");
+                                else if (escapeInfo.escapes.count(callee)) lineC.replace(text, paren + 13 - text, "N64_ESC_JUMP(" + callee + ");");
+                            }
                         }
                     }
                     if (!setjmps.empty())

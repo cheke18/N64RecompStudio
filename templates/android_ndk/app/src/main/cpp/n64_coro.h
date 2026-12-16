@@ -7,6 +7,8 @@
 #include <setjmp.h>
 #include "recomp.h"
 
+typedef struct n64_esc_mark { jmp_buf jb; uint32_t sp; struct n64_esc_mark* prev; } n64_esc_mark;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -22,6 +24,11 @@ void n64_switch_enter(recomp_context* ctx);
 void n64_switch_save(recomp_context* ctx);
 void n64_switch_load(recomp_context* ctx);
 void n64_switch_leave(uint8_t* rdram, recomp_context* ctx, uint32_t target);
+// Salida de proceso al estilo longjmp (el exportador la detecta: una rutina "marca" guarda $ra/$fp/$sp y llama al proceso, y una
+// "salida" los restaura y hace `jr $ra`): la marca anota su $sp, la salida, si cambio $sp, vuelve a la marca que lo tenga
+void n64_esc_enter(n64_esc_mark* mark, recomp_context* ctx);
+void n64_esc_leave(n64_esc_mark* mark);
+void n64_esc_after(recomp_context* ctx);
 // Cambio de proceso en una sola rutina del juego (guarda el contexto del actual en una estructura, elige el siguiente y salta
 // a su longjmp: WWF Attitude, ECW Hardcore Revolution). `entry` es la rutina, `longjmpAddr` / `longjmpFn` su longjmp y
 // `raOffset` donde guardan $ra
@@ -33,5 +40,10 @@ void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32
 
 #define N64_SETJMP_POINT(raOffset) \
     do { jmp_buf* jb_ = n64_setjmp_mark(rdram, ctx, (raOffset)); if (jb_) (void)setjmp(*jb_); } while (0)
+
+#define N64_ESC_MARK(fn) \
+    do { n64_esc_mark m_; n64_esc_enter(&m_, ctx); if (!setjmp(m_.jb)) { fn(rdram, ctx); n64_esc_leave(&m_); } } while (0)
+#define N64_ESC_JUMP(fn) \
+    do { const uint32_t sp0_ = (uint32_t)ctx->r29; fn(rdram, ctx); if ((uint32_t)ctx->r29 != sp0_) n64_esc_after(ctx); } while (0)
 
 #endif

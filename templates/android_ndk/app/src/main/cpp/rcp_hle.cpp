@@ -935,7 +935,9 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     uint32_t cullFront = g_f3dex2 ? 0x0200u : 0x1000u, cullBack = g_f3dex2 ? 0x0400u : 0x2000u;
     uint8_t cull = (uint8_t)(((g_geomMode & cullFront) ? 1 : 0) | ((g_geomMode & cullBack) ? 2 : 0));
     if (cull) g_stats.cullTris++;
-    if (cull == 3) return;
+    // Mortal Kombat 4 (Midway) deja G_CULL_BOTH puesto al dibujar todo su 2D (menus, retratos, fondos): en su consola
+    // esos triangulos se ven, asi que con las dos caras marcadas no se descarta nada (antes solo salia el texto)
+    if (cull == 3) cull = 0;
     const bool geoZ = (g_geomMode & GEO_ZBUFFER) != 0;
     DrawState st = rdpState();
     st.cull = cull;
