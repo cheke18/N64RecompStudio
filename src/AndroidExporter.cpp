@@ -2213,12 +2213,27 @@ copiedCount++;
                     }
                     // osSetTimer: borra los enlaces del OSTimer y copia sus argumentos (los dos ultimos de la pila).
                     // No hay interrupcion de comparacion: el runtime lleva los temporizadores
-                    if (body.find("addiu       $sp, $sp, -0x20") != std::string::npos &&
+                    // Con otro marco de pila (libultra sin optimizar: Pokemon Stadium 2, marco 0x38) los argumentos de pila estan
+                    // en marco+0x10..+0x1C: se calcula donde caen $a2/$a3 y el ultimo argumento
+                    bool timerFrame = body.find("addiu       $sp, $sp, -0x20") != std::string::npos &&
                         body.find("sw          $a2, 0x28($sp)") != std::string::npos &&
                         body.find("sw          $a3, 0x2C($sp)") != std::string::npos &&
+                        std::regex_search(body, std::regex(R"(lw\s+\$t\d, 0x3C\(\$sp\))"));
+                    if (!timerFrame && body.size() < 30000) {
+                        std::smatch frameMatch;
+                        if (std::regex_search(body, frameMatch, std::regex(R"(addiu\s+\$sp, \$sp, -0x([0-9A-F]+)\n)"))) {
+                            const unsigned frameSize = static_cast<unsigned>(std::strtoul(frameMatch[1].str().c_str(), nullptr, 16));
+                            char a2Store[48], a3Store[48], lastLoad[48];
+                            std::snprintf(a2Store, sizeof(a2Store), R"(sw\s+\$a2, 0x%X\(\$sp\))", frameSize + 8u);
+                            std::snprintf(a3Store, sizeof(a3Store), R"(sw\s+\$a3, 0x%X\(\$sp\))", frameSize + 12u);
+                            std::snprintf(lastLoad, sizeof(lastLoad), R"(lw\s+\$t\d, 0x%X\(\$sp\))", frameSize + 28u);
+                            timerFrame = frameSize != 0x20u && frameSize >= 0x20u && frameSize <= 0x60u && std::regex_search(body, std::regex(a2Store)) &&
+                                         std::regex_search(body, std::regex(a3Store)) && std::regex_search(body, std::regex(lastLoad));
+                        }
+                    }
+                    if (timerFrame &&
                         std::regex_search(body, std::regex(R"(sw\s+\$zero, 0x0\(\$t\d\))")) &&
                         std::regex_search(body, std::regex(R"(sw\s+\$zero, 0x4\(\$t\d\))")) &&
-                        std::regex_search(body, std::regex(R"(lw\s+\$t\d, 0x3C\(\$sp\))")) &&
                         std::regex_search(body, std::regex(R"(sw\s+\$t\d, 0x18\(\$t\d\))")) &&
                         std::regex_search(body, std::regex(R"(sw\s+\$t\d, 0x1C\(\$t\d\))")) &&
                         body.find("n64_os_set_timer") == std::string::npos)
