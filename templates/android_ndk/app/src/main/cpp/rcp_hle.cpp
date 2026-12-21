@@ -1132,6 +1132,10 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
 // Lista de comandos del RDP que la CPU envia directamente (osDpSetNextBuffer: DPC_START/DPC_END). Se ejecuta con el mismo
 // interprete que una tarea grafica, sin cabecera de tarea: direccion fisica y longitud en bytes (0 = no es una lista)
 static uint32_t g_rdpListAddr = 0, g_rdpListBytes = 0;
+// La ultima tarea grafica termino con G_RDPFULLSYNC (o no se pudo leer entera): solo entonces el RDP avisa con DP. Una lista
+// sin sincronizacion completa (Knife Edge) no genera esa interrupcion y su planificador se detiene si llega una de mas
+static std::atomic<bool> g_taskFullSync{ true };
+extern "C" bool rcp_hle_task_full_sync(void) { return g_taskFullSync.load(); }
 static Ucode g_lastUcode = UCODE_FAST3D;
 static std::vector<GlVertex> g_listVerts;     // lo dibujado por la ultima lista del RDP: se antepone a la tarea grafica siguiente
 static std::vector<DrawBatch> g_listBatches;
@@ -1154,6 +1158,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     uint32_t rawDl = rdpList ? (0x80000000u | g_rdpListAddr) : rcp_hle_read_dmem(0xFF0u), dlAddr = rdpList ? g_rdpListAddr : resolveAddr(rawDl);
     if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
     PerfScope perfSubmit(g_perfSubmitNs); if (!rdpList) ++g_perfTasks;
+    if (!rdpList) g_taskFullSync = true;
     const Ucode ucode = rdpList ? g_lastUcode : detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
     if (!rdpList) g_lastUcode = ucode;
     bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
@@ -1180,9 +1185,10 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     // Borrado por franjas de otro framebuffer despues de dibujar: [primer vertice, final), filas cubiertas
     uint32_t nextImage = 0; size_t nextFrom = 0, nextEnd = 0; float nextTop = 0.f, nextBottom = 0.f;
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
+    bool sawFullSync = false, cleanEnd = false;
     int limit = rdpList ? (int)(g_rdpListBytes / 8u) : -1, stkLimit[18] = {0};  // ordenes que quedan de una lista llamada por longitud (G_DMA_DL de Rare)
     while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768)) {
-        if (limit == 0) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } break; }
+        if (limit == 0) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } cleanEnd = true; break; }
         if (limit > 0) --limit;
         uint32_t w0 = rdBE32(rdram, pc), w1 = rdBE32(rdram, pc+4); pc += 8; uint8_t op = (uint8_t)(w0 >> 24);
 #ifdef N64_WINDOWS
@@ -1199,6 +1205,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             }
         }
 #endif
+        if (op == 0xE9u) sawFullSync = true;  // G_RDPFULLSYNC
         if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
             const Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
             f2 = next == UCODE_F3DEX2; ex = next == UCODE_F3DEX; g_f3dex2 = f2;
@@ -1206,7 +1213,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (op == 0x09u || op == 0x0Au) drawBackground(frame, rdram, resolveAddr(w1), op == 0x0Au);
             else if (op == 0x05u) loadObjectTexture(rdram, resolveAddr(w1));
         } else if (f2) {
-            if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } break; }
+            if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } cleanEnd = true; break; }
             else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) { stkLimit[sp] = limit; limit = -1; stk[sp++]=pc; } pc=t; }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==6) { uint32_t s=(w0&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0xDAu) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)(w0&0xFFu), true);
@@ -1245,7 +1252,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBCu && (w0 & 0xFFu) == 2u) g_dkrBillboard = (w1 & 1u) != 0;
             else if (op == 0xBCu) { g_mvTop = (int)((w1 >> 6) & 3u); updateMvp(); }
         } else {
-            if (op == 0xB8u) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } break; }
+            if (op == 0xB8u) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } cleanEnd = true; break; }
             else if (op == 0x06u) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) { stkLimit[sp] = limit; limit = -1; stk[sp++]=pc; } pc=t; }
             else if (op == 0xBCu && (w0&0xFFu)==6) { uint32_t s=((w0>>8)&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0x01u) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)((w0>>16)&0xFFu), false);
@@ -1356,6 +1363,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (cycleType() >= 2u) g_paintImage = painted;  // un relleno liso no cuenta como dibujo
         }
     }
+    if (!rdpList) g_taskFullSync = sawFullSync || !cleanEnd;
     if (rdpList) { g_listVerts = std::move(frame.verts); g_listBatches = std::move(frame.batches); return; }  // se dibuja con la tarea siguiente
     // La tarea termina borrando el framebuffer del cuadro siguiente (WCW-nWo Revenge): aqui solo hay una superficie y
     // ese borrado taparia el cuadro recien dibujado. La siguiente empieza en limpio de todos modos

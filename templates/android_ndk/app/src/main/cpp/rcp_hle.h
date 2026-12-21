@@ -17,6 +17,7 @@ void rcp_hle_submit_rdp_list(const uint8_t* rdram, uint32_t physAddr, uint32_t b
 void rcp_hle_render_gl(int viewportW, int viewportH);
 uint32_t rcp_hle_get_draw_calls(void);
 uint32_t rcp_hle_color_image(void);  // framebuffer en el que dibujo la ultima tarea grafica
+bool rcp_hle_task_full_sync(void);  // la ultima tarea grafica acabo con G_RDPFULLSYNC: solo entonces el RDP avisa (interrupcion DP)
 // El VI pasa a mostrar `origin` (direccion fisica): entrega el cuadro armado sobre un fondo de la RDRAM
 void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin);
 // El contexto EGL se va a destruir (llamar desde el hilo de render): los objetos GL se volveran a crear

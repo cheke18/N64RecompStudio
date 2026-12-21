@@ -469,7 +469,9 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
             s_frameTick = g_vblankTick + wait;
         }
         s_image = image;
-        if (wait) { ++g_dpPending; g_dpCountdown = wait; }
+        // Sin G_RDPFULLSYNC en la lista no hay interrupcion DP (Knife Edge: su planificador se detiene si llega una de mas)
+        if (!emulated && !rcp_hle_task_full_sync()) {}
+        else if (wait) { ++g_dpPending; g_dpCountdown = wait; }
         // Con microcodigo emulado el aviso va al momento: retrasado, Resident Evil 2 se atascaba tras su primera pantalla
         else if (emulated) { g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP); }
         else scheduleDpInterrupt(rdram);

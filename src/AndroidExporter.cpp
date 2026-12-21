@@ -2045,6 +2045,19 @@ return false;
                             }
                         }
                     }
+                    // bltzal / bgezal (y las "likely") dejan $ra = PC + 8 aunque no salten; N64Recomp solo lo hace al llamar. Knife Edge
+                    // toma el puntero a su subrutina de `$ra` justo despues de un `bltzal $zero` que nunca salta
+                    {
+                        static const std::regex linkBranch(R"(^\s*// 0x([0-9A-F]{8}): (?:bltzal|bgezal|bltzall|bgezall)\s+(\$\w+),)");
+                        std::smatch linkMatch;
+                        if (lineC.find("al") != std::string::npos && std::regex_search(lineC, linkMatch, linkBranch) && linkMatch[2].str() != "$ra")
+                        {
+                            char link[64];
+                            std::snprintf(link, sizeof(link), "    ctx->r31 = (int32_t)0x%08Xu;",
+                                          static_cast<uint32_t>(std::strtoul(linkMatch[1].str().c_str(), nullptr, 16)) + 8u);
+                            afterLine = afterLine.empty() ? std::string(link) : afterLine + "\n" + link;
+                        }
+                    }
                     patchedLines.push_back(std::move(lineC));
                     if (!afterLine.empty()) { patchedLines.push_back(std::move(afterLine)); afterLine.clear(); }
                 }
@@ -2079,7 +2092,30 @@ copiedCount++;
                         continue;
                     }
                     if (nameEnd < bodyStart && isGameBlockFunction(fullC.substr(pos + 17, nameEnd - pos - 17), osBlocks))
-                    { pos = bodyEnd + 3; continue; }
+                    {
+                        // Con libultra repartido en bloques comprimidos sin `mfc0 Status` (Knife Edge: osSetTimer en el bloque 1 y
+                        // osDisableInt en el codigo sin comprimir) osSetTimer no se enganchaba y los temporizadores nunca disparaban.
+                        // Se acepta solo la firma estricta (marco 0x20, 4 argumentos y los dos campos del OSTimer)
+                        const std::string gameBody = fullC.substr(bodyStart, bodyEnd - bodyStart);
+                        const auto gameHas = [&gameBody](const char* pattern) { return std::regex_search(gameBody, std::regex(pattern)); };
+                        if (gameBody.size() < 30000 && gameBody.find("n64_os_set_timer") == std::string::npos &&
+                            gameBody.find("addiu       $sp, $sp, -0x20") != std::string::npos &&
+                            gameBody.find("sw          $a2, 0x28($sp)") != std::string::npos &&
+                            gameBody.find("sw          $a3, 0x2C($sp)") != std::string::npos &&
+                            gameHas(R"(lw\s+\$t\d, 0x3C\(\$sp\))") && gameHas(R"(sw\s+\$zero, 0x0\(\$t\d\))") &&
+                            gameHas(R"(sw\s+\$zero, 0x4\(\$t\d\))") && gameHas(R"(sw\s+\$t\d, 0x18\(\$t\d\))") &&
+                            gameHas(R"(sw\s+\$t\d, 0x1C\(\$t\d\))") && gameHas(R"(sw\s+\$t\d, 0x8\(\$t\d\))") &&
+                            gameHas(R"(sw\s+\$t\d, 0xC\(\$t\d\))") && gameHas(R"(sw\s+\$t\d, 0x10\(\$t\d\))") &&
+                            gameHas(R"(sw\s+\$t\d, 0x14\(\$t\d\))"))
+                        {
+                            const std::string hook = "\n    n64_os_set_timer(rdram, ctx); return;";
+                            fullC.insert(bodyStart + 1, hook);
+                            modifiedOs = true;
+                            pos = bodyEnd + hook.size() + 3;
+                            continue;
+                        }
+                        pos = bodyEnd + 3; continue;
+                    }
                     std::string body = fullC.substr(bodyStart, bodyEnd - bodyStart);
 
                     // Mando (libultra): se sustituyen por la lectura tactil de main.cpp
