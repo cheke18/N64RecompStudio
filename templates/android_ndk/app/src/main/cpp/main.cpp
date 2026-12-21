@@ -369,6 +369,7 @@ static std::vector<uint8_t> g_romCopy;
 // las interrupciones, y el planificador propio del juego (graficos, audio) funciona sin trucos por juego.
 enum { OS_EVENT_SP = 4, OS_EVENT_SI = 5, OS_EVENT_AI = 6, OS_EVENT_VI = 7, OS_EVENT_PI = 8, OS_EVENT_DP = 9, OS_EVENT_COUNT = 16 };
 struct OsEvent { uint32_t mq = 0, msg = 0; };
+extern "C" volatile int n64_libultra_by_sig;  // mips_interp.cpp
 static OsEvent g_osEvents[OS_EVENT_COUNT], g_viEvent;  // protegidos por g_mqMutex
 static uint32_t g_viRetrace = 1;
 static std::atomic<bool> g_nativeEvents{ false };      // el juego registro VI y SP
@@ -1329,7 +1330,7 @@ static void vblankThreadMain() {
                 // Con el planificador, el VBlank llega como en la consola a la cola del gestor de video de libultra:
                 // el cambia de framebuffer (algunos juegos esperan a verlo) y avisa al juego. Sin gestor, o en
                 // los proyectos antiguos, el aviso va directo a la cola de osViSetEvent
-                if (gsched::active() && g_osEvents[OS_EVENT_VI].mq != 0) postEventLocked(g_rdram, g_osEvents[OS_EVENT_VI]);
+                if ((gsched::active() || n64_libultra_by_sig) && g_osEvents[OS_EVENT_VI].mq != 0) postEventLocked(g_rdram, g_osEvents[OS_EVENT_VI]);
                 else if (++s_retrace >= g_viRetrace) { s_retrace = 0; postEventLocked(g_rdram, g_viEvent); }
             }
             pulseOsEventQueues(g_rdram, true);  // avisa tambien a quien espera (colas sin remitente, p. ej. temporizadores)
@@ -2049,6 +2050,13 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             // las dos cosas: con DMEM a cero se salta la descripcion de sus recursos y se queda en pantalla de ruido)
             for (uint32_t at = 0; at < 0x1000u; at += 4u) rcp_hle_write_dmem(0x04000000u + at, 0xFFFFFFFFu);
             g_spImemWord = 0x17D8u;
+        }
+        // El IPL3 del 6103 deja la memoria del RSP llena de unos y 0x17D7 en la primera palabra de IMEM: Kobe Bryant's NBA
+        // Courtside lo suma a otras dos pruebas de la maquina (la ROM y esto) y, si no son 3, su reloj de juego no avanza
+        // y no llega a dibujar nada
+        if (cic == 6103) {
+            for (uint32_t at = 0; at < 0x1000u; at += 4u) rcp_hle_write_dmem(0x04000000u + at, 0xFFFFFFFFu);
+            g_spImemWord = 0x17D7u;
         }
         // entry.s (que no se ejecuta: se salta directo a bootproc) borra la BSS. Patron estandar de libultra:
         // lui t0,hi; lui t1,lenHi; addiu t0,t0,lo; ori t1,t1,lenLo

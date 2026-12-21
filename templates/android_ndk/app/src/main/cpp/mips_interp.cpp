@@ -146,6 +146,8 @@ constexpr size_t kSigCache = 4096;
 thread_local SigEntry t_sig[kSigCache];
 
 // 0 = nada que hacer, 1 = el gancho solo observo (sigue el codigo del juego), 2 = el gancho sustituyo a la funcion
+// El juego corre su libultra en el interprete (reconocida por firma): su gestor de video tambien
+extern "C" volatile int n64_libultra_by_sig = 0;
 int applyLibultraHook(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
     // El codigo que la TLB mapea abajo (Acclaim / Iguana: 0x00100400 -> RAM 0) lleva la misma libultra
     const bool mapped = vram < 0x80000000u && n64_tlb_lookup(vram) < 0x00800000u;
@@ -165,6 +167,7 @@ int applyLibultraHook(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
             e.replaces = m.replaces;
             if (std::strcmp(m.name, "n64_on_os_create_thread") == 0) e.createThread = true;
             else for (const HookName& h : kHooks) if (std::strcmp(h.name, m.name) == 0) e.fn = h.fn;
+            if (e.fn || e.createThread) n64_libultra_by_sig = true;
             if (e.fn || e.createThread) INTERP_LOGI("Libultra por firma: %s en 0x%08X (%s)", m.name, vram, m.replaces ? "sustituye" : "observa");
         }
     }
