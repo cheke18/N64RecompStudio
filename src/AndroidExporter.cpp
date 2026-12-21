@@ -2500,7 +2500,18 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
             // corriente, al interprete
             bool hardware = signature != stubSignatures.end() && signature->second.hardware;
             const bool isStatic = fname.rfind("static_", 0) == 0 && fname.size() >= 17;
-            if (isStatic || (signature == stubSignatures.end() && fname.rfind("func_", 0) == 0 && fname.size() == 13))
+            // `func_XXXXXXXX_cN` es la copia de una funcion en el bloque comprimido N: tambien es codigo corriente
+            bool blockCopy = fname.rfind("func_", 0) == 0 && fname.size() >= 15 && fname.size() <= 17 && fname[13] == '_' && fname[14] == 'c';
+            for (size_t k = 15; blockCopy && k < fname.size(); ++k) blockCopy = std::isdigit(static_cast<unsigned char>(fname[k])) != 0;
+            if (blockCopy && signature == stubSignatures.end())
+            {
+                // Su codigo esta en la RDRAM cuando se llama (el bloque ya se descomprimio): al interprete
+                char call[64];
+                std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8su); }", fname.c_str() + 5);
+                ++cover.interpreted;
+                return call;
+            }
+            if (isStatic || (signature == stubSignatures.end() && fname.rfind("func_", 0) == 0 && (fname.size() == 13)))
             {
                 const uint32_t vram = static_cast<uint32_t>(std::strtoul(fname.c_str() + (isStatic ? fname.size() - 8 : 5), nullptr, 16));
                 // La seccion de un `static_N_` es la N; la de las demas, la que contiene la direccion
