@@ -2095,6 +2095,8 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                     known[rt] = true;
                 } else if (op == 0x2B && rt == 0 && known[rs] && !stored) {
                     stored = value[rs] + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu);
+                } else if (op == 0 && (w & 0x3Fu) == 0x21u && known[rs] && known[rt] && ((w >> 11) & 31u) != 0) {  // addu rd, rs, rt: fin = inicio + longitud (NHL 99)
+                    value[(w >> 11) & 31u] = value[rs] + value[rt]; known[(w >> 11) & 31u] = true;
                 } else if (op == 0 && (w & 0x3Fu) == 0x2Bu && ((w >> 11) & 31u) == 1u) {  // sltu $at, rs, rt
                     const uint32_t a = value[(w >> 21) & 31u], b = value[(w >> 16) & 31u];
                     if (known[(w >> 21) & 31u] && known[(w >> 16) & 31u] && a >= 0x80000404u && b > a && b <= 0x80800000u) {
