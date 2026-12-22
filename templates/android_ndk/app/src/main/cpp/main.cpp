@@ -1906,7 +1906,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         };
         // La rutina de mapeo recibe (indice, mascara, vaddr, paginaPar) y la pagina impar en 16($sp). Re-Volt deja la par
         // invalida y mapea solo la impar (vaddr 0x100000 -> RAM 0)
-        struct { bool seen = false; uint32_t mask = 0, vaddr = 0, even = 0, odd = 0; bool haveOdd = false; } mapper;
+        struct { bool seen = false; uint32_t mask = 0, vaddr = 0, even = 0, odd = 0, index = 0; bool haveOdd = false; } mapper;
         uint32_t stackOdd = 0; bool haveStackOdd = false;
         for (size_t i = 0; i < 64 && (0x1000 + i * 4 + 4) <= (size_t)size; ++i) {
             uint32_t insn = readBE32(buf + 0x1000 + i * 4);
@@ -1916,7 +1916,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             uint16_t imm = (uint16_t)(insn & 0xFFFFu);
             if (op == 0x2Bu && rs == 29u && imm == 16u) { stackOdd = regs.at(rt); haveStackOdd = true; }  // sw rt, 16($sp)
             if (op == 0x03u && isTlbMapper((loadAddr & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2))) {
-                mapper.seen = true; mapper.mask = regs.at(5); mapper.vaddr = regs.at(6); mapper.even = regs.at(7);
+                mapper.seen = true; mapper.index = regs.at(4); mapper.mask = regs.at(5); mapper.vaddr = regs.at(6); mapper.even = regs.at(7);
                 mapper.odd = stackOdd; mapper.haveOdd = haveStackOdd;
                 continue;
             }
@@ -1934,7 +1934,8 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                     LOGI("BOOTPROC (TLB 0x%08X -> RAM) = 0x%08X", t, g_entryPoint);
                     // La rutina de mapeo que se salta tambien dejaba la pagina en la TLB: los punteros virtuales del juego
                     // (entradas de hilos, tablas de funciones) la necesitan. Se supone la pagina impar a continuacion de la par
-                    setTlbEntry(0, mapper.mask, mapper.vaddr, mapper.even,
+                    // En el indice que usa el arranque (Re-Volt: 31): el juego mapea despues el indice 0 y no debe pisar esta pagina
+                    setTlbEntry(mapper.index < 32u ? mapper.index : 0u, mapper.mask, mapper.vaddr, mapper.even,
                                 mapper.haveOdd ? mapper.odd : mapper.even + ((((mapper.mask | 0x1FFFu) + 1u) >> 1)));
                     break;
                 }
