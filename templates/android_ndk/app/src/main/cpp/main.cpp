@@ -121,6 +121,7 @@ static void waitWhileBackground() {
 extern "C" void n64_spin_yield(void) {
     if (__builtin_expect(g_background.load(std::memory_order_relaxed), 0)) waitWhileBackground();
     if (__builtin_expect(gsched::g_preempt.load(std::memory_order_relaxed), 0)) gsched::preemptPoint();
+    gsched::parkIfRetired();
 }
 extern "C" void n64_spin_yield_slow(void) {  // bucles de espera que ademas escriben (limitador de cuadros de Madden 99): una de cada 256 vueltas
     static thread_local uint32_t t_spins = 0;
@@ -2233,6 +2234,12 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         setWord(0x318u, memSize);                              // osMemSize: 8 MiB con Expansion Pak
         if (cic == 6105) setWord(0x3F0u, memSize);             // donde lo deja el IPL3 del 6105
         LOGI("Accesorios: Expansion Pak %s, Rumble Pak %s", menu_settings().expansionPak ? "puesto" : "quitado", menu_settings().rumblePak ? "puesto" : "quitado");
+        // El IPL3 copia su ultima rutina al principio de la RAM y salta a ella, y alli se queda. Excitebike 64 lee una de
+        // sus instrucciones (0x80000284): si no esta, se cree copiado y carga sus recursos encima de su propio codigo
+        if ((cic == 6102 || cic == 6103) && readBE32(buf + 0x498) == 0x8D0D0000u && readBE32(buf + 0x4AC) == 0xAD2DFFFCu) {
+            const uint32_t end = 0x4C0u + (cic == 6103 ? 0x2A8u : 0x2B4u);
+            for (uint32_t at = 0x200u; 0x4C0u + at < end; at += 4u) setWord(at, readBE32(buf + 0x4C0 + at));  // los vectores no
+        }
         // El CIC del cartucho (6101..6106): Conker (6105) no arranca su hilo principal si no lo lee en 0x80000310
         // (el IPL3 del 6106 escribe 6104: Yoshi's Story lo comprueba)
         if (cic >= 6101 && cic <= 6106) setWord(0x310u, cic == 6106 ? 6104u : (uint32_t)cic);
@@ -2429,6 +2436,43 @@ static void cpuThreadMain() {
     t_bootContext = false;
     savestate::threadEnd();
     g_cpuRunning = false;
+}
+
+// El juego carga otro programa encima del suyo y salta a su entrada con hilos vivos (Excitebike 64). En la consola no
+// vuelven a correr (la libultra nueva empieza de cero); aqui seguian recibiendo avisos y escribian sobre el programa
+// nuevo. Se retiran y el programa arranca en un contexto de arranque limpio
+static void reloadedProgramMain() {
+    installFaultHandlers();
+    recomp_context ctx{};
+    ctx.r29 = 0xFFFFFFFF807FFF00ULL;
+    initCpuModes(ctx);
+    t_bootContext = true;
+    if (N64_SIGSETJMP() == 0) {
+        t_inCpu = 1;
+        LOOKUP_FUNC(0x80000400u)(g_rdram, &ctx);
+    }
+    t_inCpu = 0;
+    t_bootContext = false;
+}
+
+// Devuelve 0 si no hay nada que retirar; si retira, el hilo que llama no vuelve
+extern "C" int n64_program_restart() {
+    if (!gsched::isGuest()) return 0;
+    { std::lock_guard<std::mutex> lk(g_osThreadMutex); g_osThreads.clear(); }
+    {
+        std::lock_guard<std::mutex> timers(g_timerMutex);
+        std::lock_guard<std::mutex> lk(g_mqMutex);
+        g_timers.clear();
+        for (auto& e : g_osEvents) e = {};
+        g_viEvent = {};
+        g_siQueuesEver.clear();
+        g_deferredEvents[0] = g_deferredEvents[1] = 0;
+        gsched::retireAll();
+    }
+    savestate::threadEnd();
+    LOGI("El juego carga otro programa: hilos del anterior retirados");
+    std::thread(reloadedProgramMain).detach();
+    for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
 }
 
 // ---- Atlas de iconos del mando (assets/controls_atlas.png) -----------------------------------

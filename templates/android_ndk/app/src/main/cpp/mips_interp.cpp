@@ -173,6 +173,7 @@ thread_local SigEntry t_sig[kSigCache];
 // El juego corre su libultra en el interprete (reconocida por firma): su gestor de video tambien
 extern "C" volatile int n64_libultra_by_sig = 0;
 extern "C" void n64_enable_guest_scheduler(uint8_t* rdram);  // main.cpp
+extern "C" int n64_program_restart();                         // main.cpp
 // osStartThread en la RDRAM: una funcion con el estado OS_STATE_STOPPED (8) a la que la firma reconoce
 static bool hasStartThread(uint8_t* rdram) {
     for (uint32_t at = 0; at < 0x00800000u; at += 4u) {
@@ -266,6 +267,8 @@ public:
                     continue;
                 }
                 if (target == kReturn) break;
+                // `jr` (no retorno) a la entrada del programa con el juego ya en marcha: ha cargado otro programa encima
+                if (flow == Flow::Jump && target == 0x80000400u && (insn >> 26) == 0 && ((insn >> 21) & 31u) != 31u) n64_program_restart();
                 if (stopAt && target == stopAt) { stopped = true; break; }  // cambio de proceso: se detiene antes del longjmp
                 if (stopAtReturn && flow == Flow::Jump && (insn >> 26) == 0 && ((insn >> 21) & 31u) == 31u) { stopped = true; keepRa = true; break; }
                 // Entrada a mitad de funcion (salto indirecto desde codigo recompilado): el `ra` que guardo su

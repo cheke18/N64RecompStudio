@@ -1078,3 +1078,10 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - **Causa:** cargan el juego desde 0x80300000 en 0x00100000 (TLB) y todo corre en el interprete; como el exportador no engancha osStartThread, no habia planificador y los hilos corrian en paralelo: la memoria se corrompia (fallo distinto en cada arranque).
 - **Arreglo:** al reconocer por firma el primer osCreateThread, `mips_interp.cpp` busca osStartThread en la RDRAM y llama a `n64_enable_guest_scheduler` (main.cpp) antes de que exista ningun hilo.
 - **Afecta a todo juego con libultra reconocida por firma** (si fallara alguno de los que ya iban, mirar aqui en el barrido).
+
+## (82) 22-dic-2026 - Excitebike 64 (NMXE) jugable en Windows: menus y carrera a 30 fps, audio sin silencios
+
+- **Carga un segundo programa encima del primero** (copia en 0x802F0000 y `jr` a 0x80000400): los hilos viejos seguian corriendo sobre el nuevo. `mips_interp.cpp` lo detecta (`jr` no retorno a 0x80000400) y `n64_program_restart` (main.cpp) retira los hilos (`gsched::retireAll`), borra temporizadores y eventos y arranca el programa nuevo. El recompilado nativo sigue activo (sus comprobaciones de bytes bastan); descartarlo dejaba el juego parado.
+- **Caida tras Start = comprobacion anticopia:** lee 0x80000284, que en la consola es una instruccion de la ultima rutina del IPL3 (CIC 6103: ROM 0x4C0..0x768 copiada a la RAM 0). Sin ella activaba un modo que usa 0x80010000 como bufer y pisaba su propio codigo. Ahora se copia esa rutina (desde 0x200, sin tocar los vectores) en los CIC 6102 y 6103.
+- **Afecta a todos los juegos 6102/6103** (mirar aqui si en el barrido alguno cambia al arrancar).
+- Metodo util: cuando algo pisa codigo, proteger la pagina de la RDRAM con `VirtualProtect` + manejador de excepciones y resolver la pila con el `.map` (solo en el proyecto `_q8`).

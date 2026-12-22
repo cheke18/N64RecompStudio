@@ -1,4 +1,5 @@
 #include "guest_sched.h"
+#include <thread>
 
 #include <android/log.h>
 #include <chrono>
@@ -21,7 +22,7 @@ struct Thread {
     Wait wait = Wait::None;
     uint32_t queue = 0;
     uint64_t order = 0;  // antiguedad entre los de igual prioridad
-    bool dead = false;
+    std::atomic<bool> dead{ false };
     bool stopped = false;  // osStopThread: no corre hasta otro osStartThread
     std::atomic<bool> demoted{ false };  // perdio el turno sin enterarse: debe recuperarlo en su siguiente punto de relevo
     Clock::time_point wake{};
@@ -187,6 +188,14 @@ void exit() {
     schedule();
 }
 
+void retireAll() {
+    for (Thread* t : g_threads) t->dead = true;  // los que esperan turno ya no lo reciben
+    g_running = nullptr;
+    t_self = nullptr;     // el hilo actual sigue como el de arranque
+    g_runningSlot = 0;    // la libultra nueva tiene __osRunningThread en otro sitio
+    g_runningScans = 0;
+}
+
 bool holds() { return t_self && g_running == t_self; }
 
 void orphan(std::unique_lock<std::mutex>& lk) {
@@ -324,6 +333,10 @@ void watchdog() {
 
 bool interruptsEnabled() { return !t_interruptsOff; }
 void interrupts(bool enabled) { t_interruptsOff = !enabled; }
+
+void parkIfRetired() {
+    if (t_self && t_self->dead.load(std::memory_order_relaxed)) for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+}
 
 void preemptPoint() {
     if (t_interruptsOff) return;

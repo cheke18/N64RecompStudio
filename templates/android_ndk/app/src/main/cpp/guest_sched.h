@@ -28,6 +28,7 @@ uint32_t currentKey();  // direccion fisica de su OSThread, 0 si no lo es
 bool start(uint32_t key, uint32_t pointer = 0);
 void adopt(uint32_t key, std::unique_lock<std::mutex>& lk);  // el hilo nativo recien creado espera su primer turno
 void exit();                                                  // el hilo actual termina
+void retireAll();                                             // el juego carga otro programa: no queda ningun hilo
 void stop(std::unique_lock<std::mutex>& lk, uint32_t key);    // osStopThread; si es el actual, vuelve al reanudarlo
 // osDestroyThread: no vuelve a correr; si es el hilo actual, la llamada no retorna
 void destroy(std::unique_lock<std::mutex>& lk, uint32_t key);
@@ -49,6 +50,7 @@ bool detach(std::unique_lock<std::mutex>& lk);
 void attach(std::unique_lock<std::mutex>& lk);
 void watchdog();      // quita el turno a quien no lo entrega (bucle sin llamadas) para no bloquear el juego
 void preemptPoint();  // toma el mutex
+void parkIfRetired(); // un hilo destruido que sigue en un bucle no vuelve a correr (sin el mutex tomado)
 bool interruptsEnabled();
 void interrupts(bool enabled);  // del hilo actual: desactivadas, conserva el turno
 
