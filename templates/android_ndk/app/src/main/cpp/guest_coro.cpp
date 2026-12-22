@@ -268,8 +268,27 @@ extern "C" int n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t, r
     return 1;
 }
 
+// Arranque de un proceso en pila nueva: el proceso corre en una fibra propia y quien lo lanza espera a que alguno haga longjmp a su estructura
+extern "C" void n64_spawn_stack(uint8_t* rdram, recomp_context* ctx, recomp_func_t* longjmpFn) {
+    const uint32_t entry = (uint32_t)ctx->r5;
+    ctx->r29 = ctx->r4;  // $sp = $a0
+    ctx->r4 = ctx->r6;   // $a0 = $a2
+    t_task = { rdram, ctx, entry };
+    void* fiber = CreateFiberEx(64 * 1024, 4 * 1024 * 1024, FIBER_FLAG_FLOAT_SWITCH, taskMain, nullptr);
+    if (!fiber) { n64_run_guest(rdram, ctx, entry); return; }
+    t_pending = {};
+    SwitchToFiber(fiber);
+    arrive(rdram, ctx, longjmpFn);  // alguien ha hecho longjmp a un punto de este proceso: se completa aqui
+}
+
 #else
 
+extern "C" void n64_spawn_stack(uint8_t* rdram, recomp_context* ctx, recomp_func_t*) {
+    const uint32_t entry = (uint32_t)ctx->r5;
+    ctx->r29 = ctx->r4;
+    ctx->r4 = ctx->r6;
+    n64_run_guest(rdram, ctx, entry);
+}
 extern "C" int n64_swap_context(uint8_t*, recomp_context*, uint32_t, recomp_func_t*, uint32_t, uint32_t) { return 0; }
 extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t, recomp_func_t*, uint32_t) { n64_run_guest(rdram, ctx, entry); }
 extern "C" jmp_buf* n64_setjmp_mark(uint8_t*, recomp_context*, uint32_t) { return nullptr; }

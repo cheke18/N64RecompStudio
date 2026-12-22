@@ -943,6 +943,33 @@ namespace
         // Un cambio sin el longjmp de su misma estructura (Off Road Challenge, Rugrats) se restaura ejecutando su propio cuerpo
     }
 
+    // Arranque de un proceso en pila nueva (NBA Hangtime, motor de Midway): hoja de tres instrucciones `$sp = $a0; jr $a1; $a0 = $a2`.
+    // Recompilada, el proceso corria anidado en la pila del que lo lanza y su longjmp saltaba despues a un marco ya liberado
+    std::set<std::string> findStackSpawns(const std::filesystem::path& dir)
+    {
+        std::set<std::string> result;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string start = "RECOMP_FUNC void ";
+            for (size_t at = code.find(start); at != std::string::npos;)
+            {
+                const size_t next = code.find(start, at + start.size());
+                const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
+                at = next;
+                if (body.size() > 2500 || body.find(": jal") != std::string::npos) continue;
+                if (body.find(": or          $sp, $a0, $zero") == std::string::npos || body.find(": jr          $a1") == std::string::npos ||
+                    body.find(": or          $a0, $a2, $zero") == std::string::npos)
+                    continue;
+                result.insert(body.substr(start.size(), body.find('(') - start.size()));
+            }
+        }
+        return result;
+    }
+
     // Cambio de proceso propio en una sola rutina (WWF Attitude, ECW Hardcore Revolution), cuando esta y su longjmp son destinos
     // `static_N_XXXXXXXX` (el juego los carga con el resto de su codigo y el recompilador no los traduce). Se leen de la ROM:
     //  - longjmp: hoja que carga $s0-$s7, $sp y $ra de la estructura que apunta $a0
@@ -1924,6 +1951,8 @@ guestSetjmpFound = !setjmps.empty();
 if (!staticCoro.switches.empty())
     for (const auto& name : staticCoro.recompiled) longjmps[name] = static_cast<int>(staticCoro.longjmps[name]);
 const StackSwitches stack = findStackSwitches(recompOutputDir);
+const std::set<std::string> spawns = (!setjmps.empty() && !longjmps.empty()) ? findStackSpawns(recompOutputDir) : std::set<std::string>();
+for (const auto& found : spawns) logs.push_back("Arranque de proceso en pila nueva del juego: " + found);
 const StackEscapes escapeInfo = findStackEscapes(recompOutputDir);
 for (const auto& found : escapeInfo.escapes) logs.push_back("Salida de proceso del juego: " + found);
 for (const auto& found : escapeInfo.marks) logs.push_back("Marca de salida de proceso del juego: " + found);
@@ -1974,7 +2003,7 @@ return false;
                 std::set<std::string> jumpVariables;
                 bool inSwitch = false, inSaver = false, switchJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
-                bool needsCoro = !setjmps.empty() || !swaps.empty() || !stack.switches.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
+                bool needsCoro = !setjmps.empty() || !swaps.empty() || !spawns.empty() || !stack.switches.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
                 uint32_t lastJal = 0;
                 // `div` / `divu` con divisor 0: la CPU no se detiene (LO = -1 o 1, HI = dividendo) y el compilador del juego comprueba
                 // el divisor despues (`bne rt, zero; break 7`); el division del PC si lo hacia, y cerraba el hilo del juego (NHL Breakaway)
@@ -2017,6 +2046,8 @@ return false;
                         const auto jump = longjmps.find(name);
                         if (jump != longjmps.end())
                             lineC += " if (n64_longjmp(rdram, ctx, " + name + ", " + std::to_string(jump->second) + "u)) return;";
+                        if (spawns.count(name) != 0 && !longjmps.empty())
+                            lineC += " { n64_spawn_stack(rdram, ctx, " + longjmps.begin()->first + "); return; }";
                         const auto swapFn = swaps.find(name);
                         if (swapFn != swaps.end())
                         {

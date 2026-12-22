@@ -36,6 +36,9 @@ void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32
 // Cambio de proceso en una rutina que guarda el contexto en la estructura de $a1 y restaura el de $a0 (Mortal Kombat Mythologies):
 // sustituye a la rutina entera. `entry` es la rutina (para el interprete donde no hay fibras), `longjmpFn` el longjmp del juego
 int n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t entry, recomp_func_t* longjmpFn, uint32_t raOffset, uint32_t selfSwap);
+// Arranque de un proceso en pila nueva (NBA Hangtime): `$sp = $a0; $a0 = $a2; salta a $a1` en su propia fibra. Quien lo lanza sigue
+// cuando algun proceso hace longjmp a su estructura (`longjmpFn` es el longjmp del juego)
+void n64_spawn_stack(uint8_t* rdram, recomp_context* ctx, recomp_func_t* longjmpFn);
 
 #ifdef __cplusplus
 }
