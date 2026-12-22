@@ -1122,6 +1122,52 @@ static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool co
     g_texDirty = true;
 }
 
+// G_SPRITE2D_* (Fast3D y F3DEX 1): una imagen (uSprite) en la RDRAM que se pinta entera en un rectangulo, a la escala y
+// con los volteos de G_SPRITE2D_SCALEFLIP. Wipeout 64 compone asi sus menus. Se carga por franjas que caben en la TMEM
+static void drawSprite2D(FrameBuild& f, const uint8_t* r, uint32_t at, float scaleX, float scaleY, bool flipX, bool flipY,
+                         float frameX, float frameY) {
+    if (at == 0 || at + 24u > 0x00800000u) return;
+    const uint32_t image = resolveAddr(rdBE32(r, at)), tlut = rdBE32(r, at + 4);
+    const int texelStride = rdBE16S(r, at + 8), width = rdBE16S(r, at + 10), height = rdBE16S(r, at + 12);
+    const uint8_t fmt = rdByte(r, at + 14), siz = rdByte(r, at + 15);
+    const int offS = rdBE16S(r, at + 16), offT = rdBE16S(r, at + 18);
+    if (fmt > 4 || siz > 2 || width < 1 || width > 1024 || height < 1 || height > 1024 || texelStride < 1 || texelStride > 2048 ||
+        offS < 0 || offT < 0 || image == 0 || !(scaleX > 0.f) || !(scaleY > 0.f)) return;
+    if (fmt == 2 && tlut != 0) {
+        const uint32_t src = resolveAddr(tlut), count = siz == 0 ? 16u : 256u;
+        for (uint32_t i = 0; i < count && src + i * 2u + 2u <= 0x00800000u; ++i) g_tlut[i] = rdBE16U(r, src + i * 2u);
+    }
+    const uint32_t pitch = (((uint32_t)texelStride << siz) + 1u) >> 1, first = ((uint32_t)offS << siz) >> 1;
+    const int odd = siz == 0 ? (offS & 1) : 0;
+    const uint32_t rowBytes = (((uint32_t)(width + odd) << siz) + 1u) >> 1, stride = (rowBytes + 7u) & ~7u;
+    const int rows = (int)((fmt == 2 ? 2048u : 4096u) / stride);
+    if (rows < 1 || image + (uint64_t)pitch * (offT + height) > 0x00800000u) return;
+    const TileDesc saved = g_tiles[7];
+    const uint32_t savedH = g_otherH;
+    if (fmt == 2 && tlutType() < 2u) g_otherH = (g_otherH & ~(3u << 14)) | (2u << 14);  // TEXTLUT: RGBA16
+    DrawState st = rdpState();
+    const bool point = scaleX == 1.f && scaleY == 1.f;
+    for (int top = 0; top < height; top += rows) {
+        const int n = std::min(rows, height - top);
+        for (int y = 0; y < n; ++y) tmemCopy(r, image + (uint32_t)(offT + top + y) * pitch + first, (uint32_t)y * stride, rowBytes);
+        TileDesc& t = g_tiles[7];
+        t = {};
+        t.fmt = fmt; t.siz = siz; t.line = (uint16_t)(stride / 8u);
+        t.cms = t.cmt = 2; t.lrs = (uint16_t)((width + odd - 1) * 4); t.lrt = (uint16_t)((n - 1) * 4);
+        st.tex = resolveTexture(7, point);
+        const float w = width / scaleX, h = height / scaleY;
+        const float a = (flipY ? height - top - n : top) / scaleY, b = (flipY ? height - top : top + n) / scaleY;
+        g_stats.rects++;
+        pushRect(f, st, frameX, frameY + a, frameX + w, frameY + b, [&](float x, float y) {
+            const float u = (x - frameX) * scaleX, v = (y - frameY) * scaleY;
+            return screenVertex(x, y, 1.f, 1.f, 1.f, (odd + (flipX ? width - u : u)) / g_texW, ((flipY ? height - v : v) - top) / g_texH);
+        });
+    }
+    g_tiles[7] = saved;
+    g_otherH = savedH;
+    g_texDirty = true;
+}
+
 // ---- Ordenes del RDP que genera un microcodigo emulado (rsp_lle) ------------------------------------------------------
 // Triangulo del RDP (0x08..0x0F): tres bordes en subpixeles y, segun los bits del codigo, color, textura y profundidad como
 // valor inicial mas derivadas. Se reconstruyen sus vertices y sigue el mismo camino que los demas triangulos
@@ -1447,6 +1493,23 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBCu && (w0&0xFFu)==6) { uint32_t s=((w0>>8)&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0x01u) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)((w0>>16)&0xFFu), false);
             else if (op == 0xBDu) { if (g_mvTop > 0) { g_mvTop--; updateMvp(); } }
+            else if (op == 0x09u) {  // G_SPRITE2D_BASE; le siguen SCALEFLIP (0xBE) y DRAW (0xBD), que ahi no son CULLDL ni POPMTX
+                const uint32_t sprite = resolveAddr(w1);
+                float scaleX = 1.f, scaleY = 1.f;
+                bool flipX = false, flipY = false;
+                g_isRect = true;
+                while (pc + 8 <= 0x00800000u) {
+                    const uint32_t c0 = command(pc), c1 = command(pc + 4);
+                    if ((c0 >> 24) == 0xBEu) {
+                        flipX = ((c0 >> 8) & 0xFFu) != 0; flipY = (c0 & 0xFFu) != 0;
+                        scaleX = (c1 >> 16) / 1024.f; scaleY = (c1 & 0xFFFFu) / 1024.f;
+                    } else if ((c0 >> 24) == 0xBDu) {
+                        drawSprite2D(frame, rdram, sprite, scaleX, scaleY, flipX, flipY, (int16_t)(c1 >> 16) / 4.f, (int16_t)(c1 & 0xFFFFu) / 4.f);
+                    } else break;
+                    pc += 8;
+                }
+                g_isRect = false;
+            }
             else if (op == 0x04u && !ex) {
                 const uint32_t count = (w0>>9)&0x7Fu;
                 if (count && (w0 & 0x1FFu) == count * 16u - 1u) beta = true;

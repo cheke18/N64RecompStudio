@@ -1418,7 +1418,12 @@ static void scheduleDpInterrupt(uint8_t* rdram) {
     if (gsched::active() && g_nativeEvents.load()) {
         std::unique_lock<std::mutex> lk(g_timerMutex);
         if (g_timers.size() < 64) {
-            g_timers.push_back({ 0, 0, 0, (uint32_t)OS_EVENT_DP, g_gameTimeNs + 4000000ull, 0 });
+            // Varias listas en un mismo retrazo (Wipeout 64 reparte cada cuadro en unas siete): las siguientes a la
+            // primera son trozos pequenos y con 4 ms cada una el cuadro no cabia en su tiempo (21 fps en vez de 30)
+            static uint32_t s_dpTick = ~0u;  // protegido por g_timerMutex
+            const uint64_t delay = s_dpTick == g_vblankTick ? 500000ull : 4000000ull;
+            s_dpTick = g_vblankTick;
+            g_timers.push_back({ 0, 0, 0, (uint32_t)OS_EVENT_DP, g_gameTimeNs + delay, 0 });
             lk.unlock();
             g_timerCv.notify_all();
             return;

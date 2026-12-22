@@ -2282,7 +2282,7 @@ copiedCount++;
                         static const std::vector<ContHook> contHooks = {
                             { "n64_os_cont_init", { "addiu       $sp, $sp, -0x80", "0xA120", "sw          $a2, 0x88($sp)" } },
                             { "n64_os_cont_start_read_data", { "addiu       $sp, $sp, -0x20", "slti        $at, $t1, 0x10", "addiu       $t7, $zero, 0xFF", "addiu       $t2, $zero, 0x1\n" } },
-                            { "n64_os_cont_get_read_data", { "lwl         $at, 0x0($t9)", "andi        $t3, $t2, 0xC0", "addiu       $a0, $a0, 0x6\n", "lbu         $t7, " } },  // el desplazamiento puede ser negativo (Diddy Kong Racing)
+                            { "n64_os_cont_get_read_data", { "lwl         $at, 0x0($t9)", "andi        $t3, $t2, 0xC0", "addiu       $a0, $a0, 0x6\n" } },  // sin mas registros: cambian (Wipeout 64)
                         };
                         for (const ContHook& ch : contHooks)
                         {

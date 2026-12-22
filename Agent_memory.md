@@ -1091,3 +1091,10 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - **Causa:** el exportador buscaba las firmas de libultra en todo el cuerpo de la funcion; una rutina de mezcla de sonido de miles de instrucciones (0x800215B4) contenia todos los textos de `osSendMesg`, se sustituia y el hilo de audio quedaba bloqueado en una cola sin crear (negro y mudo a los 15 s).
 - **Arreglo:** en `AndroidExporter.cpp` los ganchos de mando, osCreateThread, osPiStartDma, osRecvMesg y osSendMesg solo se aplican a funciones de 400 instrucciones o menos.
 - **Afecta a cualquier juego que se exporte de nuevo** (solo quita ganchos puestos en funciones enormes).
+
+## (84) 22-dic-2026 - Wipeout 64 (NWPE) jugable en Windows: menus y carrera a 30 fps, audio sin silencios
+
+- **Negro:** dibuja sus pantallas y menus con `G_SPRITE2D_BASE` (0x09) + SCALEFLIP (0xBE) + DRAW (0xBD) de F3DEX 1, que no estaban; ahora `drawSprite2D` (rcp_hle.cpp).
+- **Sin mando:** la funcion empieza 3 instrucciones antes del prologo (`lui; lbu; lui; addiu sp`); el analizador cortaba en el prologo, la entrada real quedaba interpretada y leia el PIF vacio. `dropLatePrologues` (RomAnalyzer.cpp) no parte ahi. Ademas la firma de osContGetReadData ya no exige `lbu $t7`.
+- **21 fps en vez de 30:** reparte cada cuadro en unas 7 tareas graficas y cada aviso DP tardaba 4 ms. Las siguientes del mismo retrazo avisan a los 0,5 ms (main.cpp `scheduleDpInterrupt`).
+- **A vigilar en el barrido:** `dropLatePrologues` cambia el reparto de funciones al reexportar, y el aviso DP afecta a todo juego con varias listas por retrazo.

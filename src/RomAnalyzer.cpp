@@ -123,6 +123,27 @@ namespace
 
     bool isPrologue(uint32_t w) { return (w >> 16) == 0x27BDu && (w & 0x8000u) != 0; }  // addiu sp, sp, -N
 
+    // Algunos compiladores cargan un global antes de abrir la pila (`lui; lbu; lui; addiu sp`): la funcion empieza en el
+    // destino de la llamada y no en el prologo. Cortada ahi, la entrada quedaba interpretada y se saltaba los ganchos
+    // (osContGetReadData de Wipeout 64: sin mando)
+    template <typename Word> void dropLatePrologues(std::set<uint32_t>& entries, const std::set<uint32_t>& called, Word word)
+    {
+        for (uint32_t target : called)
+        {
+            if (!entries.count(target)) continue;
+            for (uint32_t at = target; at < target + 20u; at += 4u)
+            {
+                if (at > target && entries.count(at))
+                {
+                    if (!called.count(at) && isPrologue(word(at))) entries.erase(at);
+                    break;
+                }
+                const uint32_t insn = word(at);
+                if ((insn >> 26) == 2u || ((insn >> 26) == 0u && (insn & 0x3Fu) == 0x08u) || (insn >> 16) == 0x1000u) break;
+            }
+        }
+    }
+
     // Palabra decodificable como instruccion MIPS III de la N64
     bool isValidInstruction(uint32_t w)
     {
@@ -1505,6 +1526,7 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
             if (tgt >= baseVram && tgt < maxVram) { entries.insert(tgt); break; }
         }
     }
+    std::set<uint32_t> calledTargets;
     for (size_t offset = 0x1000; offset + 4 <= scanLimit; offset += 4)
     {
         uint32_t instr = readInstr(offset);
@@ -1516,7 +1538,7 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
         if ((instr >> 26) == 3u)
         {
             uint32_t target = (baseVram & 0xF0000000u) | ((instr & 0x03FFFFFFu) << 2);
-            if (target >= baseVram && target < maxVram) entries.insert(target);
+            if (target >= baseVram && target < maxVram) { entries.insert(target); calledTargets.insert(target); }
         }
     }
 
@@ -1567,6 +1589,8 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
         if (*it >= baseVram + 4 && readInstr(0x1000 + static_cast<size_t>(*it - baseVram) - 4) == 0x03E00008u) it = entries.erase(it);
         else ++it;
     }
+
+    dropLatePrologues(entries, calledTargets, [&](uint32_t a) { return a >= baseVram && a + 4 <= maxVram ? readInstr(0x1000 + static_cast<size_t>(a - baseVram)) : 0u; });
 
     std::vector<uint32_t> sorted(entries.begin(), entries.end());
     for (size_t i = 0; i < sorted.size(); ++i)
@@ -1869,7 +1893,7 @@ namespace
                    (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
         };
         const uint32_t lo = range.vramStart, hi = range.textEnd;
-        std::set<uint32_t> entries{ lo };
+        std::set<uint32_t> entries{ lo }, called;
         for (uint32_t a = lo; a + 4 <= hi; a += 4)
         {
             const uint32_t insn = word(a);
@@ -1877,9 +1901,10 @@ namespace
             if ((insn >> 26) == 3u)
             {
                 const uint32_t target = jumpTarget(a, insn);
-                if (target >= lo && target < hi && (target == lo || word(target - 4) != 0x03E00008u)) entries.insert(target);
+                if (target >= lo && target < hi && (target == lo || word(target - 4) != 0x03E00008u)) { entries.insert(target); called.insert(target); }
             }
         }
+        dropLatePrologues(entries, called, [&](uint32_t a) { return a + 4 <= hi ? word(a) : 0u; });
         std::map<uint32_t, uint32_t> result;
         for (auto it = entries.begin(); it != entries.end(); ++it)
         {
