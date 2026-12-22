@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -31,10 +32,12 @@ struct Tables {
 };
 
 inline int32_t clampSigned(int64_t v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : (int32_t)v; }
+inline uint32_t swap32(uint32_t w) { return (w >> 24) | ((w >> 8) & 0xFF00u) | ((w << 8) & 0xFF0000u) | (w << 24); }
 inline int64_t wrap48(int64_t v) { return (int64_t)((uint64_t)v << 16) >> 16; }
 
 class Rsp {
 public:
+    std::vector<uint32_t>* rdp = nullptr;  // destino de las ordenes para el RDP
     bool run(uint8_t* rdramIn, uint8_t* dmemIn) {
         rdram = rdramIn;
         dmem = dmemIn;
@@ -46,9 +49,13 @@ public:
         uint32_t next = 4;
         bool halted = false;
         uint64_t steps = 0;
+        uint32_t at0 = 0;
         while (!halted && steps < kMaxSteps) {
             const uint32_t at = pc & 0xFFCu;
-            const uint32_t insn = ((uint32_t)imem[at] << 24) | ((uint32_t)imem[at + 1] << 16) | ((uint32_t)imem[at + 2] << 8) | imem[at + 3];
+            at0 = at;
+            uint32_t insn;
+            std::memcpy(&insn, imem + at, 4);
+            insn = swap32(insn);
             pc = next;
             next = pc + 4;
             step(insn, at, next, halted);
@@ -56,6 +63,12 @@ public:
             ++steps;
         }
         g_executed.fetch_add(steps, std::memory_order_relaxed);
+        if (!halted) {
+            RSP_LOGE("RSP sin terminar: pc=0x%03X tarea=%08X %08X %08X %08X", at0, word(0xFC0), word(0xFF0), word(0xFF4), word(0xFC4));
+            char line[400]; int n = 0;
+            for (unsigned i = 0; i < 32; ++i) n += snprintf(line + n, sizeof(line) - n, "%08X ", r[i]);
+            RSP_LOGE("RSP registros: %s", line);
+        }
         return halted;
     }
 
@@ -71,13 +84,31 @@ private:
     int16_t divIn = 0, divOut = 0;
     bool divDouble = false;
     uint32_t dmaMem = 0, dmaRam = 0, signals = 0, dpc[4] = {};
+    uint32_t dpAt = 0;           // hasta donde ha leido el RDP
+    bool dpStart = false, dpXbus = false;  // DPC_START sin usar todavia; las ordenes estan en la DMEM
+
+    void sendToRdp(uint32_t end) {
+        if (dpStart) { dpAt = dpc[0]; dpStart = false; }
+        if (rdp && end > dpAt && end - dpAt <= 0x100000u && rdp->size() < 0x400000u)
+            for (uint32_t a = dpAt; a + 4u <= end; a += 4u) {
+                if (dpXbus) rdp->push_back(word(a & 0xFFCu));
+                else {
+                    uint32_t w = 0;
+                    if (a + 4u <= kRamSize) std::memcpy(&w, rdram + a, 4);
+                    rdp->push_back(w);
+                }
+            }
+        dpAt = end;
+    }
 
     uint32_t word(uint32_t a) const {
+        if ((a & 3u) == 0) { uint32_t w; std::memcpy(&w, dmem + (a & 0xFFCu), 4); return swap32(w); }
         return ((uint32_t)dmem[a & 0xFFF] << 24) | ((uint32_t)dmem[(a + 1) & 0xFFF] << 16) |
                ((uint32_t)dmem[(a + 2) & 0xFFF] << 8) | dmem[(a + 3) & 0xFFF];
     }
     uint16_t half(uint32_t a) const { return (uint16_t)((dmem[a & 0xFFF] << 8) | dmem[(a + 1) & 0xFFF]); }
     void storeBytes(uint32_t a, uint32_t value, unsigned n) {
+        if (n == 4 && (a & 3u) == 0) { value = swap32(value); std::memcpy(dmem + (a & 0xFFCu), &value, 4); return; }
         for (unsigned i = 0; i < n; ++i) dmem[(a + i) & 0xFFF] = (uint8_t)(value >> (8u * (n - 1u - i)));
     }
     uint8_t mem(uint32_t a) const { return dmem[a & 0xFFF]; }
@@ -111,7 +142,7 @@ private:
         case 8: return dpc[0];
         case 9: return dpc[1];
         case 10: return dpc[1];        // el RDP ha consumido todo
-        case 11: return 0x80u;         // listo para otra orden
+        case 11: return 0x80u | (dpXbus ? 1u : 0u);  // listo para otra orden
         default: return 0;
         }
     }
@@ -128,11 +159,17 @@ private:
             }
             break;
         case 8: case 9: {
-            dpc[reg - 8] = value;
+            dpc[reg - 8] = value & 0xFFFFF8u;
+            if (reg == 8) { dpStart = true; dpc[1] = dpc[0]; }
+            else sendToRdp(dpc[1]);
             static bool s_logged = false;
-            if (!s_logged) { s_logged = true; RSP_LOGE("RSP: el microcodigo envia ordenes al RDP, que aqui no se ejecutan"); }
+            if (!s_logged && !rdp) { s_logged = true; RSP_LOGE("RSP: el microcodigo envia ordenes al RDP, que aqui no se ejecutan"); }
             break;
         }
+        case 11:
+            if (value & 1u) dpXbus = false;
+            if (value & 2u) dpXbus = true;
+            break;
         default: break;
         }
     }
@@ -217,11 +254,13 @@ private:
         switch (kind) {
         case 0: case 1: case 2: case 3: {
             const unsigned n = 1u << kind;
+            if (e + n <= 16u && (a & 0xFFFu) + n <= 0x1000u) { std::memcpy(v[vt] + e, dmem + (a & 0xFFFu), n); break; }
             for (unsigned i = e; i < std::min(e + n, 16u); ++i) v[vt][i] = mem(a++);
             break;
         }
         case 4: {
             const unsigned n = 16u - (a & 15u);
+            if (n == 16u && e == 0) { std::memcpy(v[vt], dmem + (a & 0xFFFu), 16); break; }
             for (unsigned i = e; i < std::min(e + n, 16u); ++i) v[vt][i] = mem(a++);
             break;
         }
@@ -271,8 +310,12 @@ private:
         const unsigned vt = (insn >> 16) & 31u, kind = (insn >> 11) & 31u, e = (insn >> 7) & 15u;
         uint32_t a = scaled(insn, r);
         switch (kind) {
-        case 0: case 1: case 2: case 3: for (unsigned i = e; i < e + (1u << kind); ++i) setMem(a++, v[vt][i & 15u]); break;
-        case 4: { const unsigned end = e + (16u - (a & 15u)); for (unsigned i = e; i < end; ++i) setMem(a++, v[vt][i & 15u]); break; }
+        case 0: case 1: case 2: case 3:
+            if (e + (1u << kind) <= 16u && (a & 0xFFFu) + (1u << kind) <= 0x1000u) { std::memcpy(dmem + (a & 0xFFFu), v[vt] + e, (size_t)1 << kind); break; }
+            for (unsigned i = e; i < e + (1u << kind); ++i) setMem(a++, v[vt][i & 15u]); break;
+        case 4: {
+            if ((a & 15u) == 0 && e == 0) { std::memcpy(dmem + (a & 0xFFFu), v[vt], 16); break; }
+            const unsigned end = e + (16u - (a & 15u)); for (unsigned i = e; i < end; ++i) setMem(a++, v[vt][i & 15u]); break; }
         case 5: {
             const unsigned end = e + (a & 15u), base = 16u - (a & 15u);
             a &= ~15u;
@@ -360,12 +403,31 @@ private:
         }
         const unsigned e = (insn >> 21) & 15u, vt = rt, vs = rd, vd = (insn >> 6) & 31u, fn = insn & 63u;
         int16_t s[8], t[8];
-        for (unsigned i = 0; i < 8; ++i) {
-            const unsigned from = e < 2 ? i : e < 4 ? (i & ~1u) | (e & 1u) : e < 8 ? (i & ~3u) | (e & 3u) : e & 7u;
-            s[i] = (int16_t)element(vs, i);
-            t[i] = (int16_t)element(vt, from);
-        }
+        lanesOf(vs, s);
+        if (e < 2) lanesOf(vt, t);
+        else if (e >= 8) { const int16_t only = (int16_t)element(vt, e & 7u); for (unsigned i = 0; i < 8; ++i) t[i] = only; }
+        else for (unsigned i = 0; i < 8; ++i) t[i] = (int16_t)element(vt, e < 4 ? (i & ~1u) | (e & 1u) : (i & ~3u) | (e & 3u));
         if (fn >= 48) { divideUnit(fn, e, vt, rd & 7u, vd, t); return; }
+        // Un bucle propio por orden: decidirla dentro de cada carril costaba tanto como la cuenta, y los juegos que
+        // dibujan con el RSP emulado (Factor 5) no llegaban a su ritmo
+        switch (fn) {
+#define RSP_LANES(n) case n: lanes<n>(e, vs, vd, s, t); return;
+#define RSP_LANES8(n) RSP_LANES(n) RSP_LANES(n + 1) RSP_LANES(n + 2) RSP_LANES(n + 3) RSP_LANES(n + 4) RSP_LANES(n + 5) RSP_LANES(n + 6) RSP_LANES(n + 7)
+        RSP_LANES8(0) RSP_LANES8(8) RSP_LANES8(16) RSP_LANES8(24) RSP_LANES8(32) RSP_LANES8(40)
+#undef RSP_LANES8
+#undef RSP_LANES
+        default: return;
+        }
+    }
+
+    void lanesOf(unsigned reg, int16_t* out) const {
+        uint16_t raw[8];
+        std::memcpy(raw, v[reg], 16);
+        for (unsigned i = 0; i < 8; ++i) out[i] = (int16_t)(uint16_t)((raw[i] >> 8) | (raw[i] << 8));
+    }
+
+    template <unsigned fn> void lanes(unsigned e, unsigned vs, unsigned vd, const int16_t* s, const int16_t* t) {
+        uint16_t result[8];
         for (unsigned i = 0; i < 8; ++i) {
             const int32_t a = s[i], b = t[i];
             const uint32_t ua = (uint16_t)a, ub = (uint16_t)b;
@@ -466,8 +528,9 @@ private:
             case 45: out = (uint16_t)~(a ^ b); low(out); break;
             default: low((uint16_t)(a + b)); break;  // ordenes sin definir: solo tocan el acumulador
             }
-            setElement(vd, i, out);
+            result[i] = (uint16_t)((out >> 8) | (out << 8));
         }
+        std::memcpy(v[vd], result, 16);
     }
 
     // VRCP / VRSQ / VMOV: un solo elemento; `t` es vt con la seleccion de elementos ya aplicada
@@ -501,11 +564,13 @@ private:
 
 }  // namespace
 
-bool rsp_lle_run_task(uint8_t* rdram, uint8_t* dmem) {
+bool rsp_lle_run_task(uint8_t* rdram, uint8_t* dmem, std::vector<uint32_t>* rdp) {
     static Rsp rsp;  // los registros vectoriales y la IMEM se conservan entre tareas, como en el chip
     static std::mutex mutex;
     std::lock_guard<std::mutex> lk(mutex);
+    rsp.rdp = rdp;
     const bool finished = rsp.run(rdram, dmem);
+    rsp.rdp = nullptr;
     if (!finished) {
         static int s_logs = 0;
         if (s_logs < 8) { ++s_logs; RSP_LOGE("RSP: el microcodigo no ha terminado"); }

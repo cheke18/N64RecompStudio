@@ -5,10 +5,12 @@
 #pragma once
 
 #include <stdint.h>
+#include <vector>
 
 // `dmem`: copia de los 4 KB de memoria de datos en orden big endian; entra con lo que escribio la CPU y sale con el
 // resultado. `rdram`: memoria del juego con las palabras invertidas. Devuelve false si el microcodigo no termina
-bool rsp_lle_run_task(uint8_t* rdram, uint8_t* dmem);
+// `rdp`: si no es nulo, recibe las ordenes que el microcodigo manda al RDP (DPC_START / DPC_END), en orden y ya copiadas
+bool rsp_lle_run_task(uint8_t* rdram, uint8_t* dmem, std::vector<uint32_t>* rdp = nullptr);
 
 // Instrucciones del RSP ejecutadas desde la ultima llamada
 uint64_t rsp_lle_take_count();

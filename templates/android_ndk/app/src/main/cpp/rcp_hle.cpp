@@ -1106,6 +1106,133 @@ static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool co
     g_texDirty = true;
 }
 
+// ---- Ordenes del RDP que genera un microcodigo emulado (rsp_lle) ------------------------------------------------------
+// Triangulo del RDP (0x08..0x0F): tres bordes en subpixeles y, segun los bits del codigo, color, textura y profundidad como
+// valor inicial mas derivadas. Se reconstruyen sus vertices y sigue el mismo camino que los demas triangulos
+static uint32_t g_primDepth = 0;  // G_SETPRIMDEPTH
+static uint32_t rdpTriangleWords(uint32_t op) { return 8u + ((op & 4u) ? 16u : 0u) + ((op & 2u) ? 16u : 0u) + ((op & 1u) ? 4u : 0u); }
+static void rdpTriangle(FrameBuild& f, const uint32_t* w) {
+    const uint32_t op = (w[0] >> 24) & 0x3Fu;
+    auto quarter = [](uint32_t v) { return (float)((int32_t)(v << 18) >> 18) / 4.f; };
+    auto edge = [](uint32_t v) { return (float)((int32_t)(v << 4) >> 4) / 65536.f; };
+    auto slope = [](uint32_t v) { return (float)((int32_t)(v << 2) >> 2) / 65536.f; };
+    const float yl = quarter(w[0]), ym = quarter(w[1] >> 16), yh = quarter(w[1]);
+    const float xl = edge(w[2]), dl = slope(w[3]), xh = edge(w[4]), dh = slope(w[5]), xm = edge(w[6]), dm = slope(w[7]);
+    if (!(yl > yh)) return;
+    const float y0 = std::floor(yh);  // los coeficientes valen en la linea entera donde empieza el triangulo
+    struct Attr { float base = 0.f, dx = 0.f, de = 0.f; };
+    auto pair = [](uint32_t whole, uint32_t fraction, bool high) {
+        const uint32_t v = high ? (whole & 0xFFFF0000u) | (fraction >> 16) : (whole << 16) | (fraction & 0xFFFFu);
+        return (float)(int32_t)v / 65536.f;
+    };
+    auto block = [&](const uint32_t* s, int k) {  // cuatro valores: enteros en s[0..3], fracciones en s[4..7], derivada por borde en s[8..]
+        const int at = k >> 1; const bool high = (k & 1) == 0;
+        return Attr{ pair(s[at], s[at + 4], high), pair(s[at + 2], s[at + 6], high), pair(s[at + 8], s[at + 12], high) };
+    };
+    const uint32_t* next = w + 8;
+    Attr shade[4], tex[3], depth;
+    const bool shaded = (op & 4u) != 0, textured = (op & 2u) != 0, zed = (op & 1u) != 0;
+    if (shaded) { for (int k = 0; k < 4; ++k) shade[k] = block(next, k); next += 16; }
+    if (textured) { for (int k = 0; k < 3; ++k) tex[k] = block(next, k); next += 16; }
+    if (zed) depth = { (int32_t)next[0] / 65536.f, (int32_t)next[1] / 65536.f, (int32_t)next[2] / 65536.f };
+
+    const int tile = (int)((w[0] >> 16) & 7u);
+    if (tile != g_texTile || textured != g_texOn) { g_texTile = tile; g_texOn = textured; g_texDirty = true; }
+    const uint32_t cyc = cycleType();
+    DrawState st = rdpState();
+    float fill[4] = { 1.f, 1.f, 1.f, 1.f };
+    if (cyc == 3u) {
+        st = DrawState{}; st.cc0 = CC_SHADE0; st.cc1 = CC_SHADE1;
+        fill[0] = g_fillR; fill[1] = g_fillG; fill[2] = g_fillB;
+        if (g_color32) { fill[0] = (g_fillWord >> 24) / 255.f; fill[1] = ((g_fillWord >> 16) & 0xFFu) / 255.f; fill[2] = ((g_fillWord >> 8) & 0xFFu) / 255.f; }
+    }
+    const bool primZ = (g_otherL & 4u) != 0;  // G_ZS_PRIM
+    st.depthTest = cyc < 2u && (zed || primZ) && (g_otherL & 0x30u);
+    st.depthCmp = st.depthTest && (g_otherL & 0x10u) != 0;
+    st.depthWrite = st.depthTest && (g_otherL & 0x20u) != 0;
+    st.decal = st.depthTest && ((g_otherL >> 10) & 3u) == ZMODE_DECAL;
+    if (st.depthTest) g_stats.zbTris++;
+    const bool useTexture = textured && cyc != 3u && (cyc == 2u || combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1));
+    bool two = false;
+    if (useTexture) {
+        two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2);
+        if (g_texDirty) {
+            g_curTex1 = 0;
+            if (two) { g_curTex1 = resolveTexture((g_texTile + 1) & 7); g_tex1W = g_texW; g_tex1H = g_texH; }
+            g_curTex = resolveTexture(g_texTile); g_texDirty = false;
+        }
+        st.tex = g_curTex; g_stats.texTris++;
+        if (two) st.tex1 = g_curTex1;
+    }
+    const bool persp = (g_otherH & OTHERH_TEXTPERSP) != 0;
+    const TileDesc& t0 = g_tiles[g_texTile]; const TileDesc& t1 = g_tiles[(g_texTile + 1) & 7];
+    const float half = linearFilter() && cyc != 2u ? 0.5f : 0.f;
+    const float ss0 = shiftScale(t0.shifts), ts0 = shiftScale(t0.shiftt), ss1 = shiftScale(t1.shifts), ts1 = shiftScale(t1.shiftt);
+    auto vertex = [&](float x, float y) {
+        const float down = y - y0, along = x - (xh + dh * down);
+        auto at = [&](const Attr& a) { return a.base + a.de * down + a.dx * along; };
+        auto color = [&](int k) { return shaded ? std::max(0.f, std::min(1.f, at(shade[k]) / 255.f)) : fill[k]; };
+        GlVertex q{ x / (g_screenW * 0.5f) - 1.f, 1.f - y / (g_screenH * 0.5f), 0.f, 1.f, color(0), color(1), color(2), color(3), 0.f, 0.f, 0.f, 0.f };
+        const float z = primZ ? (float)(g_primDepth >> 16) : at(depth);
+        q.z = std::max(-1.f, std::min(1.f, z / 16383.5f - 1.f));
+        if (useTexture) {
+            float s = at(tex[0]) / 32.f, t = at(tex[1]) / 32.f;
+            if (persp) {
+                const float inverse = std::max(at(tex[2]), 0.25f), k = 32768.f / inverse;
+                s *= k; t *= k; q.w = k;
+            }
+            q.u = (s * ss0 - t0.uls / 4.f + half) / g_texW; q.v = (t * ts0 - t0.ult / 4.f + half) / g_texH;
+            q.u1 = (s * ss1 - t1.uls / 4.f + half) / g_tex1W; q.v1 = (t * ts1 - t1.ult / 4.f + half) / g_tex1H;
+            q.x *= q.w; q.y *= q.w; q.z *= q.w;
+        }
+        return q;
+    };
+    auto major = [&](float y) { return xh + dh * (y - y0); };
+    const float middle = std::max(yh, std::min(yl, ym));
+    const float hTop = major(yh), mTop = xm + dm * (yh - y0), hMid = major(middle), hBottom = major(yl);
+    // Cada tramo se cierra con su propio borde menor: el superior acaba en XM y el inferior sale de XL
+    const float mMid = xm + dm * (middle - y0), lMid = xl, lBottom = xl + dl * (yl - middle);
+    auto triangle = [&](float ax, float ay, float bx, float by, float cx, float cy) {
+        if (std::fabs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) < 0.002f) return;
+        const GlVertex v[3] = { vertex(ax, ay), vertex(bx, by), vertex(cx, cy) };
+        appendVerts(f, st, v, 3);
+    };
+    const bool sharpTop = std::fabs(hTop - mTop) < 0.75f, sharpBottom = std::fabs(hBottom - lBottom) < 0.75f;
+    if (middle > yh && middle < yl && sharpTop && sharpBottom) { triangle(hTop, yh, lMid, middle, hBottom, yl); return; }  // lo normal
+    if (middle > yh) { triangle(hTop, yh, mTop, yh, mMid, middle); triangle(hTop, yh, mMid, middle, hMid, middle); }
+    if (yl > middle) { triangle(hMid, middle, lMid, middle, lBottom, yl); triangle(hMid, middle, lBottom, yl, hBottom, yl); }
+}
+
+// Suma de control de los primeros 4 KB de un microcodigo grafico, con memoria de los ultimos vistos
+static uint32_t microcodeCrc(const uint8_t* rdram, uint32_t text) {
+    text &= 0x007FFFF8u;
+    if (text == 0 || text + 4096u > 0x00800000u) return 0;
+    static uint32_t s_at[4] = {}, s_head[4][4] = {}, s_crc[4] = {}; static int s_next = 0;
+    uint32_t head[4]; std::memcpy(head, rdram + text, 8); std::memcpy(head + 2, rdram + text + 0x800u, 8);
+    for (int i = 0; i < 4; ++i) if (s_at[i] == text && !std::memcmp(s_head[i], head, 16)) return s_crc[i];
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < 4096u; ++i) { crc ^= rdram[text + i]; for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u))); }
+    crc = ~crc;
+    const int slot = s_next++ & 3;
+    s_at[slot] = text; std::memcpy(s_head[slot], head, 16); s_crc[slot] = crc;
+    static int s_logs = 0;
+    if (s_logs < 12) { ++s_logs; RCP_LOGI("RCP microcodigo grafico: suma %08X", crc); }
+    return crc;
+}
+
+// Microcodigos propios que solo se pueden dibujar emulando el RSP
+extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
+    if (!rdram) return 0;
+    const uint32_t crc = microcodeCrc(rdram, rcp_hle_read_dmem(0xFD0u));
+#ifdef N64_WINDOWS
+    static const bool s_all = std::getenv("N64_LLE") != nullptr;  // depuracion: todos los graficos con el RSP emulado
+    if (s_all) return 1;
+#endif
+    static const uint32_t kOwn[] = { 0x23FEF05Fu, 0x6859BF8Eu, 0xDA51CCDBu };  // Factor 5: Battle for Naboo, Indiana Jones, Rogue Squadron
+    for (uint32_t known : kOwn) if (known == crc) return 1;
+    return 0;
+}
+
 // La seccion de datos del microcodigo lleva su nombre: "RSP SW Version: 2.0..." (Fast3D),
 // "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2)
 static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
@@ -1151,18 +1278,56 @@ extern "C" void rcp_hle_submit_rdp_list(const uint8_t* rdram, uint32_t physAddr,
     g_rdpListAddr = 0; g_rdpListBytes = 0;
 }
 
+// Ordenes del microcodigo emulado, con el codigo de las de siempre (0xC0 | orden) y los rectangulos con textura en tres pasos
+static std::vector<uint32_t> g_stream;  // protegido por g_parseMutex; vacio = no hay
+extern "C" void rcp_hle_submit_rdp_stream(const uint8_t* rdram, const uint32_t* words, size_t count) {
+    if (!rdram || !words || count < 2u) { g_taskFullSync = true; return; }
+    {
+        std::lock_guard<std::mutex> parseLock(g_parseMutex);
+        g_stream.clear(); g_stream.reserve(count + 64u);
+        for (size_t at = 0; at + 1u < count;) {
+            const uint32_t op = (words[at] >> 24) & 0x3Fu;
+            if (op >= 0x08u && op <= 0x0Fu) {
+                const uint32_t size = rdpTriangleWords(op);
+                if (at + size > count) break;
+                g_stream.push_back((words[at] & 0x00FFFFFFu) | (op << 24));
+                g_stream.insert(g_stream.end(), words + at + 1, words + at + size);
+                at += size;
+            } else if (op == 0x24u || op == 0x25u) {
+                if (at + 4u > count) break;
+                const uint32_t rect[6] = { (words[at] & 0x00FFFFFFu) | ((0xC0u | op) << 24), words[at + 1], 0xE1000000u, words[at + 2], 0xF1000000u, words[at + 3] };
+                g_stream.insert(g_stream.end(), rect, rect + 6);
+                at += 4u;
+            } else {
+                g_stream.push_back((words[at] & 0x00FFFFFFu) | ((op ? (0xC0u | op) : 0u) << 24));
+                // Las direcciones del RDP son fisicas: sin segmentos
+                g_stream.push_back(op >= 0x3Du ? (0x80000000u | (words[at + 1] & 0x007FFFFFu)) : words[at + 1]);
+                at += 2u;
+            }
+        }
+        g_stream.insert(g_stream.end(), 6u, 0u);
+    }
+    rcp_hle_submit_task(rdram, 0x00800000u);
+    std::lock_guard<std::mutex> parseLock(g_parseMutex);
+    g_stream.clear();
+}
+
 extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     std::lock_guard<std::mutex> parseLock(g_parseMutex);
-    const bool rdpList = g_rdpListAddr != 0;
-    if (!rdram || !(rdramSize >= 0x00800000u) || (!rdpList && rcp_hle_read_dmem(0xFC0u) != 1u)) return;
+    const bool rdpList = g_rdpListAddr != 0, stream = !rdpList && !g_stream.empty();
+    if (!rdram || !(rdramSize >= 0x00800000u) || (!rdpList && !stream && rcp_hle_read_dmem(0xFC0u) != 1u)) return;
     uint32_t rawDl = rdpList ? (0x80000000u | g_rdpListAddr) : rcp_hle_read_dmem(0xFF0u), dlAddr = rdpList ? g_rdpListAddr : resolveAddr(rawDl);
-    if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
+    if (stream) { rawDl = 0; dlAddr = 0; }
+    else if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
+    const uint32_t streamBytes = stream ? (uint32_t)g_stream.size() * 4u : 0u;
+    // El estado del RDP sigue de una tarea a otra: el microcodigo no lo repite
+    struct { uint32_t cc0, cc1, l, h, color, depth; bool wide; Scissor scissor; } kept = { g_cc0, g_cc1, g_otherL, g_otherH, g_colorImg, g_depthImg, g_color32, g_scissor };
     PerfScope perfSubmit(g_perfSubmitNs); if (!rdpList) ++g_perfTasks;
     if (!rdpList) g_taskFullSync = true;
-    const Ucode ucode = rdpList ? g_lastUcode : detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
+    const Ucode ucode = rdpList || stream ? g_lastUcode : detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
     if (!rdpList) g_lastUcode = ucode;
     bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
-    g_dkr = (ucode == UCODE_FAST3D && !rdpList) ? dkrMicrocode(rdram, rcp_hle_read_dmem(0xFD0u)) : 0;
+    g_dkr = (ucode == UCODE_FAST3D && !rdpList && !stream) ? dkrMicrocode(rdram, rcp_hle_read_dmem(0xFD0u)) : 0;
     g_dkrMtxBase = g_dkrVtxBase = g_dkrNext = 0; g_dkrBillboard = false;
     // Fast3D preliminar de Wave Race 64 y Shadows of the Empire: G_VTX lleva (n << 9 | 16n - 1) y los indices van x5.
     // Se reconoce por esa longitud: en el Fast3D normal es multiplo de 16
@@ -1178,6 +1343,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_color32 = false; g_stats = {};
     g_drawImage = g_paintImage = 0;
     g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
+    if (stream) {
+        g_cc0 = kept.cc0; g_cc1 = kept.cc1; g_otherL = kept.l; g_otherH = kept.h; g_colorImg = kept.color; g_depthImg = kept.depth;
+        g_color32 = kept.wide; g_scissor = kept.scissor;
+    }
+    auto command = [&](uint32_t at) { return stream ? (at / 4u < g_stream.size() ? g_stream[at / 4u] : 0u) : rdBE32(rdram, at); };
     FrameBuild frame; frame.verts.reserve(8192);
     if (!rdpList && !g_listVerts.empty()) {  // el borrado que la CPU envio por el RDP antes de esta tarea
         frame.verts = std::move(g_listVerts); frame.batches = std::move(g_listBatches); g_listVerts.clear(); g_listBatches.clear();
@@ -1187,10 +1357,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
     bool sawFullSync = false, cleanEnd = false;
     int limit = rdpList ? (int)(g_rdpListBytes / 8u) : -1, stkLimit[18] = {0};  // ordenes que quedan de una lista llamada por longitud (G_DMA_DL de Rare)
-    while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768)) {
+    while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768 && !stream)) {
+        if (stream && pc + 8u > streamBytes) { cleanEnd = true; break; }
         if (limit == 0) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } cleanEnd = true; break; }
         if (limit > 0) --limit;
-        uint32_t w0 = rdBE32(rdram, pc), w1 = rdBE32(rdram, pc+4); pc += 8; uint8_t op = (uint8_t)(w0 >> 24);
+        uint32_t w0 = command(pc), w1 = command(pc+4); pc += 8; uint8_t op = (uint8_t)(w0 >> 24);
 #ifdef N64_WINDOWS
         {   // depuracion: que comandos grafico envia el juego (histograma de codigos, cada 400 tareas)
             static uint32_t s_hist[256]; static uint32_t s_tasks = 0, s_lastTask = ~0u;
@@ -1206,7 +1377,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         }
 #endif
         if (op == 0xE9u) sawFullSync = true;  // G_RDPFULLSYNC
-        if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
+        if (stream) {
+            if (op >= 0x08u && op <= 0x0Fu) { rdpTriangle(frame, g_stream.data() + (pc - 8u) / 4u); pc += rdpTriangleWords(op) * 4u - 8u; continue; }
+        } else if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
             const Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
             f2 = next == UCODE_F3DEX2; ex = next == UCODE_F3DEX; g_f3dex2 = f2;
         } else if (f2 && g_s2dex && op >= 0x01u && op <= 0x0Bu) {  // objetos 2D: fondos y carga de paletas
@@ -1303,6 +1476,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBCu && (w0&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
             else if (op == 0xBCu && (w0&0xFFu)==2u) g_numDirLights = std::max(0, std::min((int)((w1 - 0x80000000u)/32u) - 1, 7));  // G_MW_NUMLIGHT
         }
+        if (op == 0xEEu) g_primDepth = w1;   // G_SETPRIMDEPTH
         if (op == 0xF9u) g_blendColor = w1;  // G_SETBLENDCOLOR (Banjo-Kazooie: siempre 0,0,0 con alfa 0x80, el umbral del alfa)
         if (op == 0xFAu) { g_primColor = w1; g_primLod = (uint8_t)(w0 & 0xFFu); }  // G_SETPRIMCOLOR (RGBA, LOD)
         else if (op == 0xF8u) g_fogColor = w1;                    // G_SETFOGCOLOR
@@ -1313,8 +1487,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             g_isRect = true;                                        // rastreador para rectangulos 2D con textura (textos/dialogos)
             // S,T y DsDx,DtDy llegan en los dos comandos siguientes (G_RDPHALF_*: su codigo cambia segun el microcodigo)
             auto isHalf = [](uint32_t c) { return c == 0xB4u || c == 0xB3u || c == 0xB2u || c == 0xE1u || c == 0xF1u; };
-            if (pc + 16 <= 0x00800000u && isHalf(rdBE32(rdram, pc) >> 24) && isHalf(rdBE32(rdram, pc + 8) >> 24)) {
-                texRect(frame, w0, w1, rdBE32(rdram, pc + 4), rdBE32(rdram, pc + 12), op == 0xE5u);
+            if (pc + 16 <= 0x00800000u && isHalf(command(pc) >> 24) && isHalf(command(pc + 8) >> 24)) {
+                texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 g_isRect = false;                                  // reset del rastreador despues de dibujar el rectangulo
                 pc += 16;
             }

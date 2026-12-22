@@ -24,7 +24,8 @@ bool isGuest();         // el hilo nativo actual es un OSThread del planificador
 uint32_t currentKey();  // direccion fisica de su OSThread, 0 si no lo es
 
 // Alta (o reanudacion) de un OSThread al llamar a osStartThread. Devuelve true si hay que lanzar su hilo nativo
-bool start(uint32_t key);
+// `pointer`: la direccion virtual con la que el juego nombra la estructura (la que queda en __osRunningThread)
+bool start(uint32_t key, uint32_t pointer = 0);
 void adopt(uint32_t key, std::unique_lock<std::mutex>& lk);  // el hilo nativo recien creado espera su primer turno
 void exit();                                                  // el hilo actual termina
 void stop(std::unique_lock<std::mutex>& lk, uint32_t key);    // osStopThread; si es el actual, vuelve al reanudarlo

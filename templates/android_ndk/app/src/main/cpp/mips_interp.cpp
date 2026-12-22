@@ -10,6 +10,7 @@
 
 #include "n64_mmio.h"
 #include "libultra_sig.h"
+#include "guest_sched.h"
 
 #define INTERP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 #define INTERP_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "N64RecompPort", __VA_ARGS__)
@@ -52,9 +53,10 @@ struct Frame { uint32_t pc; uint32_t ra; };
 thread_local Frame t_frames[kMaxDepth];
 thread_local size_t t_depth = 0;
 thread_local uint32_t t_pendingTarget = 0;
+thread_local recomp_context* t_guestContext = nullptr;  // registros del hilo del juego que corre en este hilo nativo
 thread_local uint32_t t_fcr31 = 0;
-thread_local uint32_t t_cp0[11] = {};  // registros de la TLB: Index(0), EntryLo0/1(2,3), Context(4), PageMask(5), Wired(6), BadVAddr(8), EntryHi(10)
-thread_local uint32_t t_tlbRandom = 31;
+uint32_t t_cp0[11] = {};  // registros de la TLB: Index(0), EntryLo0/1(2,3), Context(4), PageMask(5), Wired(6), BadVAddr(8), EntryHi(10)
+uint32_t t_tlbRandom = 31;  // del procesador, no de cada hilo: solo corre el que tiene el turno
 inline bool isTlbRegister(unsigned rd) { return rd == 0 || rd == 2 || rd == 3 || rd == 4 || rd == 5 || rd == 6 || rd == 8 || rd == 10; }
 
 inline uint64_t sext32(uint32_t v) { return (uint64_t)(int64_t)(int32_t)v; }
@@ -71,8 +73,29 @@ recomp_func_t* noopFunction() {
     return noop;
 }
 
+// Codigo enlazado en una ventana de la TLB que conserva los 28 bits bajos (Factor 5: 0x40001234 -> RAM 0x1234): la funcion
+// recompilada de KSEG0 es la misma, y sus `jal` tambien valen. 0 si `vram` no es de una ventana asi
+inline uint32_t identityAlias(uint32_t vram) {
+    if (vram >= 0x80000000u || n64_vram_shift || g_n64TlbUsed == 0) return 0;
+    const uint32_t p = n64_tlb_lookup(vram);
+    return p >= 0x400u && p < 0x00800000u && ((p ^ vram) & 0x0FFFFFFFu) == 0 ? (0x80000000u | p) : 0u;
+}
+
+// Un `jal` del codigo recompilado conserva los 4 bits altos de KSEG0, pero el juego corre desde una ventana de la TLB
+// (0x40000000 -> RAM 0) y llama a codigo paginado mas alla de la RAM: 0x810D5428 es 0x410D5428. 0 si no hay ventana
+inline uint32_t windowAlias(uint32_t vram) {
+    if (vram < 0x80800000u || vram >= 0xA0000000u || g_n64TlbUsed == 0) return 0;
+    for (uint32_t i = 0; i < g_n64TlbUsed; ++i) {
+        const N64TlbPage& page = g_n64TlbPages[i];
+        if (page.size >= 0x00100000u && page.start < 0x80000000u && ((page.start ^ page.paddr) & 0x0FFFFFFFu) == 0u)
+            return (page.start & 0xF0000000u) | (vram & 0x0FFFFFFFu);
+    }
+    return 0;
+}
+
 // Funcion recompilada que corresponde a lo que hay ahora en `vram`, o nullptr
 recomp_func_t* nativeAt(uint32_t vram) {
+    if (const uint32_t alias = identityAlias(vram)) vram = alias;
     recomp_func_t* fn = get_function((int32_t)vram);
     if (!fn || fn == noopFunction()) return nullptr;
     if (n64_function_matches && !n64_function_matches(vram)) return nullptr;
@@ -190,6 +213,8 @@ public:
     bool stopAtReturn = false;  // longjmp del juego dentro de una restauracion: se detiene en su `jr ra` dejando $ra cargado
     Cpu(uint8_t* rdramIn, recomp_context* ctxIn) : rdram(rdramIn), ctx(ctxIn), r(&ctxIn->r0), f(&ctxIn->f0) {}
 
+    bool miss(uint32_t vaddr) { return tlbRefill(vaddr); }
+
     void run(uint32_t entry) {
         const uint64_t savedRa = r[31];
         r[31] = sext32(kReturn);
@@ -203,7 +228,7 @@ public:
         uint32_t loops = 0;
         while (pc != kReturn) {
             uint32_t insn = 0;
-            if (!fetch(rdram, pc, insn)) { fail(pc, 0, "direccion sin codigo"); break; }
+            if (!fetch(rdram, pc, insn) && !(tlbRefill(pc) && fetch(rdram, pc, insn))) { fail(pc, 0, "direccion sin codigo"); break; }
             uint32_t target = 0, link = 0;
             const Flow flow = step(insn, pc, target, link);
             r[0] = 0;
@@ -213,7 +238,7 @@ public:
             else if (flow == Flow::Jump || flow == Flow::Call || flow == Flow::Branch) {
                 if (link) r[link] = sext32(pc + 8);
                 uint32_t slot = 0, unusedTarget = 0, unusedLink = 0;
-                if (!fetch(rdram, pc + 4, slot) || step(slot, pc + 4, unusedTarget, unusedLink) != Flow::Next) { fail(pc + 4, slot, "hueco de retardo"); break; }
+                if ((!fetch(rdram, pc + 4, slot) && !(tlbRefill(pc + 4) && fetch(rdram, pc + 4, slot))) || step(slot, pc + 4, unusedTarget, unusedLink) != Flow::Next) { fail(pc + 4, slot, "hueco de retardo"); break; }
                 r[0] = 0;
                 ++executed;
                 if (flow == Flow::Branch) {
@@ -232,6 +257,7 @@ public:
                     if (target == (uint32_t)savedRa || !fetch(rdram, target, probe)) break;
                 }
                 jumpedFrom = pc;
+                if (target >= 0x80800000u) if (const uint32_t alias = windowAlias(target)) target = alias;
                 if (!hasMemory(target) && !(tlbRefill(target) && hasMemory(target))) { fail(pc, insn, "salto fuera de la memoria"); break; }
                 if (flow == Flow::Call) {
                     if (recomp_func_t* fn = nativeAt(target)) {
@@ -247,7 +273,7 @@ public:
                     }
                 } else {
                     // `jr ra` es un retorno dentro del codigo invitado; los demas saltos pueden ir a una funcion nativa
-                    recomp_func_t* fn = isReturn ? nullptr : nativeAt(target);
+                    recomp_func_t* fn = isReturn || inRefill ? nullptr : nativeAt(target);
                     if (fn) {  // salto de cola: al volver se retorna a quien nos llamo
                         if (depth < kMaxDepth) t_frames[depth].pc = pc;
                         fn(rdram, ctx);
@@ -294,7 +320,7 @@ private:
     // con su propio refill en el vector 0x80000000, que escribe la entrada con `tlbwr` y trae la pagina de la ROM). Se ejecuta
     // el vector con BadVAddr / Context / EntryHi como los deja la consola, hasta `eret`. true si lo ejecuto entero
     bool tlbRefill(uint32_t vaddr) {
-        if (inRefill || inException || vaddr >= 0x80000000u || g_n64TlbUsed == 0) return false;
+        if (inRefill || inException || (vaddr >= 0x80000000u && vaddr < 0xC0000000u) || g_n64TlbUsed == 0) return false;
         uint32_t first = 0;
         if (!fetch(rdram, 0x80000000u, first) || (first >> 16) != 0x3C1Au) return false;  // el vector empieza con `lui k0`
         g_dynamicCode.store(true, std::memory_order_relaxed);
@@ -305,8 +331,14 @@ private:
         epc = vaddr;
         exceptionStatus = ctx->status_reg | 2u;  // EXL
         inRefill = true; inException = true; refillDone = false;
+        const bool interrupts = gsched::interruptsEnabled();
+        gsched::interrupts(false);  // dentro de la excepcion no hay relevo
         causeNow = 2u << 2;  // TLBL
-        run(0x80000000u);
+        // Si ya hay una entrada para ese par de paginas y solo le falta esta mitad, la consola no pasa por el refill: va directa
+        // al vector general. Con el refill quedaban dos entradas del mismo par y, al reutilizar el marco, el pager solo anulaba
+        // una: Battle for Naboo ejecutaba una pagina con el contenido de otra
+        const bool present = n64_tlb_demand && !(n64_tlb_probe(vaddr & 0xFFFFE000u) & 0x80000000u);
+        if (present) refillDone = true; else run(0x80000000u);
         bool general = false;
         if (refillDone && n64_tlb_lookup(vaddr) == 0xFFFFFFFFu) {
             // El refill dejo la entrada invalida (pagina aun sin traer): la repeticion del acceso es un fallo "TLB invalida",
@@ -315,6 +347,7 @@ private:
             run(0x80000180u);
         }
         inRefill = false; inException = false;
+        gsched::interrupts(interrupts);
         epc = savedEpc; exceptionStatus = savedStatus; causeNow = savedCause;
         static int s_logs = 0;
         if (s_logs < 12) { ++s_logs; INTERP_LOGI("Interprete: fallo de TLB en 0x%08X atendido por el juego (%s%s)", vaddr, general ? "refill + general, " : "refill, ", refillDone ? "eret" : "sin eret"); }
@@ -666,8 +699,27 @@ extern "C" void n64_interp_call_if_changed(uint8_t* rdram, recomp_context* ctx, 
     ctx->r2 = 0;
 }
 
+// Registros con los que atender un fallo de TLB del codigo recompilado (el manejador del juego guarda y restaura en su pila)
+extern "C" void n64_set_guest_context(recomp_context* ctx) { t_guestContext = ctx; }
+
+extern "C" uint32_t n64_tlb_demand = 0;
+// Acceso a memoria virtual sin pagina con un juego que pagina por su cuenta (n64_vaddr_to_paddr)
+extern "C" uint32_t n64_tlb_miss(uint32_t vaddr) {
+    static thread_local bool t_busy = false;
+    if (t_busy || !t_guestContext || vaddr < 0x1000u) return 0xFFFFFFFFu;
+    t_busy = true;
+    recomp_context scratch = *t_guestContext;
+    const bool done = Cpu(n64_rdram_base, &scratch).miss(vaddr);
+    t_busy = false;
+    return done ? n64_tlb_lookup(vaddr) : 0xFFFFFFFFu;
+}
+
 extern "C" void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
     vram = virtualCode(vram);
+    if (vram >= 0x80800000u && vram < 0xA0000000u) {
+        vram = windowAlias(vram);
+        if (!vram) { ctx->r2 = 0; return; }
+    }
     if (logOnce(vram)) INTERP_LOGI("Interprete: codigo sin recompilar en 0x%08X", vram);
     n64_trace_func(vram);
     if (applyLibultraHook(rdram, ctx, vram) == 2) return;
@@ -712,8 +764,11 @@ extern "C" recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn) {
     // sin dar ninguna otra senal. Con codigo enlazado por TLB (vramShift) la direccion no dice donde esta en RAM
     const bool found = fn && fn != noopFunction() &&
         ((n64_vram_shift && !g_dynamicCode.load(std::memory_order_relaxed)) || !n64_function_matches || n64_function_matches(vram));
-    const uint32_t at = virtualCode(vram);
-    const bool code = !found && looksLikeCode(n64_rdram_base, at);
+    if (!found && vram < 0x80000000u) if (recomp_func_t* native = identityAlias(vram) ? nativeAt(vram) : nullptr) return native;
+    uint32_t at = virtualCode(vram);
+    if (!found && at >= 0x80800000u) if (const uint32_t alias = windowAlias(at)) at = alias;
+    const bool paged = n64_tlb_demand && (at < 0x80000000u || at >= 0xC0000000u) && n64_tlb_lookup(at) == 0xFFFFFFFFu && n64_tlb_miss(at) != 0xFFFFFFFFu;
+    const bool code = !found && (paged || looksLikeCode(n64_rdram_base, at));
     n64_log_jalr(vram, found || code);
     if (found) return fn;
     if (!code) return noopFunction();

@@ -14,6 +14,10 @@ uint32_t rcp_hle_read_dmem(uint32_t offset);
 void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize);
 // Lista de comandos del RDP enviada por la CPU (DPC_START/DPC_END): direccion fisica y bytes
 void rcp_hle_submit_rdp_list(const uint8_t* rdram, uint32_t physAddr, uint32_t bytes);
+// Tarea grafica con un microcodigo que no se traduce a alto nivel: 1 si hay que emularla (rsp_lle) y pasar aqui sus ordenes
+int rcp_hle_needs_rsp(const uint8_t* rdram);
+// Ordenes que el microcodigo emulado mando al RDP (palabras de 32 bits), triangulos con sus coeficientes incluidos
+void rcp_hle_submit_rdp_stream(const uint8_t* rdram, const uint32_t* words, size_t count);
 void rcp_hle_render_gl(int viewportW, int viewportH);
 uint32_t rcp_hle_get_draw_calls(void);
 uint32_t rcp_hle_color_image(void);  // framebuffer en el que dibujo la ultima tarea grafica

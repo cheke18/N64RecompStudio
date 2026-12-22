@@ -574,6 +574,19 @@ namespace
                     break;
                 }
             }
+            // Una rutina de hardware no calcula en coma flotante: si hay cuentas, es codigo del juego que solo toca el bit FR de
+            // Status o la cache (Battle for Naboo: la inversa de la matriz de la camara, vacia, dejaba la mision sin mundo)
+            if (hardware)
+            {
+                uint32_t sums = 0;
+                for (uint32_t i = 0; i < words && sums < 4u; ++i)
+                {
+                    const uint32_t insn = word(start + i * 4ull), format = (insn >> 21) & 31u;
+                    if ((insn >> 26) == 17u && (format == 16u || format == 17u) && (insn & 63u) < 4u) ++sums;
+                    if (insn == 0x03E00008u) break;
+                }
+                if (sums >= 4u) hardware = false;
+            }
             out[m[1].str()] = { words, hash, word(start), word(start + 4), hardware };
         }
         return out;
@@ -2689,6 +2702,16 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 {
                     // Codigo que el juego carga por su cuenta (Top Gear Hyper-Bike copia a 0x803F0000 la rutina que prepara
                     // los mandos). Al llamarlo ya esta en memoria: al interprete
+                    char call[64];
+                    std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8Xu); }", vram);
+                    ++cover.interpreted;
+                    return call;
+                }
+                else if (isStatic && vram >= 0x80800000u && vram < 0xA0000000u)
+                {
+                    // Mas alla de la RAM: el juego corre desde una ventana de la TLB (Factor 5: 0x40000000) y sus `jal` saltan a codigo
+                    // que pagina de la ROM (0x410D5428); con los 4 bits altos de KSEG0 parece fuera de la memoria. El interprete
+                    // lo busca en la ventana y, si no la hay, no hace nada (como la rutina vacia de antes)
                     char call[64];
                     std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8Xu); }", vram);
                     ++cover.interpreted;

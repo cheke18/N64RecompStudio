@@ -17,6 +17,7 @@ using Clock = std::chrono::steady_clock;
 
 struct Thread {
     uint32_t key = 0;
+    uint32_t pointer = 0;  // como la nombra el juego: puede ser una direccion de la TLB
     Wait wait = Wait::None;
     uint32_t queue = 0;
     uint64_t order = 0;  // antiguedad entre los de igual prioridad
@@ -66,6 +67,35 @@ Thread* best(const Thread* excluded) {
     return found;
 }
 
+// __osRunningThread del juego. libultra guarda seguidos el hilo centinela { next = 0, pri = -1 }, __osRunQueue (que aqui
+// siempre apunta al centinela: las colas de hilos no se usan), __osActiveQueue y __osRunningThread. Hay juegos que la leen
+// para saber que hilo son (Battle for Naboo: sin ella mandaba la respuesta de su gestor de pak a un hilo nulo y giraba)
+uint32_t g_runningSlot = 0;  // direccion fisica de __osRunningThread, 0 = sin encontrar
+int g_runningScans = 0;
+bool sentinelAt(uint32_t p) {
+    const uint32_t queue = (uint32_t)word(p + 8u);
+    if (word(p) != 0 || word(p + 4u) != -1 || (queue & 0x007FFFFFu) != p) return false;
+    const uint32_t top = queue >> 29;
+    return top == 4u || (top != 0u && top < 4u);  // KSEG0 o una ventana de la TLB
+}
+void findRunningSlot() {
+    if (g_runningSlot || g_runningScans >= 16) return;
+    ++g_runningScans;
+    for (uint32_t p = 0x400u; p < 0x007FFFE0u; p += 4u) {
+        if (!sentinelAt(p)) continue;
+        const uint32_t active = (uint32_t)word(p + 12u) & 0x007FFFFFu;
+        bool known = false;  // la cabeza de la lista de hilos creados: uno de los que ya conocemos
+        for (const Thread* t : g_threads) if (t->key == active) known = true;
+        if (!known) continue;
+        g_runningSlot = p + 16u;
+        __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", "__osRunningThread del juego en 0x%06X", g_runningSlot);
+        return;
+    }
+}
+void publishRunning(const Thread* t) {
+    if (g_runningSlot && t->pointer && sentinelAt(g_runningSlot - 16u)) n64_mem_write32(g_ram, (uint64_t)(0x80000000u + g_runningSlot), t->pointer);
+}
+
 // Si nadie tiene el turno, se entrega al listo de mayor prioridad
 void schedule() {
     if (g_running) return;
@@ -73,6 +103,7 @@ void schedule() {
         g_running = next;
         g_preempt = false;  // es el de mayor prioridad: cualquier aviso anterior era para otro
         next->wait = Wait::None;
+        publishRunning(next);
         next->cv.notify_one();
     }
 }
@@ -108,15 +139,18 @@ bool active() { return g_active.load(std::memory_order_relaxed); }
 bool isGuest() { return t_self != nullptr; }
 uint32_t currentKey() { return t_self ? t_self->key : 0u; }
 
-bool start(uint32_t key) {
+bool start(uint32_t key, uint32_t pointer) {
     if (Thread* t = find(key)) {  // ya existe: osStartThread solo reanuda uno detenido
         if (t->stopped) { t->stopped = false; t->order = ++g_order; }
+        if (pointer) t->pointer = pointer;
         return false;
     }
     auto* t = new Thread;
     t->key = key;
+    t->pointer = pointer;
     t->order = ++g_order;
     g_threads.push_back(t);
+    findRunningSlot();
     return true;
 }
 

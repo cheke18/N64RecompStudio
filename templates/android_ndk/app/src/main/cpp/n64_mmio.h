@@ -19,6 +19,11 @@ typedef struct { uint32_t start, size, paddr; } N64TlbPage;
 extern N64TlbPage g_n64TlbPages[N64_TLB_PAGES];
 extern uint32_t g_n64TlbUsed;  // ranuras a revisar; 0 = nada mapeado
 
+// 1 cuando el juego instala su propio refill de la TLB (vector 0x80000000 distinto del general) y escribe la TLB el mismo:
+// una pagina sin mapear la trae su codigo. n64_tlb_miss (mips_interp.cpp) lo ejecuta y da la direccion fisica o 0xFFFFFFFF
+extern uint32_t n64_tlb_demand;
+uint32_t n64_tlb_miss(uint32_t vaddr);
+
 // Direccion fisica de una direccion mapeada, o 0xFFFFFFFF si ninguna pagina la cubre
 static inline uint32_t n64_tlb_lookup(uint32_t vaddr) {
     for (uint32_t i = 0; i < g_n64TlbUsed; ++i) {
@@ -33,6 +38,10 @@ static inline uint32_t n64_vaddr_to_paddr(uint32_t vaddr) {
     if ((vaddr < 0x80000000u || vaddr >= 0xC0000000u) && g_n64TlbUsed != 0) {  // KUSEG y KSEG2 (Paper Mario: 0xE0200000)
         const uint32_t mapped = n64_tlb_lookup(vaddr);
         if (mapped != 0xFFFFFFFFu) return mapped;
+        if (n64_tlb_demand) {
+            const uint32_t loaded = n64_tlb_miss(vaddr);
+            if (loaded != 0xFFFFFFFFu) return loaded;
+        }
     }
     return vaddr;
 }

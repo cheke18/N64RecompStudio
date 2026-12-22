@@ -73,6 +73,8 @@ static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_
 
 // Lo define func_table.c: direccion de las funciones menos la de su codigo en RAM (juegos de Acclaim enlazados en 0x00200000 + RAM)
 extern "C" const uint32_t n64_vram_shift;
+extern "C" void n64_set_guest_context(recomp_context* ctx);
+static void detectTlbDemand();
 static uint32_t g_entryPoint = 0x80000400u;
 static uint32_t g_entryGp = 0;  // $gp que fija entry.s (se salta: el recompilador entra directo en bootproc)
 static bool g_entryViaInterp = false;  // el arranque es un trozo de codigo del cartucho sin funcion recompilada: lo ejecuta el interprete
@@ -258,6 +260,7 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
 
     tl_threadId = id; LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); for(int i=0;i<5;++i){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK #%d: t5Fn=0x%08X lastFn=0x%08X dma=%u sp=%u draws=%u", i+1, g_lastThread5Fn.load(), g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); } }).detach(); }
     savestate::threadBegin(key, &tctx);
+    n64_set_guest_context(&tctx);
     adoptScheduledThread(key);
     if (N64_SIGSETJMP() == 0) {
         t_inCpu = 1;
@@ -302,7 +305,9 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
         // conserva la direccion virtual: desde KSEG0 sus llamadas caerian 1 MiB mas arriba
         if (mapped < 0x00800000u && ((mapped ^ entry) & 0x0FFFFFFFu) == 0) entry = 0x80000000u | mapped;
     }
-    const bool tlbCode = entry < 0x80000000u && g_n64TlbUsed != 0 && n64_tlb_lookup(entry) < 0x00800000u;
+    // Con paginacion propia la pagina de la entrada puede no estar aun: la trae el refill del juego al ejecutarla
+    const bool paged = n64_tlb_demand != 0 && (entry & 3u) == 0 && ((entry >= 0x1000u && entry < 0x80000000u) || entry >= 0xC0000000u);
+    const bool tlbCode = paged || (entry < 0x80000000u && g_n64TlbUsed != 0 && n64_tlb_lookup(entry) < 0x00800000u);
     if (!tlbCode && !isCodeAddress(entry)) { LOGI("osCreateThread ignorado: entry=0x%08X (TLB %u paginas)", entry, g_n64TlbUsed); return; }
     {
         std::lock_guard<std::mutex> lk(g_osThreadMutex);
@@ -401,7 +406,7 @@ static std::atomic<bool> g_supports60{ false };
 static std::atomic<uint32_t> g_newFrames{ 0 };         // cambios de framebuffer visible desde la ultima medida
 
 extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
-    uint32_t taskVaddr = (uint32_t)ctx->r4;
+    uint32_t taskVaddr = tlbRam((uint32_t)ctx->r4);
     g_loadedSpTaskAddr = taskVaddr;
     uint32_t phys = taskVaddr & 0x007FFFFFu;
     if (phys + 0x40u <= 0x00800000u) {
@@ -438,6 +443,26 @@ static void emulateRspTask(uint8_t* rdram) {
         rcp_hle_write_dmem(at, ((uint32_t)dmem[at] << 24) | ((uint32_t)dmem[at + 1] << 16) | ((uint32_t)dmem[at + 2] << 8) | dmem[at + 3]);
 }
 
+// Graficos con un microcodigo propio (Factor 5): se emula el RSP y sus ordenes para el RDP se dibujan como las demas
+static void emulateGraphicsTask(uint8_t* rdram) {
+    static std::vector<uint32_t> s_commands;  // con g_rspMutex tomado
+    s_commands.clear();
+    uint8_t dmem[0x1000];
+    for (uint32_t at = 0; at < 0x1000u; at += 4) {
+        const uint32_t w = rcp_hle_read_dmem(at);
+        dmem[at] = (uint8_t)(w >> 24); dmem[at + 1] = (uint8_t)(w >> 16); dmem[at + 2] = (uint8_t)(w >> 8); dmem[at + 3] = (uint8_t)w;
+    }
+    const uint64_t started = perfNowNs();
+    rsp_lle_run_task(rdram, dmem, &s_commands);
+    g_rspNs += perfNowNs() - started; ++g_rspTasks;
+    for (uint32_t at = 0; at < 0x1000u; at += 4)
+        rcp_hle_write_dmem(at, ((uint32_t)dmem[at] << 24) | ((uint32_t)dmem[at + 1] << 16) | ((uint32_t)dmem[at + 2] << 8) | dmem[at + 3]);
+    rcp_hle_submit_rdp_stream(rdram, s_commands.data(), s_commands.size());
+}
+
+// El RSP trabaja mientras los demas hilos del juego siguen: SP_STATUS no puede decir "parado" hasta que acabe. libultra lo
+// mira antes de copiar la cabecera de la tarea siguiente, y la de otro hilo pisaba la DMEM en uso (Battle for Naboo)
+static std::atomic<bool> g_rspBusy{ false };
 static std::mutex g_rspMutex;  // hay un solo RSP: una tarea cada vez
 
 // Ejecuta la tarea cuya cabecera esta en DMEM (0xFC0) y avisa como las interrupciones SP y DP.
@@ -450,15 +475,18 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
     // En la consola el RSP trabaja a la vez que la CPU. Dibujar o emular un microcodigo lleva varios milisegundos:
     // con el turno retenido, los demas hilos del juego esperaban (Zelda perdia retrazos de su hilo de audio en las
     // escenas cargadas y el sonido se cortaba)
-    const bool emulated = needsRspEmulation(type);
+    const bool emulated = needsRspEmulation(type), ownGraphics = type == 1u && !emulated && rcp_hle_needs_rsp(rdram);
     bool detached = false;
     if (gsched::isGuest() && (emulated || type == 1u)) {
         std::unique_lock<std::mutex> lk(g_mqMutex);
+        g_rspBusy = true;
         detached = gsched::detach(lk);
     }
     if (emulated) emulateRspTask(rdram);
+    else if (ownGraphics) emulateGraphicsTask(rdram);
     else if (type == 1u) rcp_hle_submit_task(rdram, 0x00800000u);   // M_GFXTASK
     else if (type == 2u) audio_hle_run_task(rdram, data, bytes);    // M_AUDTASK
+    g_rspBusy = false;
     rsp.unlock();
     if (detached) {
         std::unique_lock<std::mutex> lk(g_mqMutex);
@@ -493,7 +521,7 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
 }
 
 extern "C" void n64_os_sp_task_start_go(uint8_t* rdram, recomp_context* ctx) {
-    const uint32_t a0 = (uint32_t)ctx->r4;  // r4 llega extendido en signo a 64 bits
+    const uint32_t a0 = tlbRam((uint32_t)ctx->r4);  // r4 llega extendido en signo a 64 bits
     const uint32_t taskVaddr = (a0 >= 0x80000400u && a0 < 0x80800000u) ? a0 : g_loadedSpTaskAddr;
     {
         std::unique_lock<std::mutex> rsp(g_rspMutex);
@@ -535,8 +563,8 @@ extern "C" void n64_os_cont_start_read_data(uint8_t* rdram, recomp_context* ctx)
     // La lectura tarda: Cruis'n USA marca "lectura en curso" antes de pedirla y su hilo principal espera a verla puesta
     // y luego quitada. Avisando al instante nunca la veia y se quedaba en la pantalla de copyright
     // El aviso es el del evento SI: Chopper Attack lee en la misma cola los retrazos y distingue por el mensaje registrado
-    const uint32_t message = siEventMessage((uint32_t)ctx->r4);
-    if (!scheduleSiMessage((uint32_t)ctx->r4, message)) {
+    const uint32_t message = siEventMessage(tlbRam((uint32_t)ctx->r4));
+    if (!scheduleSiMessage(tlbRam((uint32_t)ctx->r4), message)) {
         recomp_context msg{};
         msg.r4 = ctx->r4;
         msg.r5 = (gpr)(int32_t)message;
@@ -546,7 +574,7 @@ extern "C" void n64_os_cont_start_read_data(uint8_t* rdram, recomp_context* ctx)
 }
 
 extern "C" void n64_os_cont_get_read_data(uint8_t* rdram, recomp_context* ctx) {
-    const uint32_t pads = (uint32_t)ctx->r4;
+    const uint32_t pads = tlbRam((uint32_t)ctx->r4);
     if (!isRdramRange(pads, 24)) return;
     uint16_t buttons; int8_t sx, sy;
     readController(buttons, sx, sy);
@@ -1231,7 +1259,7 @@ static void timerThreadMain() {
 }
 
 extern "C" void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx) {  // (OSTimer*, countdown, interval, cola, mensaje)
-    const uint32_t timer = (uint32_t)ctx->r4;
+    const uint32_t timer = tlbRam((uint32_t)ctx->r4);
     if (timer < 0x80000400u || timer >= 0x807FFFE0u) { ctx->r2 = -1; return; }
     auto arg = [&](uint32_t at) { return (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + at)); };
     uint64_t countdown = ((uint64_t)(uint32_t)ctx->r6 << 32) | (uint32_t)ctx->r7;
@@ -1239,7 +1267,7 @@ extern "C" void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx) {  // (OST
     // tardo en llegar la lectura del mando, y tras un tiron del PC no volvia a leerlo nunca. Se dispara enseguida
     if ((int64_t)countdown < 0) countdown = 46875u;
     const uint64_t interval = ((uint64_t)arg(0x10) << 32) | arg(0x14);
-    const uint32_t mq = arg(0x18), msg = arg(0x1C);
+    const uint32_t mq = tlbRam(arg(0x18)), msg = arg(0x1C);
     {
         std::lock_guard<std::mutex> lk(g_timerMutex);
         for (size_t i = 0; i < g_timers.size();) if (g_timers[i].addr == timer) g_timers.erase(g_timers.begin() + (std::ptrdiff_t)i); else ++i;
@@ -1377,6 +1405,7 @@ extern "C" void n64_os_start_thread(uint8_t* rdram, recomp_context* ctx) {  // (
     const uint32_t thread = tlbRam((uint32_t)ctx->r4);
     if (thread < 0x80000400u || thread >= 0x807FFFE0u || !gsched::active()) return;
     const uint32_t key = thread & 0x007FFFFFu;
+    detectTlbDemand();
     OsThreadInfo info{};
     {
         std::lock_guard<std::mutex> lk(g_osThreadMutex);
@@ -1386,7 +1415,7 @@ extern "C" void n64_os_start_thread(uint8_t* rdram, recomp_context* ctx) {  // (
     }
     std::unique_lock<std::mutex> lk(g_mqMutex);
     n64_mem_write16(rdram, thread + 0x10u, 2u);  // OS_STATE_RUNNABLE
-    if (gsched::start(key)) std::thread(runOsThreadEntry, key, info.id, info.entry, info.arg, info.sp).detach();
+    if (gsched::start(key, (uint32_t)ctx->r4)) std::thread(runOsThreadEntry, key, info.id, info.entry, info.arg, info.sp).detach();
     gsched::signal();
     if (gsched::isGuest()) { gsched::checkpoint(lk); return; }
     // Desde el arranque (todavia sin hilo actual) libultra despacha y no vuelve nunca. Si volviera, el codigo de arranque
@@ -1482,6 +1511,8 @@ extern "C" void n64_os_get_count(uint8_t* rdram, recomp_context* ctx) {  // regi
 
 extern "C" {
     int32_t* section_addresses = g_section_addresses;
+    // El bit FR (26) no cambia nada aqui: el codigo recompilado guarda siempre $f(n) impar en la mitad alta de $f(n-1), que
+    // para numeros de 32 bits es un hueco propio igual que con FR=1 (Battle for Naboo lo activa en su producto de matrices)
     void cop0_status_write(recomp_context* ctx, gpr value) { if (ctx) ctx->status_reg = (uint32_t)value; }
     gpr cop0_status_read(recomp_context* ctx) { return ctx ? (gpr)ctx->status_reg : 0; }
     void switch_error(const char* f, uint32_t v, uint32_t j) { LOGE("switch_error %s 0x%08X 0x%08X", f ? f : "?", v, j); }
@@ -1602,10 +1633,20 @@ extern "C" void n64_tlb_fault(uint8_t* rdram, uint32_t vaddr) {
 // registros de CP0 tal como quedan en la consola
 // Entradas que el juego escribio con tlbwi / tlbwr, tambien las invalidas (un refill propio deja una entrada sin pagina y el
 // pager la busca despues con tlbp para escribirla en su sitio: Indiana Jones)
+// El juego escribe la TLB por su cuenta y tiene su propio refill. Se mira al escribirla y al crear hilos: Battle for Naboo
+// escribe su unica entrada fija antes de instalar los vectores
+static void detectTlbDemand() {
+    if (n64_tlb_demand || !g_rdram || !g_interpWritesTlb.load(std::memory_order_relaxed)) return;
+    const uint32_t* vectors = (const uint32_t*)g_rdram;  // libultra pone el mismo salto en los dos vectores; quien pagina, no
+    if ((vectors[0] >> 16) != 0x3C1Au || (vectors[0] == vectors[0x60] && vectors[1] == vectors[0x61])) return;
+    n64_tlb_demand = 1;
+    LOGI("TLB: el juego trae sus paginas con su propio refill (%08X %08X)", vectors[0], vectors[1]);
+}
 struct TlbShadow { uint32_t hi = 0, mask = 0; bool used = false; };
 static TlbShadow g_tlbShadow[64];
 extern "C" void n64_tlb_write(uint32_t index, uint32_t pageMask, uint32_t entryHi, uint32_t lo0, uint32_t lo1) {
     g_interpWritesTlb.store(true, std::memory_order_relaxed);
+    detectTlbDemand();
     if (index < 64u) g_tlbShadow[index] = { entryHi & 0xFFFFE000u, pageMask, true };
     auto paddr = [](uint32_t lo) { return (lo & 2u) ? (lo >> 6) << 12 : 0xFFFFFFFFu; };  // bit 1: pagina valida
     setTlbEntry(index, pageMask, entryHi, paddr(lo0), paddr(lo1));
@@ -1653,9 +1694,14 @@ extern "C" void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx) {
 #else
     LOGI("osUnmapTLBAll (%u paginas)", g_n64TlbUsed);
 #endif
+    // El bucle baja hasta la entrada 1 (`bne`): la 0 sigue en la consola. Con los juegos que escriben la TLB por su cuenta es el
+    // mapa fijo de su codigo (Battle for Naboo: 0x40000000 -> RAM; borrarla detenia el juego)
+    const TlbShadow first = g_tlbShadow[0];
+    const N64TlbPage keep[2] = { g_n64TlbPages[0], g_n64TlbPages[1] };
     g_n64TlbUsed = 0;
     for (TlbShadow& e : g_tlbShadow) e.used = false;
     std::memset(g_n64TlbPages, 0, sizeof(g_n64TlbPages));
+    if (first.used) { g_tlbShadow[0] = first; g_n64TlbPages[0] = keep[0]; g_n64TlbPages[1] = keep[1]; g_n64TlbUsed = 2; }
 }
 
 extern "C" void n64_os_probe_tlb(uint8_t* rdram, recomp_context* ctx) {  // direccion fisica, o -1
@@ -1739,7 +1785,7 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     if (paddr == 0x0430000Cu) return g_miMask.load();
     if (paddr >= 0x04000000u && paddr < 0x04001000u) return rcp_hle_read_dmem(paddr);
     if (paddr == 0x04001000u) return g_spImemWord;
-    if (paddr == 0x04040010u) return 0x0001; // SP_STATUS_HALT (tarea RCP lista)
+    if (paddr == 0x04040010u) return g_rspBusy.load() ? 0x0000u : 0x0001u;  // SP_STATUS_HALT
     if (paddr == 0x04500004u) return aiRemaining();  // AI_LEN
     if (paddr == 0x0450000Cu) {  // AI_STATUS: DMA_ON (bit 25), DMA_BUSY (bit 30), FIFO_FULL (bit 31)
         uint32_t st = g_aiControl.load() ? 0x02000000u : 0u;
@@ -2195,6 +2241,7 @@ static void cpuThreadMain() {
     }
     g_cpuRunning = true;
     savestate::threadBegin(0, &ctx);
+    n64_set_guest_context(&ctx);
     t_bootContext = true;
     if (N64_SIGSETJMP() == 0) {
         t_inCpu = 1;
