@@ -1600,14 +1600,21 @@ extern "C" void n64_tlb_fault(uint8_t* rdram, uint32_t vaddr) {
 
 // tlbwi / tlbwr y tlbp ejecutados por el interprete (el osMapTLB del codigo sin recompilar, Acclaim), con los
 // registros de CP0 tal como quedan en la consola
+// Entradas que el juego escribio con tlbwi / tlbwr, tambien las invalidas (un refill propio deja una entrada sin pagina y el
+// pager la busca despues con tlbp para escribirla en su sitio: Indiana Jones)
+struct TlbShadow { uint32_t hi = 0, mask = 0; bool used = false; };
+static TlbShadow g_tlbShadow[64];
 extern "C" void n64_tlb_write(uint32_t index, uint32_t pageMask, uint32_t entryHi, uint32_t lo0, uint32_t lo1) {
     g_interpWritesTlb.store(true, std::memory_order_relaxed);
+    if (index < 64u) g_tlbShadow[index] = { entryHi & 0xFFFFE000u, pageMask, true };
     auto paddr = [](uint32_t lo) { return (lo & 2u) ? (lo >> 6) << 12 : 0xFFFFFFFFu; };  // bit 1: pagina valida
     setTlbEntry(index, pageMask, entryHi, paddr(lo0), paddr(lo1));
     static int s_logs = 0;
     if ((lo0 | lo1) & 2u) if (s_logs < 12) { ++s_logs; LOGI("TLB escrita #%u: vaddr=0x%08X mascara=0x%X lo0=0x%08X lo1=0x%08X", index, entryHi, pageMask, lo0, lo1); }
 }
 extern "C" uint32_t n64_tlb_probe(uint32_t entryHi) {  // indice de la entrada que cubre la pagina, o el bit 31
+    for (uint32_t i = 0; i < 64u; ++i)
+        if (g_tlbShadow[i].used && ((entryHi ^ g_tlbShadow[i].hi) & 0xFFFFE000u & ~g_tlbShadow[i].mask) == 0u) return i;
     for (uint32_t i = 0; i + 1 < g_n64TlbUsed; i += 2)
         for (uint32_t half = 0; half < 2; ++half)
             if ((entryHi & 0xFFFFE000u) - g_n64TlbPages[i + half].start < g_n64TlbPages[i + half].size) return i / 2;
@@ -1625,14 +1632,17 @@ extern "C" void n64_os_map_tlb(uint8_t* rdram, recomp_context* ctx) {  // (index
 extern "C" void n64_os_unmap_tlb(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
     const uint32_t index = (uint32_t)ctx->r4;
+    if (index < 64u) g_tlbShadow[index].used = false;
     if (index < N64_TLB_PAGES / 2) g_n64TlbPages[index * 2].size = g_n64TlbPages[index * 2 + 1].size = 0;
 }
 
 extern "C" void n64_os_unmap_tlb_range(uint8_t* rdram, recomp_context* ctx) {  // (primera, ultima) entradas, ambas incluidas
     (void)rdram;
     const uint32_t first = (uint32_t)ctx->r4, last = (uint32_t)ctx->r5;
-    for (uint32_t index = first; index <= last && index < N64_TLB_PAGES / 2; ++index)
+    for (uint32_t index = first; index <= last && index < N64_TLB_PAGES / 2; ++index) {
+        if (index < 64u) g_tlbShadow[index].used = false;
         g_n64TlbPages[index * 2].size = g_n64TlbPages[index * 2 + 1].size = 0;
+    }
 }
 
 extern "C" void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx) {
@@ -1644,6 +1654,7 @@ extern "C" void n64_os_unmap_tlb_all(uint8_t* rdram, recomp_context* ctx) {
     LOGI("osUnmapTLBAll (%u paginas)", g_n64TlbUsed);
 #endif
     g_n64TlbUsed = 0;
+    for (TlbShadow& e : g_tlbShadow) e.used = false;
     std::memset(g_n64TlbPages, 0, sizeof(g_n64TlbPages));
 }
 

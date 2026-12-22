@@ -53,9 +53,9 @@ thread_local Frame t_frames[kMaxDepth];
 thread_local size_t t_depth = 0;
 thread_local uint32_t t_pendingTarget = 0;
 thread_local uint32_t t_fcr31 = 0;
-thread_local uint32_t t_cp0[11] = {};  // registros de la TLB: Index(0), EntryLo0/1(2,3), PageMask(5), Wired(6), EntryHi(10)
+thread_local uint32_t t_cp0[11] = {};  // registros de la TLB: Index(0), EntryLo0/1(2,3), Context(4), PageMask(5), Wired(6), BadVAddr(8), EntryHi(10)
 thread_local uint32_t t_tlbRandom = 31;
-inline bool isTlbRegister(unsigned rd) { return rd == 0 || rd == 2 || rd == 3 || rd == 5 || rd == 6 || rd == 10; }
+inline bool isTlbRegister(unsigned rd) { return rd == 0 || rd == 2 || rd == 3 || rd == 4 || rd == 5 || rd == 6 || rd == 8 || rd == 10; }
 
 inline uint64_t sext32(uint32_t v) { return (uint64_t)(int64_t)(int32_t)v; }
 
@@ -232,7 +232,7 @@ public:
                     if (target == (uint32_t)savedRa || !fetch(rdram, target, probe)) break;
                 }
                 jumpedFrom = pc;
-                if (!hasMemory(target)) { fail(pc, insn, "salto fuera de la memoria"); break; }
+                if (!hasMemory(target) && !(tlbRefill(target) && hasMemory(target))) { fail(pc, insn, "salto fuera de la memoria"); break; }
                 if (flow == Flow::Call) {
                     if (recomp_func_t* fn = nativeAt(target)) {
                         if (depth < kMaxDepth) t_frames[depth].pc = pc;
@@ -263,6 +263,7 @@ public:
             else if (flow == Flow::Syscall) {
                 if (!enterException(pc)) { fail(pc, insn, "syscall sin manejador"); break; }
             }
+            else if (flow == Flow::Eret && inRefill) { refillDone = true; break; }
             else { fail(pc, insn, "instruccion no soportada"); break; }
             if (executed >= 0x40000u) { g_executed.fetch_add(executed, std::memory_order_relaxed); executed = 0; n64_spin_yield(); }
         }
@@ -276,7 +277,8 @@ private:
     recomp_context* ctx;
     uint64_t* r;
     fpr* f;
-    bool inException = false;
+    bool inException = false, inRefill = false, refillDone = false;
+    uint32_t causeNow = kCauseSyscall;
     uint32_t epc = 0, exceptionStatus = 0;
     uint32_t jumpedFrom = 0;  // ultimo salto, para el diagnostico
     bool keepRa = false;
@@ -286,6 +288,37 @@ private:
             INTERP_LOGE("Interprete: %s en 0x%08X (0x%08X), salto desde 0x%08X, v0=0x%08X a0=0x%08X t0=0x%08X t3=0x%08X ra=0x%08X", what, pc, insn,
                         jumpedFrom, (uint32_t)r[2], (uint32_t)r[4], (uint32_t)r[8], (uint32_t)r[11], (uint32_t)r[31]);
         r[2] = 0;
+    }
+
+    // Fallo de TLB al saltar a codigo virtual sin pagina (Factor 5, Indiana Jones y Battle for Naboo: paginacion bajo demanda
+    // con su propio refill en el vector 0x80000000, que escribe la entrada con `tlbwr` y trae la pagina de la ROM). Se ejecuta
+    // el vector con BadVAddr / Context / EntryHi como los deja la consola, hasta `eret`. true si lo ejecuto entero
+    bool tlbRefill(uint32_t vaddr) {
+        if (inRefill || inException || vaddr >= 0x80000000u || g_n64TlbUsed == 0) return false;
+        uint32_t first = 0;
+        if (!fetch(rdram, 0x80000000u, first) || (first >> 16) != 0x3C1Au) return false;  // el vector empieza con `lui k0`
+        g_dynamicCode.store(true, std::memory_order_relaxed);
+        t_cp0[8] = vaddr;
+        t_cp0[10] = vaddr & 0xFFFFE000u;
+        t_cp0[4] = (t_cp0[4] & 0xFF800000u) | (((vaddr >> 13) & 0x7FFFFu) << 4);
+        const uint32_t savedEpc = epc, savedStatus = exceptionStatus, savedCause = causeNow;
+        epc = vaddr;
+        exceptionStatus = ctx->status_reg | 2u;  // EXL
+        inRefill = true; inException = true; refillDone = false;
+        causeNow = 2u << 2;  // TLBL
+        run(0x80000000u);
+        bool general = false;
+        if (refillDone && n64_tlb_lookup(vaddr) == 0xFFFFFFFFu) {
+            // El refill dejo la entrada invalida (pagina aun sin traer): la repeticion del acceso es un fallo "TLB invalida",
+            // que atiende el vector general (0x80000180): el pager del juego trae la pagina y la escribe con `tlbwi`
+            refillDone = false; general = true;
+            run(0x80000180u);
+        }
+        inRefill = false; inException = false;
+        epc = savedEpc; exceptionStatus = savedStatus; causeNow = savedCause;
+        static int s_logs = 0;
+        if (s_logs < 12) { ++s_logs; INTERP_LOGI("Interprete: fallo de TLB en 0x%08X atendido por el juego (%s%s)", vaddr, general ? "refill + general, " : "refill, ", refillDone ? "eret" : "sin eret"); }
+        return refillDone;
     }
 
     // Ejecuta el vector de excepciones del juego con Cause = syscall y EPC = `pc`; al volver, `pc` es el destino
@@ -531,7 +564,7 @@ private:
                 r[2] = keep;
             }
             else if (rd == 12) value = inException ? exceptionStatus : ctx->status_reg;
-            else if (rd == 13) value = inException ? kCauseSyscall : 0u;
+            else if (rd == 13) value = inException ? causeNow : 0u;
             else if (rd == 14) value = epc;
             else if (isTlbRegister(rd)) value = t_cp0[rd];
             r[rt] = sext32(value);
