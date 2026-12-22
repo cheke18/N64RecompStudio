@@ -151,6 +151,9 @@ static bool g_memBackgrounds = false;  // el juego ha usado alguna vez un fondo 
 static bool g_splitFrames = false;             // protegido por g_parseMutex
 static bool g_submittedRetain = false;         // protegido por g_triMutex
 static std::atomic<uint32_t> g_viSwaps{ 0 };   // cambios del origen que lee el VI
+// Michael Owen's WLS 2000 (ZSortp) dibuja cada pantalla de sus menus una sola vez y despues solo lo que cambia
+static std::atomic<bool> g_keepSurface{ false };
+static uint32_t g_takenSeq = 0;                // ultima entrega recogida para pintar (protegido por g_triMutex)
 
 // Empieza el cuadro pendiente de `image`: en su hueco, en uno libre o en el mas antiguo. `pixels` = 0: sin fondo
 static MemoryFrame* claimMemoryFrame(uint32_t image, uint32_t pixels) {
@@ -1291,7 +1294,9 @@ extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
     if (s_all) return 1;
 #endif
     static const uint32_t kOwn[] = { 0x23FEF05Fu, 0x6859BF8Eu, 0xDA51CCDBu,   // Factor 5: Battle for Naboo, Indiana Jones, Rogue Squadron
-                                       0x553538CCu };                            // Boss Game: World Driver Championship
+                                       0x553538CCu,                              // Boss Game: World Driver Championship
+                                       0xFD73A805u };                            // ZSortp: Michael Owen's WLS 2000
+    if (crc == 0xFD73A805u) g_keepSurface = true;
     for (uint32_t known : kOwn) if (known == crc) return 1;
     return 0;
 }
@@ -1637,6 +1642,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         }
         s_image = g_drawImage; s_swaps = swaps;
     }
+    if (g_keepSurface.load()) g_splitFrames = true;
     MemoryFrame* over = nullptr;  // la tarea dibuja sobre un fondo de la RDRAM que aun no se ha presentado
     for (MemoryFrame& m : g_memFrames) if (m.pending && m.image == g_drawImage && m.verts.size() < 200000u) over = &m;
     if (over && over->pixels == 0u && ++over->tasks > (g_splitFrames ? 64u : 8u)) { over->pending = false; over = nullptr; }  // el VI no lo muestra
@@ -1682,7 +1688,12 @@ extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
         if (shown->batches.empty()) return;
         {
             std::lock_guard<std::mutex> lk(g_triMutex);
-            g_submittedTris = std::move(shown->verts); g_submittedBatches = std::move(shown->batches); ++g_submitSeq;
+            if (g_splitFrames && g_submittedRetain && g_takenSeq != g_submitSeq && g_submittedTris.size() < 200000u) {
+                // La entrega anterior aun no se ha pintado: se suman, o se perderia lo que solo se dibuja una vez
+                for (DrawBatch b : shown->batches) { b.first += (GLint)g_submittedTris.size(); g_submittedBatches.push_back(b); }
+                g_submittedTris.insert(g_submittedTris.end(), shown->verts.begin(), shown->verts.end());
+            } else { g_submittedTris = std::move(shown->verts); g_submittedBatches = std::move(shown->batches); }
+            ++g_submitSeq;
             g_submittedRetain = g_splitFrames;
         }
         shown->verts.clear(); shown->batches.clear();
@@ -1814,7 +1825,7 @@ void main(){
             if (bytes > s_vboCap) s_vboCap = bytes * 2;
             glBufferData(GL_ARRAY_BUFFER, s_vboCap, nullptr, GL_STREAM_DRAW);  // almacen nuevo: no esperar al cuadro anterior
             glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, g_submittedTris.data());
-            s_batches = g_submittedBatches; s_uploadedSeq = g_submitSeq; s_retain = g_submittedRetain;
+            s_batches = g_submittedBatches; s_uploadedSeq = g_takenSeq = g_submitSeq; s_retain = g_submittedRetain;
             if (s_evictions != g_evictions) {  // liberar la memoria de video de las texturas descartadas
                 s_evictions = g_evictions;
                 for (size_t i = 0; i < s_glTex.size(); ++i)

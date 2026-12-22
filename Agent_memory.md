@@ -1098,3 +1098,10 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - **Sin mando:** la funcion empieza 3 instrucciones antes del prologo (`lui; lbu; lui; addiu sp`); el analizador cortaba en el prologo, la entrada real quedaba interpretada y leia el PIF vacio. `dropLatePrologues` (RomAnalyzer.cpp) no parte ahi. Ademas la firma de osContGetReadData ya no exige `lbu $t7`.
 - **21 fps en vez de 30:** reparte cada cuadro en unas 7 tareas graficas y cada aviso DP tardaba 4 ms. Las siguientes del mismo retrazo avisan a los 0,5 ms (main.cpp `scheduleDpInterrupt`).
 - **A vigilar en el barrido:** `dropLatePrologues` cambia el reparto de funciones al reexportar, y el aviso DP afecta a todo juego con varias listas por retrazo.
+
+## (85) 22-dic-2026 - Michael Owen's WLS 2000 (NWKX) jugable en Windows: menus completos y partido a 30 fps
+
+- **Blanco:** microcodigo ZSortp (suma `FD73A805`), no se interpretaba; va al RSP emulado (`kOwn` en rcp_hle.cpp).
+- **Menus casi negros** (solo el elemento que se movia): dibuja cada pantalla entera una vez y despues solo lo que cambia. Con ese microcodigo la superficie se conserva (`g_keepSurface` activa `g_splitFrames`) y una entrega aun sin pintar se suma a la siguiente en vez de sustituirla.
+- Mando: la cruceta izquierda/derecha elige equipo en el menu previo; sin eso no hay nada marcado (no es un fallo).
+- **A vigilar en el barrido:** solo afecta a `FD73A805`; la suma de entregas pendientes afecta tambien a los juegos con cuadros repartidos.
