@@ -876,10 +876,14 @@ namespace
 
     // Rutinas setjmp / longjmp propias del juego (los procesos de Hudson: Bomberman, Mario Party), reconocidas por su
     // codigo: guardan o cargan $ra, $sp y $s0-$s7 en la estructura que apunta $a0. Nombre -> desplazamiento de $ra
-    void findGuestSetjmp(const std::filesystem::path& dir, std::map<std::string, int>& setjmps, std::map<std::string, int>& longjmps)
+    // `swaps`: cambio de proceso en una sola rutina (Mortal Kombat Mythologies, motor de Midway): guarda $ra, $sp y $s0-$s7 en la
+    // estructura de $a1, llama a las rutinas que desactivan y restauran las interrupciones y carga los mismos registros de la de $a0.
+    // Su longjmp tambien llama a esas rutinas (`jal`) y por eso no cumplia el patron de hoja: carga $ra y $s0-$s7 por $a0 y $sp por $s0
+    void findGuestSetjmp(const std::filesystem::path& dir, std::map<std::string, int>& setjmps, std::map<std::string, int>& longjmps, std::map<std::string, int>& swaps)
     {
         std::error_code ec;
         const std::regex saved(R"((sw|lw)\s+\$(ra|sp|s[0-7]), (0x[0-9A-Fa-f]+|-?\d+)\(\$a0\))");
+        const std::regex savedA1(R"((sw|lw)\s+\$(ra|sp|s[0-7]), (0x[0-9A-Fa-f]+|-?\d+)\(\$a1\))");
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
         {
             if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
@@ -891,8 +895,9 @@ namespace
                 const size_t next = code.find(start, at + start.size());
                 const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
                 at = next;
+                const bool hasCalls = body.find(": jal") != std::string::npos;
                 if (body.size() > 12000 || body.find("$s7, ") == std::string::npos || body.find("($a0)") == std::string::npos ||
-                    body.find(": jal") != std::string::npos)
+                    (hasCalls && (body.size() > 4000 || body.find(": jr          $ra") == std::string::npos)))
                     continue;
                 std::set<std::string> stores, loads;
                 int storedRa = -1, loadedRa = -1;
@@ -903,11 +908,31 @@ namespace
                     if ((*it)[2] == "ra") (store ? storedRa : loadedRa) = static_cast<int>(std::strtol((*it)[3].str().c_str(), nullptr, 0));
                 }
                 const std::string name = body.substr(start.size(), body.find('(') - start.size());
+                if (hasCalls)
+                {
+                    std::set<std::string> stores1;
+                    int storedRa1 = -1;
+                    for (std::sregex_iterator it(body.begin(), body.end(), savedA1), end; it != end; ++it)
+                        if ((*it)[1] == "sw") {
+                            stores1.insert((*it)[2].str());
+                            if ((*it)[2] == "ra") storedRa1 = static_cast<int>(std::strtol((*it)[3].str().c_str(), nullptr, 0));
+                        }
+                    if (stores.empty() && loads.size() == 9 && loadedRa >= 0 && body.find("lw          $sp, ") != std::string::npos) {
+                        if (stores1.size() == 10 && storedRa1 == loadedRa) swaps[name] = loadedRa;
+                        else if (stores1.empty()) longjmps[name] = loadedRa;
+                    }
+                    continue;
+                }
                 if (stores.size() == 10 && storedRa >= 0) setjmps[name] = storedRa;
                 else if (loads.size() == 10 && loadedRa >= 0) longjmps[name] = loadedRa;
             }
         }
-        if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); }
+        if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); swaps.clear(); }
+        for (auto it = swaps.begin(); it != swaps.end();) {  // el cambio necesita el longjmp que usa su misma estructura
+            bool found = false;
+            for (const auto& lj : longjmps) found = found || lj.second == it->second;
+            it = found ? std::next(it) : swaps.erase(it);
+        }
     }
 
     // Cambio de proceso propio en una sola rutina (WWF Attitude, ECW Hardcore Revolution), cuando esta y su longjmp son destinos
@@ -1876,8 +1901,8 @@ return false;
 if (!next("Adaptando el código C recompilado", 0.15f, 0.7f)) return false;
 std::map<std::string, std::string> guards;
 StaticCoro staticCoro;  // cambio de proceso propio del motor (Acclaim)
-std::map<std::string, int> setjmps, longjmps;
-findGuestSetjmp(recompOutputDir, setjmps, longjmps);
+std::map<std::string, int> setjmps, longjmps, swaps;
+findGuestSetjmp(recompOutputDir, setjmps, longjmps, swaps);
 guestSetjmpFound = !setjmps.empty();
 {
     std::filesystem::path image = std::filesystem::path(recompOutputDir) / "recomp_rom.z64";
@@ -1899,6 +1924,7 @@ const std::regex stackStore(R"(// 0x[0-9A-F]+: sw\s+\$sp, \S+\(\$(?!sp)\w+\))"),
     stackJump(R"(// 0x[0-9A-F]+: jr\s+\$(?!ra)\w+)");
 for (const auto& found : setjmps) logs.push_back("setjmp del juego: " + found.first);
 for (const auto& found : longjmps) logs.push_back("longjmp del juego: " + found.first);
+for (const auto& found : swaps) logs.push_back("Cambio de proceso del juego (guarda en $a1, carga de $a0): " + found.first);
 // Enlazador en ejecucion de Rare (Jet Force Gemini, Mickey's Speedway USA): las llamadas a un modulo sin cargar van a
 // una funcion que busca el modulo segun desde donde la llaman (`addiu $t5, $ra, -8`). El codigo recompilado no rellena
 // $ra: se escribe antes de cada llamada a esas funciones
@@ -1940,7 +1966,7 @@ return false;
                 std::set<std::string> jumpVariables;
                 bool inSwitch = false, inSaver = false, switchJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
-                bool needsCoro = !setjmps.empty() || !stack.switches.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
+                bool needsCoro = !setjmps.empty() || !swaps.empty() || !stack.switches.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
                 uint32_t lastJal = 0;
                 // `div` / `divu` con divisor 0: la CPU no se detiene (LO = -1 o 1, HI = dividendo) y el compilador del juego comprueba
                 // el divisor despues (`bne rt, zero; break 7`); el division del PC si lo hacia, y cerraba el hilo del juego (NHL Breakaway)
@@ -1983,6 +2009,13 @@ return false;
                         const auto jump = longjmps.find(name);
                         if (jump != longjmps.end())
                             lineC += " if (n64_longjmp(rdram, ctx, " + name + ", " + std::to_string(jump->second) + "u)) return;";
+                        const auto swapFn = swaps.find(name);
+                        if (swapFn != swaps.end())
+                        {
+                            std::string longjmpName;
+                            for (const auto& lj : longjmps) if (lj.second == swapFn->second) { longjmpName = lj.first; break; }
+                            lineC += " { n64_swap_context(rdram, ctx, 0x" + hexAddr + "u, " + longjmpName + ", " + std::to_string(swapFn->second) + "u); return; }";
+                        }
                         inSwitch = stack.switches.count(name) != 0;
                         inSaver = inSwitch || stack.savers.count(name) != 0;
                         switchJump = false;

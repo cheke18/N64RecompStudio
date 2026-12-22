@@ -234,8 +234,35 @@ extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t en
     n64_longjmp(rdram, ctx, longjmpFn, raOffset);
 }
 
+// Cambio de proceso de una rutina que guarda en $a1 y carga de $a0: el proceso que se va queda como un setjmp en la estructura de
+// $a1 (se escriben los mismos registros que la rutina: $sp, $fp, $gp y $s0-$s7; $ra lo ocupa la marca) y se salta al longjmp de
+// la de $a0. Al volver a el con un longjmp, el del juego restaura esos registros y este setjmp sigue donde se quedo
+extern "C" void n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t, recomp_func_t* longjmpFn, uint32_t raOffset) {
+    const uint32_t next = (uint32_t)ctx->r4, cur = (uint32_t)ctx->r5;
+    const uint32_t returnTo = (uint32_t)ctx->r31;
+    const gpr regs[11] = { ctx->r29, ctx->r30, ctx->r28, ctx->r16, ctx->r17, ctx->r18, ctx->r19, ctx->r20, ctx->r21, ctx->r22, ctx->r23 };
+    jmp_buf* jb = nullptr;
+    {
+        void* fiber = currentFiber();
+        std::lock_guard<std::mutex> lk(g_mutex);
+        Point*& point = g_points[cur];
+        if (!point) { point = new Point(); point->token = kToken | (++g_nextToken & 0xFFFFFu); }
+        point->fiber = fiber;
+        jb = &point->host;
+        // Mismo orden que la rutina: $ra(0) $sp(4) $fp(8) $gp(12) $s0..$s7(16..44)
+        const uint32_t offsets[11] = { 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44 };
+        n64_mem_write32(rdram, (uint64_t)(int32_t)(cur + raOffset), point->token);
+        for (int i = 0; i < 11; ++i) n64_mem_write32(rdram, (uint64_t)(int32_t)(cur + raOffset + offsets[i]), (uint32_t)regs[i]);
+    }
+    if (setjmp(*jb)) { ctx->r31 = (gpr)(int32_t)returnTo; return; }
+    ctx->r4 = (gpr)(int32_t)next;
+    ctx->r5 = 0;
+    n64_longjmp(rdram, ctx, longjmpFn, raOffset);
+}
+
 #else
 
+extern "C" void n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t entry, recomp_func_t*, uint32_t) { n64_run_guest(rdram, ctx, entry); }
 extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t, recomp_func_t*, uint32_t) { n64_run_guest(rdram, ctx, entry); }
 extern "C" jmp_buf* n64_setjmp_mark(uint8_t*, recomp_context*, uint32_t) { return nullptr; }
 extern "C" int n64_longjmp(uint8_t*, recomp_context*, recomp_func_t*, uint32_t) { return 0; }
