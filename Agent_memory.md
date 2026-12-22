@@ -1064,3 +1064,11 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - **Rotulos y menus como ruido:** el tile declara 609x49 texeles con mascara de 64 filas en espejo; `resolveTexture` recortaba el alto a 26 filas. Ahora con mascara y sin clamp manda la mascara, y la clave de la cache cubre todo lo que se decodifica.
 - Comprobado solo NWOE (sintaxis arm64 de main.cpp, rsp_lle.cpp y rcp_hle.cpp correcta). El barrido completo queda para el final.
 - Metodo util: comparar RDRAM con la ROM en la zona de codigo delata codigo que se modifica solo; en las pruebas, la cruceta abajo es la tecla `g` (las flechas no llegan con PostMessage).
+
+## (80) 22-dic-2026 - Re-Volt (NRVE), Gauntlet Legends (NGXE) y Shadow Man (NSDE) jugables en Windows a 60 fps, audio sin silencios
+
+- **Fallos de TLB en lecturas de datos:** Re-Volt lee sus archivos mapeados en 0x00800000+ y sin excepcion fallaba su malloc (ruido y solo audio). Con osMapTLB y el evento 12 (OS_EVENT_FAULT) registrado, `n64_data_faults` entrega el fallo al pager del juego (`n64_tlb_data_fault` en main.cpp, `n64_mmio.h`).
+- **Codigo en KSEG2:** Gauntlet enlaza el juego en 0xE0000000 -> RAM 0: hilos, interprete y ganchos aceptan >=0xC0000000; `windowAlias` cubre las capas de 0xE0800000 llamadas por 0x80800000; `n64_tlb_lookup` mira primero la ultima pagina acertada (64 ranuras era lento).
+- **LoadTile mayor que la TMEM:** el rotulo de Shadow Man (160x58 RGBA32, 37 KB en un rectangulo) salia en mosaico; la carga grande se guarda entera (`g_tmem` 64 KB, `g_tmemBigAt`).
+- **FPU con FR=1:** Shadow Man usa 32 registros independientes; el recompilado los emparejaba y el factor 4 del recorte del menu llegaba como 1 (menu negro con un recuadro 80x60). El exportador detecta `sdc1 $f<impar>, ...($sp)` (8 o mas), no aplica `fixOddFloatRegisters` y marca `n64_fpu_fr1` en func_table.c; main.cpp y savestate.cpp apuntan `f_odd` a f1. Los juegos FR=0 no cambian. Candidatos a volver a probar: otros de Acclaim.
+- Comprobado: NRVE (carrera), NGXE (partida), NSDE (titulo, menu, partida, pausa) y NNAE (sigue bien). Sintaxis arm64 de main, mips_interp, rcp_hle y savestate correcta.
