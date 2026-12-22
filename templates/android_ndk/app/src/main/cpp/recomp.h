@@ -486,6 +486,7 @@ void n64_log_jalr(uint32_t vram, int found);
 recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn);
 void n64_interp_call(uint8_t* rdram, recomp_context* ctx, uint32_t vram);
 void n64_interp_call_if_changed(uint8_t* rdram, recomp_context* ctx, uint32_t vram, uint32_t romWord);
+void n64_spin_yield_slow(void);  // bucles de espera con escrituras: cede el turno una de cada 256 vueltas
 // Paginas de 4 KB de RDRAM sobre las que el juego ha copiado datos desde el cartucho (DMA): si ahi hay una funcion recompilada,
 // puede que ya no sea el codigo que hay en memoria (un modulo cargado encima, como el de Paperboy). Las llamadas directas
 // comprueban la firma de la funcion solo en esas paginas y, si cambio, ejecutan lo que haya con el interprete

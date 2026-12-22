@@ -112,6 +112,10 @@ extern "C" void n64_spin_yield(void) {
     if (__builtin_expect(g_background.load(std::memory_order_relaxed), 0)) waitWhileBackground();
     if (__builtin_expect(gsched::g_preempt.load(std::memory_order_relaxed), 0)) gsched::preemptPoint();
 }
+extern "C" void n64_spin_yield_slow(void) {  // bucles de espera que ademas escriben (limitador de cuadros de Madden 99): una de cada 256 vueltas
+    static thread_local uint32_t t_spins = 0;
+    if ((++t_spins & 255u) == 0u) n64_spin_yield();
+}
 
 #ifdef N64_WINDOWS
 // Depuracion en Windows: las ultimas funciones recompiladas de cada hilo, para ver quien hace accesos fuera de la memoria
