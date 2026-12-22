@@ -1125,7 +1125,13 @@ namespace
         for (uint32_t i = 0, farthest = 0; i < 0x800u && start + i * 4ull + 8 <= rom.size(); ++i)
         {
             const uint32_t insn = word(start + i * 4ull), op = insn >> 26, rs = (insn >> 21) & 31u;
-            note(insn);
+            // `lui $at, 0xBFF0` seguido de `mtc1 $at, $fN` es la mitad alta de un double (-1.0) o un float negativo
+            // (0xBF80 = -1.0f), no una direccion de perifericos: guLookAtF de NHL Breakaway '99 quedaba vacia y la
+            // matriz de vista salia sin calcular (pantalla negra)
+            const uint32_t nextInsn = word(start + (i + 1u) * 4ull);
+            const bool floatConstant = op == 15u && (insn & 0xFFFFu) >= 0xBF00u && (insn & 0xFFFFu) <= 0xBFFFu &&
+                                       (nextInsn >> 26) == 17u && ((nextInsn >> 21) & 31u) == 4u && ((nextInsn >> 16) & 31u) == ((insn >> 16) & 31u);
+            if (!floatConstant) note(insn);
             calls = calls || op == 3u;
             romBase = romBase || (op == 35u && (insn & 0xFFFFu) == 0x0308u) ||  // lw ?, osRomBase
                       (op == 15u && (insn & 0xFFFFu) == 0xB000u);  // o el cartucho directamente (Diddy Kong Racing)
