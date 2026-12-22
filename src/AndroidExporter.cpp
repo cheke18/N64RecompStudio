@@ -924,7 +924,19 @@ namespace
                     continue;
                 }
                 if (stores.size() == 10 && storedRa >= 0) setjmps[name] = storedRa;
-                else if (loads.size() == 10 && loadedRa >= 0) longjmps[name] = loadedRa;
+                else if (loads.size() == 10 && loadedRa >= 0)
+                {
+                    // Cambio de proceso en una hoja (Rugrats in Paris): guarda ra,sp,s0-s7 en $a1 y carga los de $a0 (sin llamadas)
+                    std::set<std::string> stores1;
+                    int storedRa1 = -1;
+                    for (std::sregex_iterator it(body.begin(), body.end(), savedA1), end; it != end; ++it)
+                        if ((*it)[1] == "sw") {
+                            stores1.insert((*it)[2].str());
+                            if ((*it)[2] == "ra") storedRa1 = static_cast<int>(std::strtol((*it)[3].str().c_str(), nullptr, 0));
+                        }
+                    if (stores1.size() == 10 && storedRa1 == loadedRa) swaps[name] = loadedRa;
+                    else longjmps[name] = loadedRa;
+                }
             }
         }
         if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); swaps.clear(); }
