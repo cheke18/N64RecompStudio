@@ -2080,7 +2080,9 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             // `sw zero,0(t0); sw zero,4(t0); addi t0,t0,8; addi t1,t1,-8; bne t1,zero`
             uint32_t value[32] = {};
             bool known[32] = {};
+            known[0] = true;      // $zero vale 0 (ori t1,zero,len: Bomberman Hero)
             uint32_t stored = 0;  // destino del primer `sw zero`
+            uint32_t pendingCount = 0, pendingReg = 0;  // cuenta atras que se decrementa ANTES de los `sw zero` (Hudson)
             for (uint32_t i = 0; i < 16; ++i) {
                 const uint32_t w = readBE32(buf + 0x1000 + i * 4u);
                 const uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
@@ -2088,6 +2090,7 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                 else if ((op == 0x08 || op == 0x09 || op == 0x0D) && known[rs] && rt != 0) {
                     const uint32_t next = readBE32(buf + 0x1000 + (i + 1u) * 4u);
                     // la cuenta atras de la longitud, justo antes de su `bne rt,zero`: el bucle borra `value` bytes
+                    if (op != 0x0D && rs == rt && (w & 0x8000u) && !stored && value[rt] && (int16_t)(w & 0xFFFFu) == -8) { pendingCount = value[rt]; pendingReg = rt; }
                     if (op != 0x0D && rs == rt && (w & 0x8000u) && stored && (next >> 16) == (0x1400u | (rt << 5))) {
                         if (stored >= 0x80000400u && (uint64_t)stored + value[rt] <= 0x80800000ull) {
                             std::memset(g_rdram + (stored - 0x80000000u), 0, value[rt]);
@@ -2097,6 +2100,12 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                     }
                     value[rt] = op != 0x0D ? value[rs] + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu) : (value[rs] | (w & 0xFFFFu));
                     known[rt] = true;
+                } else if (op == 0x05 && pendingReg && rs == pendingReg && rt == 0 && stored) {  // bne contador,zero tras los sw: borra `pendingCount` bytes
+                    if (stored >= 0x80000400u && (uint64_t)stored + pendingCount <= 0x80800000ull) {
+                        std::memset(g_rdram + (stored - 0x80000000u), 0, pendingCount);
+                        LOGI("BSS borrada como entry.s (cuenta atras previa): 0x%08X + 0x%X bytes", stored, pendingCount);
+                    }
+                    break;
                 } else if (op == 0x2B && rt == 0 && known[rs] && !stored) {
                     stored = value[rs] + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu);
                 } else if (op == 0 && (w & 0x3Fu) == 0x21u && known[rs] && known[rt] && ((w >> 11) & 31u) != 0) {  // addu rd, rs, rt: fin = inicio + longitud (NHL 99)
