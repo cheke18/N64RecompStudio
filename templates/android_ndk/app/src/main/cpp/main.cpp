@@ -73,6 +73,13 @@ static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_
 
 // Lo define func_table.c: direccion de las funciones menos la de su codigo en RAM (juegos de Acclaim enlazados en 0x00200000 + RAM)
 extern "C" const uint32_t n64_vram_shift;
+extern "C" const uint8_t n64_fpu_fr1;  // func_table.c: juego compilado con FR=1
+// FR=0: $f(n) impar = mitad alta de $f(n-1). FR=1: cada uno es un registro propio
+static void initCpuModes(recomp_context& c) {
+    c.mips3_float_mode = n64_fpu_fr1;
+    c.f_odd = n64_fpu_fr1 ? &c.f1.u32l : &c.f0.u32h;
+    c.status_reg = n64_fpu_fr1 ? 0x0400FF01u : 0x0000FF01u;  // SR de un hilo de libultra: interrupciones habilitadas (algunos juegos lo comprueban)
+}
 extern "C" void n64_set_guest_context(recomp_context* ctx);
 static void detectTlbDemand();
 static uint32_t g_entryPoint = 0x80000400u;
@@ -253,10 +260,9 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
     // Como libultra (context.sp = sp - 16): la funcion de entrada guarda su argumento por encima de su marco, y sin
     // ese hueco pisaba lo que hubiera tras la pila (Cruis'n World: el tipo de los avisos de retrazo de su planificador)
     // La pila puede estar en memoria que la TLB mapea bajo 0x80000000 (Indiana Jones: 0x40050000): se conserva la direccion virtual
-    const bool tlbStack = sp >= 0x00000410u && sp < 0x80000000u && g_n64TlbUsed != 0 && n64_tlb_lookup(sp - 16u) < 0x00800000u;
+    const bool tlbStack = sp >= 0x00000410u && (sp < 0x80000000u || sp >= 0xC0000000u) && g_n64TlbUsed != 0 && n64_tlb_lookup(sp - 16u) < 0x00800000u;
     tctx.r29 = ((sp >= 0x80000410u && sp < 0x80800000u) || tlbStack) ? (int64_t)(int32_t)(sp - 16u) : 0xFFFFFFFF807EF000ULL;
-    tctx.f_odd = &tctx.f0.u32h;  // FR=0: $f(n) impar = mitad alta de $f(n-1)
-    tctx.status_reg = 0x0000FF01u;  // SR de un hilo de libultra: interrupciones habilitadas (algunos juegos lo comprueban)
+    initCpuModes(tctx);
 
     tl_threadId = id; LOGI("OSThread id=%u INICIANDO entry=0x%08X sp=0x%08X", id, entry, sp); if (id == 5) { std::thread([](){ std::this_thread::sleep_for(std::chrono::seconds(2)); for(int i=0;i<5;++i){ std::this_thread::sleep_for(std::chrono::seconds(2)); LOGI("THREAD 5 CHECK #%d: t5Fn=0x%08X lastFn=0x%08X dma=%u sp=%u draws=%u", i+1, g_lastThread5Fn.load(), g_lastFuncCall.load(), g_dmaCount.load(), g_spTasks.load(), rcp_hle_get_draw_calls()); } }).detach(); }
     savestate::threadBegin(key, &tctx);
@@ -289,8 +295,9 @@ static std::mutex g_mqMutex;  // colas de mensajes y planificador
 
 // Colas e hilos del juego en memoria que la TLB mapea bajo 0x80000000 (Indiana Jones: pila e hilos en 0x40050000): se trabaja
 // con la direccion de KSEG0 equivalente para las comprobaciones de rango
+static inline bool tlbSegment(uint32_t a) { return a < 0x80000000u || a >= 0xC0000000u; }  // lo que pasa por la TLB
 static inline uint32_t tlbRam(uint32_t a) {
-    if (a < 0x80000000u && g_n64TlbUsed != 0) { const uint32_t m = n64_tlb_lookup(a); if (m < 0x00800000u) return 0x80000000u | m; }
+    if (tlbSegment(a) && g_n64TlbUsed != 0) { const uint32_t m = n64_tlb_lookup(a); if (m < 0x00800000u) return 0x80000000u | m; }
     return a;
 }
 
@@ -299,7 +306,7 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
     // Juegos enlazados en una direccion virtual que la TLB mapea sobre la RAM (Conker: 0x10001050 -> 0x80001050): el
     // hilo arranca en la direccion de KSEG0 que corresponde, que es donde esta el codigo
     // virtual 0x002xxxxx (codigo enlazado con TLB, Acclaim): se conserva; la tabla la resuelve y el interprete la lee por la TLB
-    if (!n64_vram_shift && entry < 0x80000000u && g_n64TlbUsed != 0) {
+    if (!n64_vram_shift && tlbSegment(entry) && g_n64TlbUsed != 0) {
         const uint32_t mapped = n64_tlb_lookup(entry);
         // Solo si los `jal` del codigo siguen valiendo en KSEG0 (mismos 28 bits bajos). Con 0x00100000 -> RAM 0 se
         // conserva la direccion virtual: desde KSEG0 sus llamadas caerian 1 MiB mas arriba
@@ -307,7 +314,8 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
     }
     // Con paginacion propia la pagina de la entrada puede no estar aun: la trae el refill del juego al ejecutarla
     const bool paged = n64_tlb_demand != 0 && (entry & 3u) == 0 && ((entry >= 0x1000u && entry < 0x80000000u) || entry >= 0xC0000000u);
-    const bool tlbCode = paged || (entry < 0x80000000u && g_n64TlbUsed != 0 && n64_tlb_lookup(entry) < 0x00800000u);
+    // Tambien en KSEG2 (Gauntlet Legends enlaza el juego entero en 0xE0000000 -> RAM 0)
+    const bool tlbCode = paged || (tlbSegment(entry) && g_n64TlbUsed != 0 && n64_tlb_lookup(entry) < 0x00800000u);
     if (!tlbCode && !isCodeAddress(entry)) { LOGI("osCreateThread ignorado: entry=0x%08X (TLB %u paginas)", entry, g_n64TlbUsed); return; }
     {
         std::lock_guard<std::mutex> lk(g_osThreadMutex);
@@ -1097,6 +1105,7 @@ static void updateNativeEventsLocked() {
     if (native && !g_nativeEvents.exchange(true)) LOGI("Eventos libultra activos: VI -> 0x%08X, SP -> 0x%08X", g_viEvent.mq ? g_viEvent.mq : g_osEvents[OS_EVENT_VI].mq, g_osEvents[OS_EVENT_SP].mq);
 }
 
+static std::atomic<bool> g_mapsTlb{false};  // el juego ha usado osMapTLB (ver n64_tlb_data_fault)
 extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) {  // (evento, cola, mensaje)
     (void)rdram;
     const uint32_t event = (uint32_t)ctx->r4;
@@ -1109,6 +1118,7 @@ extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) { 
     }
     std::lock_guard<std::mutex> lk(g_mqMutex);
     g_osEvents[event] = { tlbRam((uint32_t)ctx->r5), (uint32_t)ctx->r6 };
+    if (event == 12u /* OS_EVENT_FAULT */ && g_mapsTlb.load()) n64_data_faults = 1;
     if (event == OS_EVENT_SI) g_siQueuesEver[g_osEvents[event].mq] = g_osEvents[event].msg;
     if (event == OS_EVENT_SI && gsched::isGuest()) t_siOwn = g_osEvents[event];
     { static int s_logs = 0; if (s_logs < 24) { ++s_logs; LOGI("osSetEventMesg evento=%u cola=0x%08X", event, (uint32_t)ctx->r5); } }
@@ -1657,7 +1667,7 @@ static uint32_t g_siDramAddr = 0;
 static uint32_t g_viScanline = 0;
 
 // ---- TLB (HLE de osMapTLB / osUnmapTLB / osUnmapTLBAll / __osProbeTLB) ----------------------
-extern "C" { N64TlbPage g_n64TlbPages[N64_TLB_PAGES]; uint32_t g_n64TlbUsed = 0; }
+extern "C" { N64TlbPage g_n64TlbPages[N64_TLB_PAGES]; uint32_t g_n64TlbUsed = 0, g_n64TlbLast = 0; }
 
 static void setTlbEntry(uint32_t index, uint32_t pageMask, uint32_t vaddr, uint32_t evenPaddr, uint32_t oddPaddr) {
     if (index >= N64_TLB_PAGES / 2) return;
@@ -1686,9 +1696,8 @@ static uint32_t findFaultedThreadVar(const uint8_t* rdram) {
 // lee sus archivos proyectados en memoria virtual). Hace lo que __osException: anota el fallo en el OSThread, avisa a
 // OS_EVENT_FAULT y detiene el hilo hasta que el gestor de memoria del juego cargue la pagina y lo reanude
 static std::atomic<bool> g_interpWritesTlb{false};
-extern "C" void n64_tlb_fault(uint8_t* rdram, uint32_t vaddr) {
+static void raiseTlbFault(uint8_t* rdram, uint32_t vaddr) {
     constexpr int OS_EVENT_FAULT = 12;
-    if (!g_interpWritesTlb.load(std::memory_order_relaxed) || !gsched::isGuest()) return;
     static std::atomic<uint32_t> s_var{0};
     uint32_t var = s_var.load(std::memory_order_relaxed);
     if (!var) s_var.store(var = findFaultedThreadVar(rdram), std::memory_order_relaxed);
@@ -1706,6 +1715,20 @@ extern "C" void n64_tlb_fault(uint8_t* rdram, uint32_t vaddr) {
     if (s_logs < 8) { ++s_logs; LOGI("Fallo de TLB en 0x%08X: lo resuelve el juego", vaddr); }
     g_mqCv.notify_all();
     gsched::stop(lk, key);  // vuelve cuando el gestor llama a osStartThread
+}
+
+extern "C" void n64_tlb_fault(uint8_t* rdram, uint32_t vaddr) {
+    if (!g_interpWritesTlb.load(std::memory_order_relaxed) || !gsched::isGuest()) return;
+    raiseTlbFault(rdram, vaddr);
+}
+extern "C" { uint32_t n64_data_faults = 0; }
+extern "C" uint32_t n64_tlb_data_fault(uint32_t vaddr) {
+    static thread_local bool t_inside = false;  // el propio aviso lee memoria del juego
+    if (t_inside || !gsched::isGuest()) return 0xFFFFFFFFu;
+    t_inside = true;
+    raiseTlbFault(g_rdram, vaddr);
+    t_inside = false;
+    return n64_tlb_lookup(vaddr);
 }
 
 // tlbwi / tlbwr y tlbp ejecutados por el interprete (el osMapTLB del codigo sin recompilar, Acclaim), con los
@@ -1747,6 +1770,8 @@ extern "C" void n64_os_map_tlb(uint8_t* rdram, recomp_context* ctx) {  // (index
     setTlbEntry(index, mask, vaddr, even, odd);
     static int s_logs = 0;
     if (s_logs < 12) { ++s_logs; LOGI("TLB map #%u: vaddr=0x%08X mascara=0x%X par=0x%08X impar=0x%08X", index, vaddr, mask, even, odd); }
+    g_mapsTlb.store(true);
+    if (g_osEvents[12].mq) n64_data_faults = 1;
 }
 
 extern "C" void n64_os_unmap_tlb(uint8_t* rdram, recomp_context* ctx) {
@@ -2330,8 +2355,7 @@ static void cpuThreadMain() {
     recomp_context ctx{};
     ctx.r29 = 0xFFFFFFFF807FFF00ULL;
     if (g_entryGp) ctx.r28 = (int64_t)(int32_t)g_entryGp;
-    ctx.f_odd = &ctx.f0.u32h;
-    ctx.status_reg = 0x0000FF01u;
+    initCpuModes(ctx);
 
     recomp_func_t* entryFn = get_function((int32_t)g_entryPoint);
     if (g_entryViaInterp) entryFn = LOOKUP_FUNC(g_entryPoint);  // sin funcion recompilada: el interprete

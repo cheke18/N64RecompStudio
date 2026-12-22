@@ -76,7 +76,7 @@ recomp_func_t* noopFunction() {
 // Codigo enlazado en una ventana de la TLB que conserva los 28 bits bajos (Factor 5: 0x40001234 -> RAM 0x1234): la funcion
 // recompilada de KSEG0 es la misma, y sus `jal` tambien valen. 0 si `vram` no es de una ventana asi
 inline uint32_t identityAlias(uint32_t vram) {
-    if (vram >= 0x80000000u || n64_vram_shift || g_n64TlbUsed == 0) return 0;
+    if ((vram >= 0x80000000u && vram < 0xC0000000u) || n64_vram_shift || g_n64TlbUsed == 0) return 0;
     const uint32_t p = n64_tlb_lookup(vram);
     return p >= 0x400u && p < 0x00800000u && ((p ^ vram) & 0x0FFFFFFFu) == 0 ? (0x80000000u | p) : 0u;
 }
@@ -87,7 +87,8 @@ inline uint32_t windowAlias(uint32_t vram) {
     if (vram < 0x80800000u || vram >= 0xA0000000u || g_n64TlbUsed == 0) return 0;
     for (uint32_t i = 0; i < g_n64TlbUsed; ++i) {
         const N64TlbPage& page = g_n64TlbPages[i];
-        if (page.size >= 0x00100000u && page.start < 0x80000000u && ((page.start ^ page.paddr) & 0x0FFFFFFFu) == 0u)
+        // Tambien una ventana de KSEG2 (Gauntlet Legends: 0xE0000000 -> RAM 0, y sus overlays paginados en 0xE0800000)
+        if (page.size >= 0x00100000u && (page.start < 0x80000000u || page.start >= 0xC0000000u) && ((page.start ^ page.paddr) & 0x0FFFFFFFu) == 0u)
             return (page.start & 0xF0000000u) | (vram & 0x0FFFFFFFu);
     }
     return 0;
@@ -137,9 +138,9 @@ inline bool fetch(const uint8_t* rdram, uint32_t pc, uint32_t& insn) {
 // true si en `vram` hay algo que puede ser el comienzo de una rutina
 bool looksLikeCode(const uint8_t* rdram, uint32_t vram) {
     // Una pagina que la TLB mapea abajo tambien es codigo, aunque sea la direccion 0 (Bomberman 64 llama asi a su sistema)
-    const bool mapped = vram < 0x80000000u && n64_tlb_lookup(vram) != 0xFFFFFFFFu;
+    const bool mapped = (vram < 0x80000000u || vram >= 0xC0000000u) && n64_tlb_lookup(vram) != 0xFFFFFFFFu;
     if (!mapped && vram < 0x80000400u && !(vram >= 0x70000400u && vram < 0x7F800000u) && !(n64_vram_shift && vram >= 0x400u && vram < 0x00800000u)) return false;
-    if (vram >= 0x80800000u) return false;
+    if (!mapped && vram >= 0x80800000u) return false;
     uint32_t insn = 0;
     if (!fetch(rdram, vram, insn)) return false;
     // Unos `nop` delante de la primera instruccion (la entrada de Madden NFL 2002 apunta dos palabras antes del codigo)
@@ -173,7 +174,7 @@ thread_local SigEntry t_sig[kSigCache];
 extern "C" volatile int n64_libultra_by_sig = 0;
 int applyLibultraHook(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
     // El codigo que la TLB mapea abajo (Acclaim / Iguana: 0x00100400 -> RAM 0) lleva la misma libultra
-    const bool mapped = vram < 0x80000000u && n64_tlb_lookup(vram) < 0x00800000u;
+    const bool mapped = (vram < 0x80000000u || vram >= 0xC0000000u) && n64_tlb_lookup(vram) < 0x00800000u;
     if (!mapped && (vram < 0x80000400u || vram >= 0x80800000u)) return 0;
     uint32_t check = 2166136261u;
     for (uint32_t i = 0; i < 12; ++i) {
@@ -764,7 +765,7 @@ extern "C" recomp_func_t* n64_resolve_lookup(uint32_t vram, recomp_func_t* fn) {
     // sin dar ninguna otra senal. Con codigo enlazado por TLB (vramShift) la direccion no dice donde esta en RAM
     const bool found = fn && fn != noopFunction() &&
         ((n64_vram_shift && !g_dynamicCode.load(std::memory_order_relaxed)) || !n64_function_matches || n64_function_matches(vram));
-    if (!found && vram < 0x80000000u) if (recomp_func_t* native = identityAlias(vram) ? nativeAt(vram) : nullptr) return native;
+    if (!found && (vram < 0x80000000u || vram >= 0xC0000000u)) if (recomp_func_t* native = identityAlias(vram) ? nativeAt(vram) : nullptr) return native;
     uint32_t at = virtualCode(vram);
     if (!found && at >= 0x80800000u) if (const uint32_t alias = windowAlias(at)) at = alias;
     const bool paged = n64_tlb_demand && (at < 0x80000000u || at >= 0xC0000000u) && n64_tlb_lookup(at) == 0xFFFFFFFFu && n64_tlb_miss(at) != 0xFFFFFFFFu;

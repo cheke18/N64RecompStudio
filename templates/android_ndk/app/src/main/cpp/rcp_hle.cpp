@@ -83,7 +83,11 @@ static uint32_t g_primColor = 0xFFFFFFFFu, g_envColor = 0xFFFFFFFFu;
 static uint32_t g_cc0 = CC_SHADE0, g_cc1 = CC_SHADE1, g_otherL = 0, g_otherH = OTHERH_DEFAULT;
 static float g_screenW = 320.f, g_screenH = 240.f;  // resolucion segun la imagen de color (rectangulos 2D)
 // Texturas: TMEM de 4 KB, paleta (mitad alta de TMEM), 8 tiles
-static uint8_t g_tmem[4096];
+// Los primeros 4096 bytes son la TMEM. El resto solo lo usa un G_LOADTILE mayor que ella (Shadow Man carga de una vez su
+// rotulo de 160x58 en 32 bits y lo pinta con un solo rectangulo): se guarda entero para muestrear todas sus filas
+static uint8_t g_tmem[65536];
+static uint32_t g_tmemBigAt = ~0u;       // direccion (palabras) de la ultima carga mayor que la TMEM
+static uint32_t g_tmemReadMask = 4095u;  // lo que se lee al decodificar la textura en curso
 static uint8_t g_tmemRaw[512];  // palabra cargada con LoadBlock dxt=0: sus filas impares siguen intercambiadas
 static uint16_t g_tlut[256];
 static TileDesc g_tiles[8];
@@ -492,7 +496,8 @@ static void loadLight(const uint8_t* r, uint32_t a, int slot) {
 // ---- TMEM y comandos de textura -------------------------------------------------------------
 
 static void tmemCopy(const uint8_t* r, uint32_t src, uint32_t dst, uint32_t bytes) {
-    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= 4096u); ++i) { g_tmem[dst + i] = rdByte(r, src + i); g_tmemRaw[(dst + i) >> 3] = 0; }
+    const uint32_t limit = g_tmemBigAt != ~0u ? (uint32_t)sizeof(g_tmem) : 4096u;
+    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= limit); ++i) { g_tmem[dst + i] = rdByte(r, src + i); if (dst + i < 4096u) g_tmemRaw[(dst + i) >> 3] = 0; }
 }
 
 static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
@@ -500,6 +505,7 @@ static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
     uint32_t uls = (w0>>12)&0xFFFu, ult = w0&0xFFFu, lrs = (w1>>12)&0xFFFu;  // enteros, no 10.2
     uint32_t src = g_timgAddr + (((ult * g_timgWidth + uls) << g_timgSiz) >> 1);
     const uint32_t dst = t.tmem * 8u, bytes = ((lrs + 1u) << g_timgSiz) >> 1;
+    g_tmemBigAt = ~0u;
     tmemCopy(r, src, dst, bytes);
     // El muestreador lee las filas impares con las mitades de 32 bits cambiadas. Con dxt la carga ya las cambia y se
     // anulan; con dxt=0 el juego las trae cambiadas del cartucho (logos de Ridge Racer 64, con una linea si y otra no movida)
@@ -515,7 +521,10 @@ static void loadTile(const uint8_t* r, uint32_t w0, uint32_t w1) {
     uint32_t rowBytes = (((lrs - uls + 1u) << g_timgSiz) + 1u) >> 1;
     // En 32 bits el hardware reparte cada texel entre las dos mitades de TMEM y `line` cuenta solo una
     const uint32_t stride = t.line * (g_timgSiz == 3u ? 16u : 8u);
-    for (uint32_t y = ult; !(y > lrt) && !((y - ult) * stride >= 4096u); ++y)
+    const uint32_t end = t.tmem * 8u + (lrt - ult + 1u) * stride;
+    g_tmemBigAt = (end > 4096u && end <= sizeof(g_tmem) && stride >= rowBytes / 2u) ? t.tmem : ~0u;
+    const uint32_t room = g_tmemBigAt != ~0u ? (uint32_t)sizeof(g_tmem) : 4096u;
+    for (uint32_t y = ult; !(y > lrt) && !((y - ult) * stride >= room); ++y)
         tmemCopy(r, g_timgAddr + (((y * g_timgWidth + uls) << g_timgSiz) >> 1), t.tmem * 8u + (y - ult) * stride, rowBytes);
     g_texDirty = true;
 }
@@ -687,7 +696,7 @@ bool tryLoadHdTexture(const std::vector<uint32_t>& candidateHashes, TexImage& ou
 }
 } // namespace
 static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x, uint32_t flip) {
-    auto byteAt = [flip](uint32_t p) -> uint32_t { return g_tmem[(p ^ flip) & 4095u]; };
+    auto byteAt = [flip](uint32_t p) -> uint32_t { return g_tmem[(p ^ flip) & g_tmemReadMask]; };
     uint32_t v = 0;
     if (t.siz == 0) { uint32_t b = byteAt(row + x/2); v = (x & 1) ? (b & 15u) : (b >> 4); }
     else if (t.siz == 1) v = byteAt(row + x);
@@ -732,8 +741,9 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     const uint32_t rowBytes = (((uint32_t)srcW << t.siz) + 1u) >> 1;
     uint32_t stride = t.line * (t.siz == 3 ? 16u : 8u);
     if (stride == 0) stride = (rowBytes + 7u) & ~7u;
+    g_tmemReadMask = g_tmemBigAt == t.tmem ? (uint32_t)sizeof(g_tmem) - 1u : 4095u;
     if (srcW * srcH > 128 * 128) {
-        srcH = std::max(1, std::min(srcH, (int)(4096u / std::max(1u, stride))));
+        srcH = std::max(1, std::min(srcH, (int)((g_tmemReadMask + 1u) / std::max(1u, stride))));
         // Con mascara y sin clamp el alto lo da la mascara, no el tile (rotulos de World Driver, en espejo cada 64 filas
         // con un tile de 609x49: recortados a 26 filas salian como ruido)
         if (!at.mask && !(t.maskt && t.maskt <= 10u && !(t.cmt & 2))) h = srcH;
@@ -753,7 +763,7 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     const uint32_t keyBytes = std::max(rowBytes, std::min((((uint32_t)w << t.siz) + 1u) >> 1, stride));
     const int keyRows = std::max(srcH, std::min(h, (int)(4096u / std::max(1u, stride))));
     for (int y = 0; !(y >= keyRows); ++y)
-        for (uint32_t x = 0; !(x >= keyBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & 4095u]);
+        for (uint32_t x = 0; !(x >= keyBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & g_tmemReadMask]);
     const uint32_t swapped = (t.siz == 3 ? 8u : 4u);
     const bool preSwapped = g_tmemRaw[t.tmem & 511u] != 0;
     if (preSwapped) mix(swapped);
@@ -776,14 +786,14 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     for (int y = 0; !(y >= srcH); ++y) {
         const uint32_t rowBase = t.tmem * 8u + (uint32_t)y * stride;
         for (uint32_t x = 0; !(x >= alignedBytes); ++x) {
-            uint8_t bRaw = (x < rowBytes) ? g_tmem[(rowBase + x) & 4095u] : 0;
+            uint8_t bRaw = (x < rowBytes) ? g_tmem[(rowBase + x) & g_tmemReadMask] : 0;
             uint32_t sx = (y & 1) ? (x ^ 4u) : x;
-            uint8_t bUnswap = (sx < rowBytes) ? g_tmem[(rowBase + sx) & 4095u] : 0;
+            uint8_t bUnswap = (sx < rowBytes) ? g_tmem[(rowBase + sx) & g_tmemReadMask] : 0;
             tmemBE[(size_t)y * alignedBytes + x] = bRaw;
             tmemUnswapBE[(size_t)y * alignedBytes + x] = bUnswap;
             uint32_t leX = x ^ 3u;
             uint32_t leSx = (y & 1) ? (leX ^ 4u) : leX;
-            tmemUnswapLE[(size_t)y * alignedBytes + x] = (leSx < rowBytes) ? g_tmem[(rowBase + leSx) & 4095u] : 0;
+            tmemUnswapLE[(size_t)y * alignedBytes + x] = (leSx < rowBytes) ? g_tmem[(rowBase + leSx) & g_tmemReadMask] : 0;
         }
     }
 

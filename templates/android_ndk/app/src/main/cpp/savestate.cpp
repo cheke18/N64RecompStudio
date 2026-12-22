@@ -299,7 +299,7 @@ Result load(const std::string& path, const char gameId[4], const std::vector<Reg
     for (size_t i = 0; i < saved.size(); ++i) {
         recomp_context* ctx = match[i]->ctx;
         std::memcpy(ctx, saved[i].ctx, sizeof(recomp_context));
-        ctx->f_odd = &ctx->f0.u32h;  // puntero interno: apunta al propio contexto de esta ejecucion
+        ctx->f_odd = ctx->mips3_float_mode ? &ctx->f1.u32l : &ctx->f0.u32h;  // puntero interno: apunta al propio contexto de esta ejecucion
     }
     SS_LOGI("Estado cargado: %s (%zu hilos)", path.c_str(), saved.size());
     return Result::Ok;

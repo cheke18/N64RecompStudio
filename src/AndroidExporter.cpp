@@ -342,6 +342,24 @@ namespace
         return fixed;
     }
 
+    // Juegos compilados con FR=1 (32 registros de 64 bits; Shadow Man): guardan en la pila registros dobles impares, que con
+    // FR=0 no existen. En ellos cada $f(n) es independiente y no se emparejan los impares con los pares
+    bool usesFullFpuRegisters(const std::filesystem::path& recompDir)
+    {
+        static const std::regex oddSave(R"(: sdc1\s+\$f(\d*[13579]), \S+\(\$sp\))");
+        std::error_code ec;
+        int found = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(recompDir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs_", 0) != 0) continue;
+            std::ifstream in(entry.path());
+            std::string line;
+            while (std::getline(in, line))
+                if (line.find(": sdc1") != std::string::npos && std::regex_search(line, oddSave) && ++found >= 8) return true;
+        }
+        return false;
+    }
+
     // N64Recomp puede dejar la variable de una tabla de saltos justo detras de una etiqueta, que en C no admite una
     // declaracion: se antepone una sentencia vacia
     int separateJumpTableDeclarations(std::string& code)
@@ -1963,6 +1981,8 @@ guestSetjmpFound = !setjmps.empty();
 // El longjmp del motor se recompila como una funcion normal: lleva la entrada de n64_longjmp, y el cambio (interpretado) lo usa
 if (!staticCoro.switches.empty())
     for (const auto& name : staticCoro.recompiled) longjmps[name] = static_cast<int>(staticCoro.longjmps[name]);
+const bool fullFpu = usesFullFpuRegisters(recompOutputDir);
+if (fullFpu) logs.push_back("FPU con 32 registros independientes (FR=1)");
 const StackSwitches stack = findStackSwitches(recompOutputDir);
 const std::set<std::string> spawns = (!setjmps.empty() && !longjmps.empty()) ? findStackSpawns(recompOutputDir) : std::set<std::string>();
 for (const auto& found : spawns) logs.push_back("Arranque de proceso en pila nueva del juego: " + found);
@@ -2538,7 +2558,7 @@ copiedCount++;
                     modifiedOs = true;
                     logs.push_back("Retornos por registro en " + fname + ": " + std::to_string(returns));
                 }
-                if (const int odd = fixOddFloatRegisters(fullC))
+                if (const int odd = fullFpu ? 0 : fixOddFloatRegisters(fullC))
                 {
                     modifiedOs = true;
                     logs.push_back("Registros FPU impares corregidos en " + fname + ": " + std::to_string(odd));
@@ -2869,7 +2889,8 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         if (tblOut.is_open())
         {
             tblOut << "#include <stddef.h>\n#include <stdint.h>\n#include \"recomp.h\"\n#include \"funcs.h\"\n\n";
-            tblOut << "const uint32_t n64_vram_shift = " << shiftText << ";  // direccion de las funciones menos la de su codigo en RAM\n\n";
+            tblOut << "const uint32_t n64_vram_shift = " << shiftText << ";  // direccion de las funciones menos la de su codigo en RAM\n";
+            tblOut << "const uint8_t n64_fpu_fr1 = " << (usesFullFpuRegisters(recompOutputDir) ? 1 : 0) << ";  // juego con 32 registros de FPU independientes\n\n";
             for (const auto& kv : entries)
             {
                 tblOut << "extern void " << kv.second << "(uint8_t* rdram, recomp_context* ctx);\n";

@@ -24,11 +24,21 @@ extern uint32_t g_n64TlbUsed;  // ranuras a revisar; 0 = nada mapeado
 extern uint32_t n64_tlb_demand;
 uint32_t n64_tlb_miss(uint32_t vaddr);
 
+// 1 cuando el juego mapea paginas y ademas atiende los fallos de TLB (OS_EVENT_FAULT): un acceso a datos sin pagina en la
+// ventana virtual se le avisa y su gestor la carga (Re-Volt lee sus archivos proyectados en 0x00800000). main.cpp
+extern uint32_t n64_data_faults;
+uint32_t n64_tlb_data_fault(uint32_t vaddr);
+
 // Direccion fisica de una direccion mapeada, o 0xFFFFFFFF si ninguna pagina la cubre
+// Se prueba primero la ultima pagina que sirvio (solo un indice; se comprueba siempre): los juegos enlazados enteros en
+// memoria virtual pasan cada acceso por aqui y recorrer 60 ranuras vacias los dejaba a una fraccion de su velocidad
+extern uint32_t g_n64TlbLast;
 static inline uint32_t n64_tlb_lookup(uint32_t vaddr) {
+    const N64TlbPage* last = &g_n64TlbPages[g_n64TlbLast];
+    if (vaddr - last->start < last->size) return last->paddr + (vaddr - last->start);
     for (uint32_t i = 0; i < g_n64TlbUsed; ++i) {
         const N64TlbPage* page = &g_n64TlbPages[i];
-        if (vaddr - page->start < page->size) return page->paddr + (vaddr - page->start);
+        if (vaddr - page->start < page->size) { g_n64TlbLast = i; return page->paddr + (vaddr - page->start); }
     }
     return 0xFFFFFFFFu;
 }
@@ -40,6 +50,11 @@ static inline uint32_t n64_vaddr_to_paddr(uint32_t vaddr) {
         if (mapped != 0xFFFFFFFFu) return mapped;
         if (n64_tlb_demand) {
             const uint32_t loaded = n64_tlb_miss(vaddr);
+            if (loaded != 0xFFFFFFFFu) return loaded;
+        }
+        // Por debajo de 4 MiB quedan los punteros nulos y sueltos: esos siguen leyendo ceros
+        if (n64_data_faults && vaddr - 0x00400000u < 0x01C00000u) {
+            const uint32_t loaded = n64_tlb_data_fault(vaddr);
             if (loaded != 0xFFFFFFFFu) return loaded;
         }
     }
