@@ -172,6 +172,20 @@ thread_local SigEntry t_sig[kSigCache];
 // 0 = nada que hacer, 1 = el gancho solo observo (sigue el codigo del juego), 2 = el gancho sustituyo a la funcion
 // El juego corre su libultra en el interprete (reconocida por firma): su gestor de video tambien
 extern "C" volatile int n64_libultra_by_sig = 0;
+extern "C" void n64_enable_guest_scheduler(uint8_t* rdram);  // main.cpp
+// osStartThread en la RDRAM: una funcion con el estado OS_STATE_STOPPED (8) a la que la firma reconoce
+static bool hasStartThread(uint8_t* rdram) {
+    for (uint32_t at = 0; at < 0x00800000u; at += 4u) {
+        uint32_t w = 0;
+        if (!fetch(rdram, 0x80000000u + at, w) || (w & 0xFFFF8000u) != 0x27BD8000u) continue;  // addiu $sp, $sp, -N
+        bool stopped = false;
+        for (uint32_t i = 1; i < 48u && !stopped; ++i) stopped = fetch(rdram, 0x80000000u + at + i * 4u, w) && (w & 0xFFE0FFFFu) == 0x24000008u;
+        if (!stopped) continue;
+        const n64sig::Match m = n64sig::classify([rdram](uint32_t pc, uint32_t& v) { return fetch(rdram, pc, v); }, 0x80000000u + at);
+        if (m.name && std::strcmp(m.name, "n64_os_start_thread") == 0) return true;
+    }
+    return false;
+}
 int applyLibultraHook(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
     // El codigo que la TLB mapea abajo (Acclaim / Iguana: 0x00100400 -> RAM 0) lleva la misma libultra
     const bool mapped = (vram < 0x80000000u || vram >= 0xC0000000u) && n64_tlb_lookup(vram) < 0x00800000u;
@@ -196,6 +210,10 @@ int applyLibultraHook(uint8_t* rdram, recomp_context* ctx, uint32_t vram) {
         }
     }
     if (e.createThread) {
+        // Sin el gancho del exportador no hay planificador: los hilos correrian a la vez en varios nucleos y el juego se
+        // corrompe (NFL Quarterback Club). Se activa antes del primer hilo
+        static std::once_flag s_sched;
+        std::call_once(s_sched, [rdram] { if (hasStartThread(rdram)) n64_enable_guest_scheduler(rdram); });
         n64_on_os_create_thread(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7,
                                 (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));
         return 1;

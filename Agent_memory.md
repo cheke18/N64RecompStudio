@@ -1072,3 +1072,9 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - **LoadTile mayor que la TMEM:** el rotulo de Shadow Man (160x58 RGBA32, 37 KB en un rectangulo) salia en mosaico; la carga grande se guarda entera (`g_tmem` 64 KB, `g_tmemBigAt`).
 - **FPU con FR=1:** Shadow Man usa 32 registros independientes; el recompilado los emparejaba y el factor 4 del recorte del menu llegaba como 1 (menu negro con un recuadro 80x60). El exportador detecta `sdc1 $f<impar>, ...($sp)` (8 o mas), no aplica `fixOddFloatRegisters` y marca `n64_fpu_fr1` en func_table.c; main.cpp y savestate.cpp apuntan `f_odd` a f1. Los juegos FR=0 no cambian. Candidatos a volver a probar: otros de Acclaim.
 - Comprobado: NRVE (carrera), NGXE (partida), NSDE (titulo, menu, partida, pausa) y NNAE (sigue bien). Sintaxis arm64 de main, mips_interp, rcp_hle y savestate correcta.
+
+## (81) 22-dic-2026 - NFL Quarterback Club 99 (NQ9E) y 2000 (NQBE) jugables en Windows: menus, partido y pausa, audio sin silencios
+
+- **Causa:** cargan el juego desde 0x80300000 en 0x00100000 (TLB) y todo corre en el interprete; como el exportador no engancha osStartThread, no habia planificador y los hilos corrian en paralelo: la memoria se corrompia (fallo distinto en cada arranque).
+- **Arreglo:** al reconocer por firma el primer osCreateThread, `mips_interp.cpp` busca osStartThread en la RDRAM y llama a `n64_enable_guest_scheduler` (main.cpp) antes de que exista ningun hilo.
+- **Afecta a todo juego con libultra reconocida por firma** (si fallara alguno de los que ya iban, mirar aqui en el barrido).

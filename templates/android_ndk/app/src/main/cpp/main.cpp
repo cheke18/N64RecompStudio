@@ -2349,6 +2349,14 @@ extern "C" const int n64_guest_scheduler_absent = 0;
 extern "C" const int n64_guest_scheduler __attribute__((weak));
 #endif
 
+// Libultra reconocida por firma en la RDRAM (mips_interp.cpp): solo antes de que exista ningun hilo del juego
+extern "C" void n64_enable_guest_scheduler(uint8_t* rdram) {
+    std::lock_guard<std::mutex> lk(g_osThreadMutex);
+    if (gsched::active() || !g_osThreads.empty()) return;
+    gsched::init(&g_mqMutex, rdram);
+    LOGI("Planificador de hilos por prioridad activo (libultra interpretada)");
+}
+
 static void cpuThreadMain() {
     installFaultHandlers();
 
