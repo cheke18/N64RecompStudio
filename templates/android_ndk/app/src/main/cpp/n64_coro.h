@@ -35,7 +35,7 @@ void n64_esc_after(recomp_context* ctx);
 void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t longjmpAddr, recomp_func_t* longjmpFn, uint32_t raOffset);
 // Cambio de proceso en una rutina que guarda el contexto en la estructura de $a1 y restaura el de $a0 (Mortal Kombat Mythologies):
 // sustituye a la rutina entera. `entry` es la rutina (para el interprete donde no hay fibras), `longjmpFn` el longjmp del juego
-void n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t entry, recomp_func_t* longjmpFn, uint32_t raOffset);
+int n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t entry, recomp_func_t* longjmpFn, uint32_t raOffset, uint32_t selfSwap);
 
 #ifdef __cplusplus
 }

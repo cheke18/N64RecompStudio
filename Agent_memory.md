@@ -1020,3 +1020,11 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - Resultado: NRKE muestra "Nickelodeon Movies" y la pantalla de titulo de Rugrats in Paris (Press Start), 60 FPS, 964 DMA. NMKE sigue en su menu a 60 FPS.
 - Herramientas temporales (solo `build/tmp/trabajo`): `dbgfn.py ID segundos` (en el proyecto `_q8` instrumenta el planificador y vuelca por hilo la ultima funcion recompilada, quien esta ejecutando y mensajes a una cola).
 - Puede ayudar a otros juegos negros con `Corrutina: la funcion del proceso ... ha vuelto` en el log: revisar NWPE, NXGE, NWKX, NOFE, NWME, NP3E, NFHE.
+
+
+## (75) 21-dic-2026 - Off Road Challenge (NOFE): el cambio de proceso del motor Midway/THQ sin longjmp aparte
+- Sintoma: pantalla negra a 60 FPS (listas de dibujo con solo un clear, dma=178 y sin mas cargas). El bucle principal corre (estado en `0x8012C350`, lista de procesos en `0x80100104`), pero los procesos del juego nunca avanzaban.
+- Causa: `func_8004D4B8` es el `swapcontext` del juego (guarda ra,sp,fp,gp,s0-s7 y f20-f30 en `$a1`, llama a dos rutinas de interrupciones y carga de `$a0`) y no hay un `longjmp` separado en el juego. (1) `findGuestSetjmp` descartaba todo cuando no habia setjmp+longjmp, swaps incluidos; (2) su limite de tamaño (4000 caracteres de C generado) dejaba fuera esta rutina (4585).
+- Arreglo: (a) `src/AndroidExporter.cpp`: los swaps sobreviven sin longjmp (se restaura ejecutando el cuerpo del propio swap) y el limite sube a 9000; la llamada se emite como `if (n64_swap_context(rdram, ctx, 0xDIR, <longjmp o la propia rutina>, ra, selfSwap)) return;`. (b) `guest_coro.cpp`/`n64_coro.h`: `n64_swap_context` ahora devuelve int (1 = cambio hecho; 0 = ejecutar el cuerpo, que es lo que pasa al restaurar con `t_restoring`); con `selfSwap` pasa `$a1 = 0x80000240` (zona libre de la RDRAM) para que el cuerpo del swap no pise la estructura del proceso que se va. En arm64 la funcion devuelve 0 (cuerpo normal, como antes de (73)).
+- Resultado: NOFE muestra "OFF ROAD CHALLENGE" y los menus (One Player, Just Play, Start Circuit...), 30-60 FPS; revision rapida: NMKE sigue en su menu y NRKE llega al menu "New Game / Load Game / Options". Sintaxis arm64 de guest_coro.cpp sin errores.
+- Pendiente de la lista de negras: NWPE, NXGE, NWKX (blanca), NWME, NP3E, NFHE (no tienen corrutinas; otras causas).

@@ -237,7 +237,11 @@ extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t en
 // Cambio de proceso de una rutina que guarda en $a1 y carga de $a0: el proceso que se va queda como un setjmp en la estructura de
 // $a1 (se escriben los mismos registros que la rutina: $sp, $fp, $gp y $s0-$s7; $ra lo ocupa la marca) y se salta al longjmp de
 // la de $a0. Al volver a el con un longjmp, el del juego restaura esos registros y este setjmp sigue donde se quedo
-extern "C" void n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t, recomp_func_t* longjmpFn, uint32_t raOffset) {
+// Devuelve 1 si el cambio se ha hecho (el llamador sale), 0 si el cuerpo de la rutina debe ejecutarse (restaurar los registros del proceso al
+// que se cambia; con `selfSwap` no hay un longjmp aparte y se usa el cuerpo de la propia rutina, que antes guarda en $a1: una zona libre de la
+// RDRAM, ya que lo guardado ya esta en la estructura del proceso que se va)
+extern "C" int n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t, recomp_func_t* longjmpFn, uint32_t raOffset, uint32_t selfSwap) {
+    if (t_restoring) { t_restoring = false; return 0; }
     const uint32_t next = (uint32_t)ctx->r4, cur = (uint32_t)ctx->r5;
     const uint32_t returnTo = (uint32_t)ctx->r31;
     const gpr regs[11] = { ctx->r29, ctx->r30, ctx->r28, ctx->r16, ctx->r17, ctx->r18, ctx->r19, ctx->r20, ctx->r21, ctx->r22, ctx->r23 };
@@ -254,15 +258,19 @@ extern "C" void n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t, 
         n64_mem_write32(rdram, (uint64_t)(int32_t)(cur + raOffset), point->token);
         for (int i = 0; i < 11; ++i) n64_mem_write32(rdram, (uint64_t)(int32_t)(cur + raOffset + offsets[i]), (uint32_t)regs[i]);
     }
-    if (setjmp(*jb)) { ctx->r31 = (gpr)(int32_t)returnTo; return; }
+    if (setjmp(*jb)) { ctx->r31 = (gpr)(int32_t)returnTo; return 1; }
     ctx->r4 = (gpr)(int32_t)next;
-    ctx->r5 = 0;
-    n64_longjmp(rdram, ctx, longjmpFn, raOffset);
+    ctx->r5 = (gpr)(int32_t)(selfSwap ? 0x80000240u : 0u);
+    if (!n64_longjmp(rdram, ctx, longjmpFn, raOffset)) {  // sin soporte para esa estructura: se ejecuta el cuerpo normal
+        ctx->r4 = (gpr)(int32_t)next; ctx->r5 = (gpr)(int32_t)cur; ctx->r31 = (gpr)(int32_t)returnTo;
+        return 0;
+    }
+    return 1;
 }
 
 #else
 
-extern "C" void n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t entry, recomp_func_t*, uint32_t) { n64_run_guest(rdram, ctx, entry); }
+extern "C" int n64_swap_context(uint8_t*, recomp_context*, uint32_t, recomp_func_t*, uint32_t, uint32_t) { return 0; }
 extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t, recomp_func_t*, uint32_t) { n64_run_guest(rdram, ctx, entry); }
 extern "C" jmp_buf* n64_setjmp_mark(uint8_t*, recomp_context*, uint32_t) { return nullptr; }
 extern "C" int n64_longjmp(uint8_t*, recomp_context*, recomp_func_t*, uint32_t) { return 0; }

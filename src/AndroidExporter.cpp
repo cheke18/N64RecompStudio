@@ -897,7 +897,7 @@ namespace
                 at = next;
                 const bool hasCalls = body.find(": jal") != std::string::npos;
                 if (body.size() > 12000 || body.find("$s7, ") == std::string::npos || body.find("($a0)") == std::string::npos ||
-                    (hasCalls && (body.size() > 4000 || body.find(": jr          $ra") == std::string::npos)))
+                    (hasCalls && (body.size() > 9000 || body.find(": jr          $ra") == std::string::npos)))
                     continue;
                 std::set<std::string> stores, loads;
                 int storedRa = -1, loadedRa = -1;
@@ -939,12 +939,8 @@ namespace
                 }
             }
         }
-        if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); swaps.clear(); }
-        for (auto it = swaps.begin(); it != swaps.end();) {  // el cambio necesita el longjmp que usa su misma estructura
-            bool found = false;
-            for (const auto& lj : longjmps) found = found || lj.second == it->second;
-            it = found ? std::next(it) : swaps.erase(it);
-        }
+        if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); }
+        // Un cambio sin el longjmp de su misma estructura (Off Road Challenge, Rugrats) se restaura ejecutando su propio cuerpo
     }
 
     // Cambio de proceso propio en una sola rutina (WWF Attitude, ECW Hardcore Revolution), cuando esta y su longjmp son destinos
@@ -2026,7 +2022,8 @@ return false;
                         {
                             std::string longjmpName;
                             for (const auto& lj : longjmps) if (lj.second == swapFn->second) { longjmpName = lj.first; break; }
-                            lineC += " { n64_swap_context(rdram, ctx, 0x" + hexAddr + "u, " + longjmpName + ", " + std::to_string(swapFn->second) + "u); return; }";
+                            const bool selfSwap = longjmpName.empty();
+                            lineC += " if (n64_swap_context(rdram, ctx, 0x" + hexAddr + "u, " + (selfSwap ? name : longjmpName) + ", " + std::to_string(swapFn->second) + "u, " + (selfSwap ? "1u" : "0u") + ")) return;";
                         }
                         inSwitch = stack.switches.count(name) != 0;
                         inSaver = inSwitch || stack.savers.count(name) != 0;
