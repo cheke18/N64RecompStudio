@@ -1085,3 +1085,9 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - **Caida tras Start = comprobacion anticopia:** lee 0x80000284, que en la consola es una instruccion de la ultima rutina del IPL3 (CIC 6103: ROM 0x4C0..0x768 copiada a la RAM 0). Sin ella activaba un modo que usa 0x80010000 como bufer y pisaba su propio codigo. Ahora se copia esa rutina (desde 0x200, sin tocar los vectores) en los CIC 6102 y 6103.
 - **Afecta a todos los juegos 6102/6103** (mirar aqui si en el barrido alguno cambia al arrancar).
 - Metodo util: cuando algo pisa codigo, proteger la pagina de la RDRAM con `VirtualProtect` + manejador de excepciones y resolver la pila con el `.map` (solo en el proyecto `_q8`).
+
+## (83) 22-dic-2026 - Pokemon Stadium 2 (NP3E) jugable en Windows: menus a 30 fps, audio sin silencios
+
+- **Causa:** el exportador buscaba las firmas de libultra en todo el cuerpo de la funcion; una rutina de mezcla de sonido de miles de instrucciones (0x800215B4) contenia todos los textos de `osSendMesg`, se sustituia y el hilo de audio quedaba bloqueado en una cola sin crear (negro y mudo a los 15 s).
+- **Arreglo:** en `AndroidExporter.cpp` los ganchos de mando, osCreateThread, osPiStartDma, osRecvMesg y osSendMesg solo se aplican a funciones de 400 instrucciones o menos.
+- **Afecta a cualquier juego que se exporte de nuevo** (solo quita ganchos puestos en funciones enormes).

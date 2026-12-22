@@ -2270,6 +2270,11 @@ copiedCount++;
                         pos = bodyEnd + 3; continue;
                     }
                     std::string body = fullC.substr(bodyStart, bodyEnd - bodyStart);
+                    // Las funciones de libultra son cortas. En una de miles de instrucciones las firmas por texto aparecen
+                    // sueltas: la mezcla de sonido de Pokemon Stadium 2 pasaba por osSendMesg y bloqueaba su hilo de audio
+                    size_t instrs = 0;
+                    for (size_t at = body.find("// 0x"); at != std::string::npos && instrs <= 400; at = body.find("// 0x", at + 5)) ++instrs;
+                    const bool libSized = instrs <= 400;
 
                     // Mando (libultra): se sustituyen por la lectura tactil de main.cpp
                     {
@@ -2281,7 +2286,7 @@ copiedCount++;
                         };
                         for (const ContHook& ch : contHooks)
                         {
-                            bool match = body.find(ch.name) == std::string::npos;
+                            bool match = libSized && body.find(ch.name) == std::string::npos;
                             for (const char* needle : ch.needles) match = match && body.find(needle) != std::string::npos;
                             if (!match) continue;
                             std::string hook = std::string("\n    ") + ch.name + "(rdram, ctx); return;";
@@ -2303,7 +2308,7 @@ copiedCount++;
                         }
                     }
                     // Firma de osCreateThread: guarda a0..a3 en 0x20..0x2C($sp) y lee 0x30($sp)
-                    if (body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
+                    if (libSized && body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
                         body.find("sw          $a2, 0x30($sp)") != std::string::npos &&
                         body.find("(0X14)), (ctx->r14))") != std::string::npos &&
                         // SR inicial del hilo (0xFF03): descarta funciones del juego con el mismo marco de pila
@@ -2317,7 +2322,7 @@ copiedCount++;
                         createThreadHooked = true;
                     }
                     // Firma universal de osPiStartDma: stack -0x28, guarda a0..a3 en 0x28..0x34($sp) y sin break 7
-                    else if (body.find("addiu       $sp, $sp, -0x28") != std::string::npos &&
+                    else if (libSized && body.find("addiu       $sp, $sp, -0x28") != std::string::npos &&
                              body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
                              body.find("sw          $a3, 0x34($sp)") != std::string::npos &&
                              body.find("break       7") == std::string::npos &&
@@ -2335,7 +2340,7 @@ copiedCount++;
                         modifiedOs = true;
                     }
                     // osPiStartDma con otro marco de pila (ver isCompactPiStartDma)
-                    else if (isCompactPiStartDma(body))
+                    else if (libSized && isCompactPiStartDma(body))
                     {
                         std::string hook = "\n    n64_os_pi_start_dma(rdram, ctx); return;";
                         fullC.insert(bodyStart + 1, hook);
@@ -2343,7 +2348,7 @@ copiedCount++;
                         modifiedOs = true;
                     }
                     // Firma universal de osRecvMesg: stack -0x28, guarda a0..a2 en 0x28..0x30($sp) y tiene break 7
-                    else if (body.find("addiu       $sp, $sp, -0x28") != std::string::npos &&
+                    else if (libSized && body.find("addiu       $sp, $sp, -0x28") != std::string::npos &&
                              body.find("sw          $a0, 0x28($sp)") != std::string::npos &&
                              body.find("sw          $a2, 0x30($sp)") != std::string::npos &&
                              body.find("break       7") != std::string::npos &&
@@ -2362,7 +2367,7 @@ copiedCount++;
                         modifiedOs = true;
                     }
                     // Firma universal de osSendMesg: stack -0x38, guarda a0..a2 en 0x38..0x40($sp) y tiene break 7
-                    else if (body.find("addiu       $sp, $sp, -0x38") != std::string::npos &&
+                    else if (libSized && body.find("addiu       $sp, $sp, -0x38") != std::string::npos &&
                              body.find("sw          $a0, 0x38($sp)") != std::string::npos &&
                              body.find("sw          $a2, 0x40($sp)") != std::string::npos &&
                              body.find("break       7") != std::string::npos &&
