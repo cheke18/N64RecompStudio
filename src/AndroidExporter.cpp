@@ -4,6 +4,7 @@
 #include "AndroidExporter.h"
 #include "RomPatcher.h"
 #include "TaskProgress.h"
+#include "../templates/android_ndk/app/src/main/cpp/libultra_sig.h"
 
 #include <windows.h>
 #include <wincodec.h>
@@ -908,9 +909,9 @@ namespace
     //  - cambio: guarda $ra y $sp en una estructura (`sw $ra, X($rb)`, `sw $sp, Y($rb)`), llama a otras rutinas y termina con
     //    `j longjmp`. La estructura del proceso que se va no tiene por que ser $a0
     struct StaticSwitch { std::string longjmpName; uint32_t longjmpAddr = 0; uint32_t raOffset = 0; uint32_t entry = 0; };
-    struct StaticCoro { std::map<std::string, uint32_t> longjmps; std::map<std::string, StaticSwitch> switches; std::set<std::string> recompiled; };
+    struct StaticCoro { std::map<std::string, uint32_t> longjmps; std::map<std::string, StaticSwitch> switches; std::set<std::string> recompiled; bool viaDefined = false; };
 
-    StaticCoro findStaticTaskSwitch(const std::filesystem::path& dir, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom)
+    StaticCoro findStaticTaskSwitch(const std::filesystem::path& dir, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom, bool includeDefined = false)
     {
         StaticCoro result;
         std::error_code ec;
@@ -918,13 +919,23 @@ namespace
         const std::regex call(R"(\b(static_(\d+)_([0-9A-F]{8})|func_([0-9a-f]{8})_c(\d+))\(rdram, ctx\);)");
         std::map<std::string, std::pair<size_t, uint32_t>> names;  // nombre -> (seccion, vram)
         std::set<std::string> defined;                              // funciones con cuerpo recompilado
-        const std::regex body(R"(RECOMP_FUNC void (\w+)\()");
+        std::map<std::string, std::pair<size_t, uint32_t>> plainNames;  // funciones normales (solo si includeDefined)
+        const std::regex body(R"(RECOMP_FUNC void (\w+)\()"), plain(R"(RECOMP_FUNC void (func_([0-9a-f]{8}))\()");
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
         {
             if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
             std::ifstream in(entry.path(), std::ios::binary);
             const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             for (std::sregex_iterator it(code.begin(), code.end(), body), end; it != end; ++it) defined.insert((*it)[1].str());
+            // Juegos de EA (NHL Breakaway): el longjmp del motor es una rutina normal del codigo recompilado (el cambio de tarea que
+            // salta a el si es un destino sin traducir). Solo se busca si el juego no tiene un setjmp/longjmp reconocido aparte
+            if (includeDefined)
+                for (std::sregex_iterator it(code.begin(), code.end(), plain), end; it != end; ++it)
+                {
+                    const uint32_t vram = static_cast<uint32_t>(std::strtoul((*it)[2].str().c_str(), nullptr, 16));
+                    for (size_t k = 0; k < sections.size(); ++k)
+                        if (vram >= sections[k].vram && vram - sections[k].vram < sections[k].size) { plainNames[(*it)[1].str()] = { k, vram }; break; }
+                }
             for (std::sregex_iterator it(code.begin(), code.end(), call), end; it != end; ++it)
             {
                 const bool isStatic = (*it)[2].matched;
@@ -939,28 +950,38 @@ namespace
             insn = (static_cast<uint32_t>(rom[at]) << 24) | (static_cast<uint32_t>(rom[at + 1]) << 16) | (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
             return true;
         };
+        auto findLongjmps = [&]() {
         for (const auto& item : names)
-        {
-            std::set<uint32_t> loads;
-            int loadedRa = -1;
-            bool leaf = true, ended = false;
-            for (size_t k = 0; k < 64; ++k)
             {
-                uint32_t insn = 0;
-                if (!fetch(item.second.first, item.second.second, k, insn)) { leaf = false; break; }
-                const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u;
-                if (op == 3 || op == 2) { leaf = false; break; }
-                if (insn == 0x03E00008u) { ended = true; break; }
-                if (op == 0x23 && rs == 4u && (rt == 31u || rt == 29u || (rt >= 16u && rt <= 23u))) {
-                    loads.insert(rt);
-                    if (rt == 31u) loadedRa = static_cast<int16_t>(insn & 0xFFFFu);
+                std::set<uint32_t> loads;
+                int loadedRa = -1;
+                bool leaf = true, ended = false;
+                for (size_t k = 0; k < 64; ++k)
+                {
+                    uint32_t insn = 0;
+                    if (!fetch(item.second.first, item.second.second, k, insn)) { leaf = false; break; }
+                    const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u;
+                    if (op == 3 || op == 2) { leaf = false; break; }
+                    if (insn == 0x03E00008u) { ended = true; break; }
+                    if (op == 0x23 && rs == 4u && (rt == 31u || rt == 29u || (rt >= 16u && rt <= 23u))) {
+                        loads.insert(rt);
+                        if (rt == 31u) loadedRa = static_cast<int16_t>(insn & 0xFFFFu);
+                    }
+                }
+                if (leaf && ended && loads.size() == 10 && loadedRa >= 0)
+                {
+                    result.longjmps[item.first] = static_cast<uint32_t>(loadedRa);
+                    if (defined.count(item.first)) result.recompiled.insert(item.first);
                 }
             }
-            if (leaf && ended && loads.size() == 10 && loadedRa >= 0)
-            {
-                result.longjmps[item.first] = static_cast<uint32_t>(loadedRa);
-                if (defined.count(item.first)) result.recompiled.insert(item.first);
-            }
+        };
+        findLongjmps();
+        // Solo si el juego no lleva un longjmp sin traducir: el de NHL Breakaway es una rutina normal del codigo recompilado
+        if (result.longjmps.empty() && includeDefined && !plainNames.empty())
+        {
+            for (const auto& item : plainNames) names[item.first] = item.second;
+            result.viaDefined = true;
+            findLongjmps();
         }
         if (result.longjmps.empty()) return result;
         for (const auto& item : names)
@@ -1827,6 +1848,9 @@ int copiedCount = 0;
             osBlocks = libultraBlocks(std::filesystem::path(recompOutputDir) / "symbols.toml", bytes);
         }
     }
+    std::vector<std::pair<uint32_t, std::string>> taskSwitchEntries;  // cambios de proceso del motor: tambien los toma el interprete por la tabla
+    bool guestSetjmpFound = false;  // findGuestSetjmp reconocio un setjmp/longjmp
+    bool createThreadHooked = false;  // osCreateThread engancho en el codigo recompilado
     bool hasThreadScheduler = false;  // se engancho osStartThread: el runtime planifica los hilos por prioridad
     {
         std::filesystem::path recompDir = std::filesystem::path(androidOutDir) / "app" / "src" / "main" / "cpp" / "recomp";
@@ -1839,16 +1863,17 @@ return false;
 if (!next("Adaptando el código C recompilado", 0.15f, 0.7f)) return false;
 std::map<std::string, std::string> guards;
 StaticCoro staticCoro;  // cambio de proceso propio del motor (Acclaim)
+std::map<std::string, int> setjmps, longjmps;
+findGuestSetjmp(recompOutputDir, setjmps, longjmps);
+guestSetjmpFound = !setjmps.empty();
 {
     std::filesystem::path image = std::filesystem::path(recompOutputDir) / "recomp_rom.z64";
     if (!std::filesystem::exists(image, ec)) image = std::filesystem::path(recompOutputDir) / "normalized.z64";
     std::ifstream in(image, std::ios::binary);
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     guards = overlayGuards(std::filesystem::path(recompOutputDir) / "symbols.toml", bytes, header.loadAddress);
-    staticCoro = findStaticTaskSwitch(recompOutputDir, readRomSections(std::filesystem::path(recompOutputDir) / "symbols.toml"), bytes);
+    staticCoro = findStaticTaskSwitch(recompOutputDir, readRomSections(std::filesystem::path(recompOutputDir) / "symbols.toml"), bytes, !guestSetjmpFound);
 }
-std::map<std::string, int> setjmps, longjmps;
-findGuestSetjmp(recompOutputDir, setjmps, longjmps);
 // El longjmp del motor se recompila como una funcion normal: lleva la entrada de n64_longjmp, y el cambio (interpretado) lo usa
 if (!staticCoro.switches.empty())
     for (const auto& name : staticCoro.recompiled) longjmps[name] = static_cast<int>(staticCoro.longjmps[name]);
@@ -1904,8 +1929,17 @@ return false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
                 bool needsCoro = !setjmps.empty() || !stack.switches.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
                 uint32_t lastJal = 0;
+                // `div` / `divu` con divisor 0: la CPU no se detiene (LO = -1 o 1, HI = dividendo) y el compilador del juego comprueba
+                // el divisor despues (`bne rt, zero; break 7`); el division del PC si lo hacia, y cerraba el hilo del juego (NHL Breakaway)
+                static const std::regex divSigned(R"(lo = S32\(S64\(S32\((ctx->r\d+|0)\)\) / S64\(S32\((ctx->r\d+|0)\)\)\); hi = S32\(S64\(S32\(\1\)\) % S64\(S32\(\2\)\)\);)"),
+                    divUnsigned(R"(lo = S32\(U32\((ctx->r\d+|0)\) / U32\((ctx->r\d+|0)\)\); hi = S32\(U32\(\1\) % U32\(\2\)\);)");
                 while (std::getline(inC, lineC))
                 {
+                    if (lineC.find("lo = S32(") != std::string::npos && lineC.find(" / ") != std::string::npos)
+                    {
+                        lineC = std::regex_replace(lineC, divSigned, "if (S32($2) != 0) { lo = S32(S64(S32($1)) / S64(S32($2))); hi = S32(S64(S32($1)) % S64(S32($2))); } else { lo = S32($1) < 0 ? 1 : -1; hi = S32($1); }");
+                        lineC = std::regex_replace(lineC, divUnsigned, "if (U32($2) != 0) { lo = S32(U32($1) / U32($2)); hi = S32(U32($1) % U32($2)); } else { lo = -1; hi = S32(U32($1)); }");
+                    }
                     if (!callerReaders.empty())
                     {
                         const size_t jal = lineC.find(": jal ");
@@ -2161,6 +2195,7 @@ copiedCount++;
                         fullC.insert(bodyStart + 1, hook);
                         bodyEnd += hook.size();
                         modifiedOs = true;
+                        createThreadHooked = true;
                     }
                     // Firma universal de osPiStartDma: stack -0x28, guarda a0..a3 en 0x28..0x34($sp) y sin break 7
                     else if (body.find("addiu       $sp, $sp, -0x28") != std::string::npos &&
@@ -2383,6 +2418,7 @@ copiedCount++;
                             bodyEnd += hook.size();
                             modifiedOs = true;
                             if (std::string(hookName) == "n64_os_start_thread") hasThreadScheduler = true;
+                            if (std::string(hookName) == "n64_on_os_create_thread") createThreadHooked = true;
                             logs.push_back(std::string("Gancho de libultra (GCC): ") + hookName);
                         }
                     }
@@ -2527,6 +2563,24 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                     // (Rush 2 la llamaba desde su hilo principal y, vacia, el hilo terminaba): al interprete igualmente
                     if (kind != 2)
                     {
+                        // osStartThread dentro de codigo que el recompilador no tradujo: el runtime la sustituye por firma, asi que
+                        // el planificador de hilos por prioridad se activa igual que si la hubiera enganchado aqui (NHL Breakaway)
+                        if (!hasThreadScheduler && createThreadHooked)
+                        {
+                            const size_t base = static_cast<size_t>(romSections[index].rom) + (vram - romSections[index].vram);
+                            const n64sig::Match sig = n64sig::classify([&](uint32_t pc, uint32_t& word) {
+                                const size_t at = base + (pc - vram);
+                                if (at + 4 > romBytes.size()) return false;
+                                word = (static_cast<uint32_t>(romBytes[at]) << 24) | (static_cast<uint32_t>(romBytes[at + 1]) << 16) |
+                                       (static_cast<uint32_t>(romBytes[at + 2]) << 8) | static_cast<uint32_t>(romBytes[at + 3]);
+                                return true;
+                            }, vram);
+                            if (sig.name && sig.replaces && std::string(sig.name) == "n64_os_start_thread")
+                            {
+                                hasThreadScheduler = true;
+                                logs.push_back("osStartThread sin traducir reconocida por firma en " + fname + ": planificador de hilos activo");
+                            }
+                        }
                         char call[64];
                         std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, 0x%.8Xu); }", vram);
                         ++cover.interpreted;
@@ -2564,11 +2618,15 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         if (stubsOut.is_open())
         {
             stubsOut << "#include \"recomp.h\"\n#include \"funcs.h\"\n";
-            const StaticCoro staticCoro = findStaticTaskSwitch(recompOutputDir, romSections, romBytes);
+            const StaticCoro staticCoro = findStaticTaskSwitch(recompOutputDir, romSections, romBytes, !guestSetjmpFound);
             if (!staticCoro.switches.empty())
             {
                 stubsOut << "#include \"n64_coro.h\"\n";
-                for (const auto& found : staticCoro.switches) logs.push_back("Cambio de proceso del juego: " + found.first + " (longjmp " + found.second.longjmpName + ")");
+                for (const auto& found : staticCoro.switches)
+                {
+                    logs.push_back("Cambio de proceso del juego: " + found.first + " (longjmp " + found.second.longjmpName + ")");
+                    if (staticCoro.viaDefined) taskSwitchEntries.emplace_back(found.second.entry, found.first);
+                }
             }
             stubsOut << "\n";
             // Los cambios de proceso y sus longjmp van por las corrutinas del runtime
@@ -2679,6 +2737,9 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 }
             }
         }
+        // Un hilo interpretado que llama al cambio de proceso debe pasar por n64_task_switch y no ejecutar su codigo suelto
+        for (const auto& found : taskSwitchEntries)
+            if (found.first >= 0x70000000u) entries.push_back(found);
         std::sort(entries.begin(), entries.end());
         const std::map<std::string, FunctionSignature> signatures = readSignatures(
             std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes);

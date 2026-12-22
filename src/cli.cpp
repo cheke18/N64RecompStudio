@@ -21,7 +21,7 @@ namespace {
 
 // Solo las lineas que explican un fallo o resumen una etapa: los logs completos son enormes
 void print(const char* stage, const std::vector<std::string>& logs) {
-    static const char* const keep[] = { "ERROR", "ADVERTENCIA", "Cobertura", "Stubs generados", "recuperadas", "Bloques comprimidos" };
+    static const char* const keep[] = { "ERROR", "ADVERTENCIA", "Cobertura", "Stubs generados", "recuperadas", "Bloques comprimidos", "planificador", "Cambio de proceso" };
     for (const std::string& line : logs)
         for (const char* word : keep)
             if (line.find(word) != std::string::npos) { std::printf("[%s] %s\n", stage, line.c_str()); break; }
