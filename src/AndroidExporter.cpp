@@ -2204,7 +2204,7 @@ copiedCount++;
                         body.find("$zero, 0xFF03") != std::string::npos &&
                         body.find("n64_on_os_create_thread") == std::string::npos)
                     {
-                        std::string hook = "\n    n64_on_os_create_thread(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7, (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));";
+                        std::string hook = "\n    n64_creator_gp = (uint32_t)ctx->r28; n64_on_os_create_thread(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7, (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));";
                         fullC.insert(bodyStart + 1, hook);
                         bodyEnd += hook.size();
                         modifiedOs = true;
@@ -2423,7 +2423,7 @@ copiedCount++;
                         bool replaces = false;
                         if (const char* hookName = libultraGccHook(body, replaces))
                         {
-                            const std::string hook = std::string("\n    ") + hookName +
+                            const std::string hook = std::string("\n    ") + (std::string(hookName) == "n64_on_os_create_thread" ? "n64_creator_gp = (uint32_t)ctx->r28; " : "") + hookName +
                                 (std::string(hookName) == "n64_on_os_create_thread"
                                      ? "(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7, (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));"
                                      : replaces ? "(rdram, ctx); return;" : "(rdram, ctx);");

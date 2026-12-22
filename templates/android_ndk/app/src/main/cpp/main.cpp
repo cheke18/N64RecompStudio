@@ -74,6 +74,7 @@ static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_
 // Lo define func_table.c: direccion de las funciones menos la de su codigo en RAM (juegos de Acclaim enlazados en 0x00200000 + RAM)
 extern "C" const uint32_t n64_vram_shift;
 static uint32_t g_entryPoint = 0x80000400u;
+static uint32_t g_entryGp = 0;  // $gp que fija entry.s (se salta: el recompilador entra directo en bootproc)
 static bool g_entryViaInterp = false;  // el arranque es un trozo de codigo del cartucho sin funcion recompilada: lo ejecuta el interprete
 struct BootCall { uint32_t target; uint32_t a0, a1, a2, a3; };
 static std::vector<BootCall> g_bootCalls;
@@ -228,7 +229,9 @@ static void leaveBootContext() {
 
 #include <map>
 #include <mutex>
-struct OsThreadInfo { uint32_t id; uint32_t entry; uint32_t arg; uint32_t sp; bool started; };
+struct OsThreadInfo { uint32_t id; uint32_t entry; uint32_t arg; uint32_t sp; bool started; uint32_t gp = 0; };
+// $gp de quien llama a osCreateThread (lo escribe el gancho): el hilo nuevo lo hereda, como si libultra lo conservara
+extern "C" uint32_t n64_creator_gp = 0;
 static std::mutex g_osThreadMutex;
 static std::map<uint32_t, OsThreadInfo> g_osThreads;
 
@@ -240,6 +243,11 @@ static void runOsThreadEntry(uint32_t key, uint32_t id, uint32_t entry, uint32_t
 
     recomp_context tctx{};
     tctx.r4 = (int32_t)arg;
+    {   // Codigo compilado con $gp (Starshot: malloc lee un indicador con lb 1872($gp)): el hilo nuevo empieza con el $gp global
+        std::lock_guard<std::mutex> lk(g_osThreadMutex);
+        auto it = g_osThreads.find(key);
+        if (it != g_osThreads.end() && it->second.gp >= 0x80000000u) tctx.r28 = (int64_t)(int32_t)it->second.gp;
+    }
     // Como libultra (context.sp = sp - 16): la funcion de entrada guarda su argumento por encima de su marco, y sin
     // ese hueco pisaba lo que hubiera tras la pila (Cruis'n World: el tipo de los avisos de retrazo de su planificador)
     // La pila puede estar en memoria que la TLB mapea bajo 0x80000000 (Indiana Jones: 0x40050000): se conserva la direccion virtual
@@ -300,7 +308,7 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
         std::lock_guard<std::mutex> lk(g_osThreadMutex);
         auto& slot = g_osThreads[tAddr & 0x007FFFFFu];
         if (slot.started && slot.entry == entry) return;
-        slot = { id, entry, arg, sp, !gsched::active() };
+        slot = { id, entry, arg, sp, !gsched::active(), n64_creator_gp };
     }
     if (gsched::active()) {  // corre cuando el juego llame a osStartThread
         // Crear de nuevo sobre la misma estructura deja atras al hilo anterior: sin esto osStartThread reanudaria
@@ -2064,6 +2072,19 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         }
         // entry.s (que no se ejecuta: se salta directo a bootproc) borra la BSS. Patron estandar de libultra:
         // lui t0,hi; lui t1,lenHi; addiu t0,t0,lo; ori t1,t1,lenLo
+        // $gp que deja entry.s (`lui gp,hi; addiu gp,gp,lo`): bootproc y los hilos de juegos compilados con $gp lo usan
+        {
+            uint32_t gp = 0; bool have = false;
+            for (uint32_t i = 0; i < 64; ++i) {
+                const uint32_t w = readBE32(buf + 0x1000 + i * 4u);
+                if ((w >> 16) == 0x3C1Cu) { gp = (w & 0xFFFFu) << 16; have = true; }
+                else if (have && ((w >> 16) == 0x279Cu || (w >> 16) == 0x373Cu)) {  // addiu / ori gp,gp,lo
+                    gp = (w >> 26) == 9u ? gp + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu) : (gp | (w & 0xFFFFu));
+                    if (gp >= 0x80000400u && gp < 0x80800000u) { g_entryGp = gp; LOGI("gp de entry.s: 0x%08X", gp); }
+                    break;
+                }
+            }
+        }
         const uint32_t e0 = readBE32(buf + 0x1000), e1 = readBE32(buf + 0x1004), e2 = readBE32(buf + 0x1008), e3 = readBE32(buf + 0x100C);
         if ((e0 >> 16) == 0x3C08u && (e1 >> 16) == 0x3C09u && (e2 >> 16) == 0x2508u && (e3 >> 16) == 0x3529u) {
             const uint32_t bss = ((e0 & 0xFFFFu) << 16) + (uint32_t)(int32_t)(int16_t)(e2 & 0xFFFFu);
@@ -2083,9 +2104,12 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             known[0] = true;      // $zero vale 0 (ori t1,zero,len: Bomberman Hero)
             uint32_t stored = 0;  // destino del primer `sw zero`
             uint32_t pendingCount = 0, pendingReg = 0;  // cuenta atras que se decrementa ANTES de los `sw zero` (Hudson)
-            for (uint32_t i = 0; i < 16; ++i) {
+            // Mas alla de las 16 primeras instrucciones solo se sigue buscando otro bucle de borrado (Starshot: borra la BSS
+            // y despues la sbss con un segundo bucle identico); un salto/llamada ya es codigo del juego
+            for (uint32_t i = 0; i < 40; ++i) {
                 const uint32_t w = readBE32(buf + 0x1000 + i * 4u);
                 const uint32_t op = w >> 26, rs = (w >> 21) & 31u, rt = (w >> 16) & 31u;
+                if (i >= 16 && (op == 2u || op == 3u || (op == 0u && ((w & 0x3Fu) == 8u || (w & 0x3Fu) == 9u)))) break;
                 if (op == 0x0F) { value[rt] = (w & 0xFFFFu) << 16; known[rt] = true; }
                 else if ((op == 0x08 || op == 0x09 || op == 0x0D) && known[rs] && rt != 0) {
                     const uint32_t next = readBE32(buf + 0x1000 + (i + 1u) * 4u);
@@ -2110,12 +2134,16 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                     stored = value[rs] + (uint32_t)(int32_t)(int16_t)(w & 0xFFFFu);
                 } else if (op == 0 && (w & 0x3Fu) == 0x21u && known[rs] && known[rt] && ((w >> 11) & 31u) != 0) {  // addu rd, rs, rt: fin = inicio + longitud (NHL 99)
                     value[(w >> 11) & 31u] = value[rs] + value[rt]; known[(w >> 11) & 31u] = true;
-                } else if (op == 0 && (w & 0x3Fu) == 0x2Bu && ((w >> 11) & 31u) == 1u) {  // sltu $at, rs, rt
+                } else if (op == 0 && (w & 0x3Fu) == 0x2Bu && (((w >> 11) & 31u) == 1u || (readBE32(buf + 0x1000 + (i + 1u) * 4u) >> 16) == (0x1400u | (((w >> 11) & 31u) << 5)))) {  // sltu $at (o $t2: South Park), rs, rt
                     const uint32_t a = value[(w >> 21) & 31u], b = value[(w >> 16) & 31u];
                     if (known[(w >> 21) & 31u] && known[(w >> 16) & 31u] && a >= 0x80000404u && b > a && b <= 0x80800000u) {
                         // addiu rs,rs,4 precede al sltu: el bucle borra desde el valor inicial hasta b
                         std::memset(g_rdram + (a - 4u - 0x80000000u), 0, b - a + 4u);
                         LOGI("BSS borrada como entry.s (EA): 0x%08X + 0x%X bytes", a - 4u, b - a + 4u);
+                        // puede haber un segundo bucle igual a continuacion: se sigue con las mismas variables
+                        stored = 0; pendingReg = 0;
+                        for (uint32_t k = 0; k < 32; ++k) if (k != 0) known[k] = false;
+                        continue;
                     }
                     break;
                 }
@@ -2140,6 +2168,7 @@ static void cpuThreadMain() {
 
     recomp_context ctx{};
     ctx.r29 = 0xFFFFFFFF807FFF00ULL;
+    if (g_entryGp) ctx.r28 = (int64_t)(int32_t)g_entryGp;
     ctx.f_odd = &ctx.f0.u32h;
     ctx.status_reg = 0x0000FF01u;
 
