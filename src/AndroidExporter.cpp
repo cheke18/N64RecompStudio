@@ -2956,12 +2956,14 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 i = end;
             }
             tblOut << "};\n";
+            tblOut << "int n64_patched_code(uint32_t vram, uint32_t bytes);\n";  // codigo que el juego reescribe (main.cpp)
             tblOut << "int n64_function_matches(uint32_t vram) {\n"
                       "    if (vram < 0x80000000u) return 1;\n"
                       "    size_t lo = 0, hi = sizeof(kFuncTable) / sizeof(kFuncTable[0]);\n"
                       "    while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (kFuncTable[mid].vram < vram) lo = mid + 1; else hi = mid; }\n"
                       "    if (lo >= sizeof(kFuncTable) / sizeof(kFuncTable[0]) || kFuncTable[lo].vram != vram || !kFuncTable[lo].fn) return 1;\n"
                       "    const FuncCheck* c = &kFuncChecks[lo];\n"
+                      "    if (c->words && n64_patched_code(vram, c->words * 4u)) return 0;\n"
                       "    if (!c->words || " + physical + " + c->words * 4u > 0x00800000u) return 1;\n"
                       "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + " + physical + ");\n"
                       "    const uint32_t samples = c->words < 64u ? c->words : 64u;\n"

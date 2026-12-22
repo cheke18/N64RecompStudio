@@ -734,7 +734,9 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     if (stride == 0) stride = (rowBytes + 7u) & ~7u;
     if (srcW * srcH > 128 * 128) {
         srcH = std::max(1, std::min(srcH, (int)(4096u / std::max(1u, stride))));
-        if (!at.mask) h = srcH;
+        // Con mascara y sin clamp el alto lo da la mascara, no el tile (rotulos de World Driver, en espejo cada 64 filas
+        // con un tile de 609x49: recortados a 26 filas salian como ruido)
+        if (!at.mask && !(t.maskt && t.maskt <= 10u && !(t.cmt & 2))) h = srcH;
     }
     g_texW = (float)w; g_texH = (float)h;
     uint8_t wrapS = as.wrap, wrapT = at.wrap;
@@ -746,8 +748,12 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     auto mix = [&key](uint32_t v) { key ^= v; key *= 1099511628211ull; };
     mix(t.fmt); mix(t.siz); mix((uint32_t)w); mix((uint32_t)h); mix(wrapS); mix(wrapT); mix(linear);
     mix(as.mask * 2u + as.mirror); mix(at.mask * 2u + at.mirror);
-    for (int y = 0; !(y >= srcH); ++y)
-        for (uint32_t x = 0; !(x >= rowBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & 4095u]);
+    // Con mascara y sin clamp la textura lee mas alla del tamano del tile (World Driver pinta rotulos de 152 texeles con
+    // un tile de 39): la clave de la cache cubre todo lo que se decodifica, o se reutilizaba un trozo que empezaba igual
+    const uint32_t keyBytes = std::max(rowBytes, std::min((((uint32_t)w << t.siz) + 1u) >> 1, stride));
+    const int keyRows = std::max(srcH, std::min(h, (int)(4096u / std::max(1u, stride))));
+    for (int y = 0; !(y >= keyRows); ++y)
+        for (uint32_t x = 0; !(x >= keyBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & 4095u]);
     const uint32_t swapped = (t.siz == 3 ? 8u : 4u);
     const bool preSwapped = g_tmemRaw[t.tmem & 511u] != 0;
     if (preSwapped) mix(swapped);
@@ -1228,7 +1234,8 @@ extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
     static const bool s_all = std::getenv("N64_LLE") != nullptr;  // depuracion: todos los graficos con el RSP emulado
     if (s_all) return 1;
 #endif
-    static const uint32_t kOwn[] = { 0x23FEF05Fu, 0x6859BF8Eu, 0xDA51CCDBu };  // Factor 5: Battle for Naboo, Indiana Jones, Rogue Squadron
+    static const uint32_t kOwn[] = { 0x23FEF05Fu, 0x6859BF8Eu, 0xDA51CCDBu,   // Factor 5: Battle for Naboo, Indiana Jones, Rogue Squadron
+                                       0x553538CCu };                            // Boss Game: World Driver Championship
     for (uint32_t known : kOwn) if (known == crc) return 1;
     return 0;
 }

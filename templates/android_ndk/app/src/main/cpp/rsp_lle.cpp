@@ -38,6 +38,19 @@ inline int64_t wrap48(int64_t v) { return (int64_t)((uint64_t)v << 16) >> 16; }
 class Rsp {
 public:
     std::vector<uint32_t>* rdp = nullptr;  // destino de las ordenes para el RDP
+    bool canWait = false;  // tarea grafica: puede quedar esperando una senal de la CPU y seguir despues
+    bool waiting = false;
+    unsigned interrupts = 0;  // SP_SET_INTR pedidos por la tarea grafica a mitad de su trabajo
+
+    // Senales que la CPU escribe en SP_STATUS
+    void cpuSignals(uint32_t value) {
+        for (unsigned i = 0; i < 8; ++i) {
+            if (value & (1u << (9 + 2 * i))) signals &= ~(1u << i);
+            if (value & (1u << (10 + 2 * i))) signals |= 1u << i;
+        }
+    }
+    uint32_t status() const { return signals << 7; }
+
     bool run(uint8_t* rdramIn, uint8_t* dmemIn) {
         rdram = rdramIn;
         dmem = dmemIn;
@@ -46,11 +59,19 @@ public:
         const uint32_t boot = word(0xFC8) & 0x7FFFFFu, size = std::min<uint32_t>(word(0xFCC) ? word(0xFCC) : 0x100u, 0x1000u);
         for (uint32_t i = 0; i < size && boot + i < kRamSize; ++i) imem[i] = rdram[(boot + i) ^ 3u];
         pc = 0;
-        uint32_t next = 4;
+        nextPc = 4;
+        return execute();
+    }
+
+    // Sigue desde donde se quedo (o desde el principio, llamada por run)
+    bool execute() {
+        uint32_t next = nextPc;
+        waiting = false;
+        idleReads = 0;
         bool halted = false;
         uint64_t steps = 0;
         uint32_t at0 = 0;
-        while (!halted && steps < kMaxSteps) {
+        while (!halted && !waiting && steps < kMaxSteps) {
             const uint32_t at = pc & 0xFFCu;
             at0 = at;
             uint32_t insn;
@@ -63,7 +84,8 @@ public:
             ++steps;
         }
         g_executed.fetch_add(steps, std::memory_order_relaxed);
-        if (!halted) {
+        nextPc = next;
+        if (!halted && !waiting) {
             RSP_LOGE("RSP sin terminar: pc=0x%03X tarea=%08X %08X %08X %08X", at0, word(0xFC0), word(0xFF0), word(0xFF4), word(0xFC4));
             char line[400]; int n = 0;
             for (unsigned i = 0; i < 32; ++i) n += snprintf(line + n, sizeof(line) - n, "%08X ", r[i]);
@@ -84,6 +106,8 @@ private:
     int16_t divIn = 0, divOut = 0;
     bool divDouble = false;
     uint32_t dmaMem = 0, dmaRam = 0, signals = 0, dpc[4] = {};
+    uint32_t nextPc = 0;
+    unsigned idleReads = 0;      // lecturas de SP_STATUS seguidas sin ningun efecto: el microcodigo esta esperando
     uint32_t dpAt = 0;           // hasta donde ha leido el RDP
     bool dpStart = false, dpXbus = false;  // DPC_START sin usar todavia; las ordenes estan en la DMEM
 
@@ -108,11 +132,12 @@ private:
     }
     uint16_t half(uint32_t a) const { return (uint16_t)((dmem[a & 0xFFF] << 8) | dmem[(a + 1) & 0xFFF]); }
     void storeBytes(uint32_t a, uint32_t value, unsigned n) {
+        idleReads = 0;
         if (n == 4 && (a & 3u) == 0) { value = swap32(value); std::memcpy(dmem + (a & 0xFFCu), &value, 4); return; }
         for (unsigned i = 0; i < n; ++i) dmem[(a + i) & 0xFFF] = (uint8_t)(value >> (8u * (n - 1u - i)));
     }
     uint8_t mem(uint32_t a) const { return dmem[a & 0xFFF]; }
-    void setMem(uint32_t a, uint8_t value) { dmem[a & 0xFFF] = value; }
+    void setMem(uint32_t a, uint8_t value) { idleReads = 0; dmem[a & 0xFFF] = value; }
 
     uint16_t element(unsigned reg, unsigned i) const { return (uint16_t)((v[reg][2 * i] << 8) | v[reg][2 * i + 1]); }
     void setElement(unsigned reg, unsigned i, uint16_t value) { v[reg][2 * i] = (uint8_t)(value >> 8); v[reg][2 * i + 1] = (uint8_t)value; }
@@ -138,7 +163,9 @@ private:
         switch (reg) {
         case 0: return dmaMem;
         case 1: return dmaRam;
-        case 4: return signals << 7;   // en marcha, sin DMA pendiente
+        case 4:                        // en marcha, sin DMA pendiente
+            if (canWait && ++idleReads > 256u) waiting = true;
+            return signals << 7;
         case 8: return dpc[0];
         case 9: return dpc[1];
         case 10: return dpc[1];        // el RDP ha consumido todo
@@ -147,12 +174,14 @@ private:
         }
     }
     void writeControl(unsigned reg, uint32_t value) {
+        idleReads = 0;
         switch (reg) {
         case 0: dmaMem = value & 0x1FFFu; break;
         case 1: dmaRam = value & 0xFFFFFFu; break;
         case 2: dma(value, true); break;
         case 3: dma(value, false); break;
         case 4:
+            if (canWait && (value & 0x10u)) ++interrupts;
             for (unsigned i = 0; i < 8; ++i) {
                 if (value & (1u << (9 + 2 * i))) signals &= ~(1u << i);
                 if (value & (1u << (10 + 2 * i))) signals |= 1u << i;
@@ -309,6 +338,7 @@ private:
     void vectorStore(uint32_t insn) {
         const unsigned vt = (insn >> 16) & 31u, kind = (insn >> 11) & 31u, e = (insn >> 7) & 15u;
         uint32_t a = scaled(insn, r);
+        idleReads = 0;
         switch (kind) {
         case 0: case 1: case 2: case 3:
             if (e + (1u << kind) <= 16u && (a & 0xFFFu) + (1u << kind) <= 0x1000u) { std::memcpy(dmem + (a & 0xFFFu), v[vt] + e, (size_t)1 << kind); break; }
@@ -576,6 +606,40 @@ bool rsp_lle_run_task(uint8_t* rdram, uint8_t* dmem, std::vector<uint32_t>* rdp)
         if (s_logs < 8) { ++s_logs; RSP_LOGE("RSP: el microcodigo no ha terminado"); }
     }
     return finished;
+}
+
+// El RSP de los graficos tiene su propio estado: mientras espera, las tareas de audio usan el otro
+static Rsp g_graphicsRsp;
+static std::atomic<bool> g_graphicsWaiting{ false };
+
+static RspResult finishGraphics(bool halted) {
+    const bool waiting = !halted && g_graphicsRsp.waiting;
+    g_graphicsWaiting = waiting;
+    g_graphicsRsp.rdp = nullptr;
+    return halted ? RspResult::Finished : waiting ? RspResult::Waiting : RspResult::Failed;
+}
+
+RspResult rsp_lle_run_graphics(uint8_t* rdram, uint8_t* dmem, std::vector<uint32_t>* rdp) {
+    g_graphicsRsp.canWait = true;
+    g_graphicsRsp.rdp = rdp;
+    return finishGraphics(g_graphicsRsp.run(rdram, dmem));
+}
+
+bool rsp_lle_graphics_waiting() { return g_graphicsWaiting.load(); }
+
+unsigned rsp_lle_graphics_take_interrupts() {
+    const unsigned n = g_graphicsRsp.interrupts;
+    g_graphicsRsp.interrupts = 0;
+    return n;
+}
+
+uint32_t rsp_lle_graphics_status() { return g_graphicsRsp.status(); }
+
+RspResult rsp_lle_signal_graphics(uint32_t value, std::vector<uint32_t>* rdp, bool resume) {
+    g_graphicsRsp.cpuSignals(value);
+    if (!resume || !g_graphicsWaiting.load()) return RspResult::Idle;
+    g_graphicsRsp.rdp = rdp;
+    return finishGraphics(g_graphicsRsp.execute());
 }
 
 uint64_t rsp_lle_take_count() { return g_executed.exchange(0, std::memory_order_relaxed); }

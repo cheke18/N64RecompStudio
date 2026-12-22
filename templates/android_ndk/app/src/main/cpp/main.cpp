@@ -443,27 +443,67 @@ static void emulateRspTask(uint8_t* rdram) {
         rcp_hle_write_dmem(at, ((uint32_t)dmem[at] << 24) | ((uint32_t)dmem[at + 1] << 16) | ((uint32_t)dmem[at + 2] << 8) | dmem[at + 3]);
 }
 
-// Graficos con un microcodigo propio (Factor 5): se emula el RSP y sus ordenes para el RDP se dibujan como las demas
-static void emulateGraphicsTask(uint8_t* rdram) {
-    static std::vector<uint32_t> s_commands;  // con g_rspMutex tomado
-    s_commands.clear();
-    uint8_t dmem[0x1000];
+// Graficos con un microcodigo propio (Factor 5, Boss Game): se emula el RSP y sus ordenes para el RDP se dibujan como las
+// demas. La DMEM y las ordenes se conservan mientras la tarea espera a la CPU. Siempre con g_rspMutex tomado
+static std::vector<uint32_t> s_gfxCommands;
+static uint8_t s_gfxDmem[0x1000];
+static void scheduleDpInterrupt(uint8_t* rdram);
+// Avisos que la tarea grafica ha producido; se publican despues de soltar g_rspMutex (publicarlos puede relevar de hilo y
+// el que entra puede querer el RSP)
+static thread_local std::vector<int> t_gfxEvents;
+// La tarea espera a la CPU. Si el microcodigo pidio una interrupcion, ha cerrado un trozo: se dibuja lo que lleva y el
+// juego recibe el aviso. Como el manejador de libultra, con SIG3 es un aviso a mitad de tarea (OS_EVENT_SP_BREAK): la senal
+// se baja y el microcodigo, que esperaba eso, sigue
+static RspResult graphicsAdvance(uint8_t* rdram, RspResult result) {
+    while (result == RspResult::Waiting && rsp_lle_graphics_take_interrupts()) {
+        if (s_gfxCommands.size() >= 2u) {
+            rcp_hle_submit_rdp_stream(rdram, s_gfxCommands.data(), s_gfxCommands.size());
+            if (rcp_hle_task_full_sync()) t_gfxEvents.push_back(OS_EVENT_DP);
+            s_gfxCommands.clear();
+        }
+        if (!(rsp_lle_graphics_status() & 0x400u)) { t_gfxEvents.push_back(OS_EVENT_SP); break; }
+        t_gfxEvents.push_back(11);  // OS_EVENT_SP_BREAK
+        result = rsp_lle_signal_graphics(0x8000u, &s_gfxCommands, true);  // CLR_SIG3
+    }
+    return result;
+}
+static void postGraphicsEvents(uint8_t* rdram) {
+    std::vector<int> events;
+    events.swap(t_gfxEvents);
+    for (int event : events) {
+        if (event == OS_EVENT_DP) { scheduleDpInterrupt(rdram); continue; }
+        g_miIntr.fetch_or(0x01u);
+        postOsEvent(rdram, event);
+    }
+}
+static void publishGraphicsDmem() {
+    for (uint32_t at = 0; at < 0x1000u; at += 4)
+        rcp_hle_write_dmem(at, ((uint32_t)s_gfxDmem[at] << 24) | ((uint32_t)s_gfxDmem[at + 1] << 16) | ((uint32_t)s_gfxDmem[at + 2] << 8) | s_gfxDmem[at + 3]);
+}
+// Devuelve false si la tarea queda esperando una senal de la CPU
+static bool emulateGraphicsTask(uint8_t* rdram) {
+    s_gfxCommands.clear();
     for (uint32_t at = 0; at < 0x1000u; at += 4) {
         const uint32_t w = rcp_hle_read_dmem(at);
-        dmem[at] = (uint8_t)(w >> 24); dmem[at + 1] = (uint8_t)(w >> 16); dmem[at + 2] = (uint8_t)(w >> 8); dmem[at + 3] = (uint8_t)w;
+        s_gfxDmem[at] = (uint8_t)(w >> 24); s_gfxDmem[at + 1] = (uint8_t)(w >> 16); s_gfxDmem[at + 2] = (uint8_t)(w >> 8); s_gfxDmem[at + 3] = (uint8_t)w;
     }
     const uint64_t started = perfNowNs();
-    rsp_lle_run_task(rdram, dmem, &s_commands);
+    RspResult result = rsp_lle_run_graphics(rdram, s_gfxDmem, &s_gfxCommands);
+    result = graphicsAdvance(rdram, result);
     g_rspNs += perfNowNs() - started; ++g_rspTasks;
-    for (uint32_t at = 0; at < 0x1000u; at += 4)
-        rcp_hle_write_dmem(at, ((uint32_t)dmem[at] << 24) | ((uint32_t)dmem[at + 1] << 16) | ((uint32_t)dmem[at + 2] << 8) | dmem[at + 3]);
-    rcp_hle_submit_rdp_stream(rdram, s_commands.data(), s_commands.size());
+    if (result == RspResult::Waiting) return false;
+    publishGraphicsDmem();
+    rcp_hle_submit_rdp_stream(rdram, s_gfxCommands.data(), s_gfxCommands.size());
+    return true;
 }
 
 // El RSP trabaja mientras los demas hilos del juego siguen: SP_STATUS no puede decir "parado" hasta que acabe. libultra lo
 // mira antes de copiar la cabecera de la tarea siguiente, y la de otro hilo pisaba la DMEM en uso (Battle for Naboo)
 static std::atomic<bool> g_rspBusy{ false };
 static std::mutex g_rspMutex;  // hay un solo RSP: una tarea cada vez
+
+static void completeRspTask(uint8_t* rdram, uint32_t type, bool emulated);
+static void findCachePatches(const uint8_t* rdram);
 
 // Ejecuta la tarea cuya cabecera esta en DMEM (0xFC0) y avisa como las interrupciones SP y DP.
 // `rsp` llega tomado y se suelta al acabar la tarea
@@ -472,6 +512,7 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
     const uint32_t count = ++g_spTasks;
     // La cabecera se anota antes: un microcodigo emulado usa la DMEM y la sobrescribe
     const uint32_t data = rcp_hle_read_dmem(0xFF0u), bytes = rcp_hle_read_dmem(0xFF4u);
+    if (type == 1u) findCachePatches(rdram);
     // En la consola el RSP trabaja a la vez que la CPU. Dibujar o emular un microcodigo lleva varios milisegundos:
     // con el turno retenido, los demas hilos del juego esperaban (Zelda perdia retrazos de su hilo de audio en las
     // escenas cargadas y el sonido se cortaba)
@@ -482,8 +523,9 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
         g_rspBusy = true;
         detached = gsched::detach(lk);
     }
+    bool finished = true;
     if (emulated) emulateRspTask(rdram);
-    else if (ownGraphics) emulateGraphicsTask(rdram);
+    else if (ownGraphics) finished = emulateGraphicsTask(rdram);
     else if (type == 1u) rcp_hle_submit_task(rdram, 0x00800000u);   // M_GFXTASK
     else if (type == 2u) audio_hle_run_task(rdram, data, bytes);    // M_AUDTASK
     g_rspBusy = false;
@@ -493,6 +535,12 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
         gsched::attach(lk);
     }
     if (count <= 12 || count % 600 == 0) LOGI("Tarea RSP #%u: tipo=%u datos=0x%08X bytes=%u", count, type, data, bytes);
+    if (ownGraphics) postGraphicsEvents(rdram);
+    if (finished) completeRspTask(rdram, type, emulated);
+}
+
+// Avisos de fin de tarea
+static void completeRspTask(uint8_t* rdram, uint32_t type, bool emulated) {
     g_miIntr.fetch_or(0x01u);
     postOsEvent(rdram, OS_EVENT_SP);
     if (type == 1u) {
@@ -881,6 +929,37 @@ static void markCodeDirty(uint32_t dramOff, uint32_t nbytes) {
     if (!nbytes || dramOff >= 0x800000u) return;
     const uint32_t last = (std::min)(dramOff + nbytes - 1u, 0x7FFFFFu);
     for (uint32_t page = dramOff >> 12; page <= (last >> 12); ++page) n64_code_dirty[page & 0x7FFu] = 1;
+}
+
+// Codigo que el juego reescribe en memoria despues de arrancar: World Driver Championship convierte unos "xori" de la ROM en
+// ordenes CACHE (aqui no hacen nada) y la funcion recompilada, hecha con lo de la ROM, calculaba basura. Las funciones con
+// un parche asi se ejecutan con el interprete, que lee lo que hay en memoria (n64_patched_code la consulta la tabla)
+static std::vector<uint32_t> s_bootImage;  // lo que IPL3 copio, en palabras como las de RDRAM
+static uint32_t s_bootAt = 0;
+static uint32_t s_patched[128];
+static std::atomic<uint32_t> s_patchedCount{0};
+extern "C" int n64_patched_code(uint32_t vram, uint32_t bytes) {
+    const uint32_t count = s_patchedCount.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < count; ++i) if (s_patched[i] - (vram & 0x1FFFFFFFu) < bytes) return 1;
+    return 0;
+}
+static void findCachePatches(const uint8_t* rdram) {
+    static uint32_t s_tasks = 0;
+    if (++s_tasks > 200u && s_tasks % 16u) return;
+    const uint32_t* now = reinterpret_cast<const uint32_t*>(rdram + s_bootAt);
+    for (size_t block = 0; block < s_bootImage.size(); block += 1024u) {
+        const size_t words = (std::min<size_t>)(1024u, s_bootImage.size() - block);
+        if (!std::memcmp(now + block, s_bootImage.data() + block, words * 4u)) continue;
+        for (size_t i = block; i < block + words; ++i) {
+            if (now[i] == s_bootImage[i] || (now[i] >> 26) != 0x2Fu || (s_bootImage[i] >> 26) == 0x2Fu) continue;
+            const uint32_t at = s_bootAt + (uint32_t)i * 4u, count = s_patchedCount.load();
+            if (count >= 128u || n64_patched_code(at, 4u)) continue;
+            s_patched[count] = at;
+            s_patchedCount.store(count + 1u, std::memory_order_release);
+            markCodeDirty(at, 4u);
+            if (count < 4u) LOGI("Codigo reescrito por el juego en 0x%08X: esa funcion pasa al interprete", 0x80000000u | at);
+        }
+    }
 }
 
 extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
@@ -1785,7 +1864,10 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     if (paddr == 0x0430000Cu) return g_miMask.load();
     if (paddr >= 0x04000000u && paddr < 0x04001000u) return rcp_hle_read_dmem(paddr);
     if (paddr == 0x04001000u) return g_spImemWord;
-    if (paddr == 0x04040010u) return g_rspBusy.load() ? 0x0000u : 0x0001u;  // SP_STATUS_HALT
+    if (paddr == 0x04040010u) {  // SP_STATUS: parado, salvo con una tarea en curso o esperando a la CPU
+        if (rsp_lle_graphics_waiting()) return rsp_lle_graphics_status();
+        return g_rspBusy.load() ? 0x0000u : 0x0001u;
+    }
     if (paddr == 0x04500004u) return aiRemaining();  // AI_LEN
     if (paddr == 0x0450000Cu) {  // AI_STATUS: DMA_ON (bit 25), DMA_BUSY (bit 30), FIFO_FULL (bit 31)
         uint32_t st = g_aiControl.load() ? 0x02000000u : 0u;
@@ -1852,6 +1934,24 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
         return;
     }
     if (paddr == 0x04040010u) {
+        // Senales para una tarea grafica que espera a la CPU (CLR_SIG0..SET_SIG7)
+        if ((val & 0x01u) == 0u && (val & 0x01FFFE00u) != 0u) {
+            std::unique_lock<std::mutex> rsp(g_rspMutex);
+            const uint64_t started = perfNowNs();
+            const RspResult result = graphicsAdvance(g_rdram, rsp_lle_signal_graphics(val, &s_gfxCommands));
+            g_rspNs += perfNowNs() - started;
+            if (result == RspResult::Finished || result == RspResult::Failed) {
+                publishGraphicsDmem();
+                rcp_hle_submit_rdp_stream(g_rdram, s_gfxCommands.data(), s_gfxCommands.size());
+                rsp.unlock();
+                postGraphicsEvents(g_rdram);
+                completeRspTask(g_rdram, 1u, false);
+                return;
+            }
+            rsp.unlock();
+            postGraphicsEvents(g_rdram);
+            return;
+        }
         if ((val & 0x01u) != 0u) {  // SP_CLR_HALT: ejecutar la tarea del RSP
             std::unique_lock<std::mutex> rsp(g_rspMutex);
             runRspTask(g_rdram, rsp);
@@ -2092,6 +2192,9 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         // IPL3 solo copia 1 MiB desde ROM 0x1000
         size_t payload = std::min<size_t>(std::min<size_t>((size_t)(size - 0x1000), 0x100000), (8 * 1024 * 1024) - off);
         for (size_t i = 0; i < payload; ++i) g_rdram[(off + i) ^ 3u] = buf[0x1000 + i];
+        s_bootAt = off;
+        s_bootImage.resize(n64_vram_shift ? 0u : payload / 4u);
+        for (size_t i = 0; i < s_bootImage.size(); ++i) s_bootImage[i] = readBE32(buf + 0x1000 + i * 4u);
         // Variables que IPL3 deja en la memoria baja y que libultra y los juegos consultan
         auto setWord = [](uint32_t at, uint32_t value) {
             for (uint32_t b = 0; b < 4; ++b) g_rdram[(at + b) ^ 3u] = (uint8_t)(value >> (24 - 8 * b));
