@@ -1168,3 +1168,11 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - Causa: el juego reinicia un proceso con `80080A84` (carga solo `$gp/$fp/$sp/$ra` de la estructura y `jr $ra`). No encajaba como longjmp (no carga `$s0-$s7`) y volvia a su llamador: la escena nunca cambiaba y el menu seguia con sus objetos ya borrados.
 - Arreglo (exportador, `findGuestSetjmp`): mapa aparte `restarts` (no se mezcla con `longjmps`, que se usa para emparejar los cambios de proceso por el desplazamiento de `$ra`); esa rutina lleva la entrada `n64_longjmp`, que al ver una direccion en `ra` crea una fibra nueva. Solo se aplica si el juego ya usa corrutinas.
 - Verificado: menu, seleccion de personaje, torre, combate, pausa y demostracion; 60 listas/s sin cortes de audio.
+
+## (95) 23-dic-2026 — Conker's Bad Fur Day (NFUE): ya dibuja (menu de partidas en el bar); audio pendiente
+
+Cuatro cosas, todas genericas salvo el microcodigo:
+- **Direccion virtual:** enlazado en `0x10000000` (TLB sobre la RAM) y con codigo paginado en `0x15000000`. Traducido a KSEG0, sus `jal` al codigo paginado iban a `0x85......`. Ahora un arranque TLB en `0x1xxxxxxx` se queda en virtual (BOOTPROC y entradas de hilos). Su refill lo atiende el juego con la emulacion que ya habia.
+- **Rutina que prepara la cache de paginas** (`80005B04`, escribe `Context`/`Wired` y llama a `malloc`): el exportador la dejaba como funcion vacia; `writesTlbEntry` la interpreta ahora.
+- **Microcodigo grafico propio** (`F3DEXBG` y, a mitad de lista, `F3DEX.NoN` con el mismo formato): ordenes `0x10-0x1F` = 4 triangulos (indices de 5 bits: `w0>>23`, `w0>>18`, `((w0>>15)&7)<<2|w1>>30`, `w0>>10`, `w0>>5`, `w0`, y seis de `w1`), normales X,Y en una tabla aparte (`G_MOVEMEM` 14) y Z en el `flag` del vertice; el color del vertice sigue siendo color.
+- Pendiente: sus luces puntuales no se calculan (color del vertice tal cual) y el audio no produce tareas.

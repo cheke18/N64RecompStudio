@@ -535,7 +535,7 @@ namespace
         for (const RomSection& s : sections)
             if (vram >= s.vram && vram - s.vram < s.size) { start = static_cast<size_t>(s.rom) + (vram - s.vram); break; }
         if (start == 0) return false;
-        bool entryHi = false, pageMask = false, write = false;
+        bool entryHi = false, pageMask = false, write = false, paging = false, calls = false;
         for (size_t off = start; off + 4 <= rom.size() && off < start + 64 * 4; off += 4)
         {
             const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
@@ -546,10 +546,13 @@ namespace
                 const uint32_t reg = (insn >> 11) & 0x1Fu;
                 entryHi = entryHi || reg == 10;
                 pageMask = pageMask || reg == 5;
+                // Context / Wired: la preparacion de la cache de paginas del juego (Conker), que ademas reserva memoria
+                paging = paging || reg == 4 || reg == 6;
             }
+            if ((insn >> 26) == 3u) calls = true;
             if (insn == 0x03E00008u) break;
         }
-        return write && entryHi && pageMask;
+        return (write && entryHi && pageMask) || (paging && calls);
     }
 
     // Huella de cada funcion para distinguir overlays: FNV-1a de sus instrucciones (de 64 repartidas si es mayor)

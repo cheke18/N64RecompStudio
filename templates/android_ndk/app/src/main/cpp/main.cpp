@@ -312,7 +312,7 @@ extern "C" void n64_on_os_create_thread(uint8_t* rdram, uint32_t tAddr, uint32_t
         const uint32_t mapped = n64_tlb_lookup(entry);
         // Solo si los `jal` del codigo siguen valiendo en KSEG0 (mismos 28 bits bajos). Con 0x00100000 -> RAM 0 se
         // conserva la direccion virtual: desde KSEG0 sus llamadas caerian 1 MiB mas arriba
-        if (mapped < 0x00800000u && ((mapped ^ entry) & 0x0FFFFFFFu) == 0) entry = 0x80000000u | mapped;
+        if (mapped < 0x00800000u && ((mapped ^ entry) & 0x0FFFFFFFu) == 0 && (entry & 0xF0000000u) != 0x10000000u) entry = 0x80000000u | mapped;
     }
     // Con paginacion propia la pagina de la entrada puede no estar aun: la trae el refill del juego al ejecutarla
     const bool paged = n64_tlb_demand != 0 && (entry & 3u) == 0 && ((entry >= 0x1000u && entry < 0x80000000u) || entry >= 0xC0000000u);
@@ -2199,12 +2199,16 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                 else if (op == 0x0Du && rt > 0) hopRegs.at(rt) = hopRegs.at(rs) | (uint32_t)imm;
                 else if (op == 0u && (insn & 0x3Fu) == 0x08u) { target = hopRegs.at(rs); break; }
             }
+            bool keptVirtual = false;
             if (usesTlb && !isCodeAddress(target)) {
                 // Pagina par de EntryHi / PageMask / EntryLo0 (Conker salta a 0x10001050, que es la RAM desde 0)
                 const uint32_t vbase = cp0[10] & ~0x1FFFu, page = ((cp0[5] >> 13) + 1u) << 12, phys = (target - vbase) + ((cp0[2] >> 6) << 12);
                 if (cp0[10] != 0 && target >= vbase && target - vbase < page * 2u && phys >= 0x400u && phys < 0x00800000u) {
-                    LOGI("Bootproc con TLB: 0x%08X se traduce a RAM 0x%08X", target, 0x80000000u | phys);
-                    target = 0x80000000u | phys;
+                    // Enlazado en 0x10000000 (Conker): el juego sigue en su direccion virtual, porque ademas tiene codigo en
+                    // 0x15000000 que trae su paginador y sus `jal` solo llegan alli desde esa region
+                    keptVirtual = target >= 0x10000000u && target < 0x20000000u && !n64_vram_shift;
+                    LOGI("Bootproc con TLB: 0x%08X es RAM 0x%08X%s", target, 0x80000000u | phys, keptVirtual ? " (se ejecuta en la virtual)" : "");
+                    if (!keptVirtual) target = 0x80000000u | phys;
                     g_entryViaInterp = true;
                     if (n64_vram_shift) { target += n64_vram_shift; g_entryViaInterp = false; }
                     // Lo que el arranque dejo en la TLB (EntryHi / PageMask / EntryLo0 y 1) sigue valiendo mientras corre el juego:
@@ -2212,7 +2216,8 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
                     setTlbEntry(0, cp0[5], cp0[10] & ~0x1FFFu, (cp0[2] >> 6) << 12, (cp0[3] & 2u) ? (cp0[3] >> 6) << 12 : 0xFFFFFFFFu);
                 }
             }
-            if (!usesTlb || !isCodeAddress(target)) break;
+            if (keptVirtual) g_entryPoint = target;
+            if (keptVirtual || !usesTlb || !isCodeAddress(target)) break;
             LOGI("Bootproc con TLB: sigue en 0x%08X", target);
             g_entryPoint = target;
         }

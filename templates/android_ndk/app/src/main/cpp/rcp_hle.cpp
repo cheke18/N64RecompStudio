@@ -319,6 +319,10 @@ static void shadeVertex(float tx, float ty, float tz, float& r, float& g, float&
 // que fija la orden 0x07
 static bool g_pdVtx = false;
 static uint32_t g_pdColorBase = 0;
+// Conker's Bad Fur Day (F3DEXBG, sobre F3DEX2): las normales X,Y van en una tabla aparte (orden G_MOVEMEM 14), la Z en el
+// campo `flag` del vertice y el color del vertice sigue siendo un color. Sus luces son puntuales y aun no se calculan
+static bool g_cbfd = false;
+static uint32_t g_cbfdNormals = 0;
 
 static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n) {
     const uint32_t stride = g_pdVtx ? 12u : 16u;
@@ -336,8 +340,9 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
         float cr = rdByte(r,col)/255.f, cg = rdByte(r,col+1)/255.f, cb = rdByte(r,col+2)/255.f;
         if (g_geomMode & GEO_LIGHTING) {  // bytes 12..14 son la normal, no el color
             float tx, ty, tz;
-            transformNormal((float)(int8_t)rdByte(r,col), (float)(int8_t)rdByte(r,col+1), (float)(int8_t)rdByte(r,col+2), tx, ty, tz);
-            shadeVertex(tx, ty, tz, cr, cg, cb);
+            const uint32_t normal = g_cbfd ? ((g_cbfdNormals + (v0 + i) * 2u) & 0x007FFFFFu) : col;
+            transformNormal((float)(int8_t)rdByte(r,normal), (float)(int8_t)rdByte(r,normal+1), (float)(int8_t)rdByte(r, g_cbfd ? vp+7u : col+2u), tx, ty, tz);
+            if (!g_cbfd) shadeVertex(tx, ty, tz, cr, cg, cb);
             g_stats.litVtx++;
             if (g_geomMode & GEO_TEXTURE_GEN) {  // coordenadas de reflejo a partir de la normal (brillos, metal)
                 float uv[2];
@@ -1311,7 +1316,7 @@ extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
 // La seccion de datos del microcodigo lleva su nombre: "RSP SW Version: 2.0..." (Fast3D),
 // "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2)
 static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
-    g_s2dex = g_lineUcode = false;
+    g_s2dex = g_lineUcode = g_cbfd = false;
     if (data == 0) return UCODE_FAST3D;
     size = std::min(size ? size : 0x800u, 0x1000u);
     if (data + size > 0x00800000u) return UCODE_FAST3D;
@@ -1323,6 +1328,10 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     if (found == end) return UCODE_FAST3D;
     const std::string name(found + sizeof(tag) - 1, std::find(found, end, '\n'));
     g_s2dex = name.find("S2DEX") != std::string::npos;
+    // Solo Conker carga F3DEXBG, y su otro microcodigo ("F3DEX.NoN", el que pone a mitad de la lista) usa las mismas ordenes
+    static bool s_conker = false;
+    s_conker = s_conker || name.find("F3DEXBG") != std::string::npos;
+    g_cbfd = s_conker && name.find("F3DEX") != std::string::npos;
     g_lineUcode = name.find("L3DEX") != std::string::npos;  // en el de lineas, 0xB5 dibuja lineas y no cuadrilateros
     const bool v2 = name.find("fifo 2") != std::string::npos || name.find("xbus 2") != std::string::npos ||
                     name.find("F3DEX2") != std::string::npos || name.find("F3DZEX") != std::string::npos;
@@ -1462,6 +1471,13 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         } else if (f2 && g_s2dex && op >= 0x01u && op <= 0x0Bu) {  // objetos 2D: fondos y carga de paletas
             if (op == 0x09u || op == 0x0Au) drawBackground(frame, rdram, resolveAddr(w1), op == 0x0Au);
             else if (op == 0x05u) loadObjectTexture(rdram, resolveAddr(w1));
+        } else if (f2 && g_cbfd && op >= 0x10u && op <= 0x1Fu) {  // cuatro triangulos con indices de 5 bits
+            pushTri(frame, (w0>>23)&31u, (w0>>18)&31u, (((w0>>15)&7u)<<2) | ((w1>>30)&3u));
+            pushTri(frame, (w0>>10)&31u, (w0>>5)&31u, w0&31u);
+            pushTri(frame, (w1>>25)&31u, (w1>>20)&31u, (w1>>15)&31u);
+            pushTri(frame, (w1>>10)&31u, (w1>>5)&31u, w1&31u);
+        } else if (f2 && g_cbfd && op == 0xDCu && (w0&0xFFu)==14u) {
+            g_cbfdNormals = resolveAddr(w1);
         } else if (f2) {
             if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } cleanEnd = true; break; }
             else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) { stkLimit[sp] = limit; limit = -1; stk[sp++]=pc; } pc=t; }
