@@ -8,6 +8,8 @@
 
 // Ejecuta la lista de comandos de una tarea M_AUDTASK (data_ptr / data_size de la OSTask)
 void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize);
+// true si el juego necesita su microcodigo de audio emulado (voces MP3); la respuesta no cambia una vez afirmativa
+bool audio_hle_needs_rsp(const uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize);
 
 // Interfaz de audio (AI): frecuencia de muestreo, envio de un bufer y bytes que quedan por reproducir
 void audio_out_set_rate(uint32_t hz);

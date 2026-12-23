@@ -634,6 +634,26 @@ bool isNAudioList(const uint8_t* r, uint32_t list, uint32_t size) {
 
 }  // namespace
 
+// Voces en MP3 (Conker, Perfect Dark...): la traduccion de n_audio no las decodifica y esos juegos necesitan su microcodigo
+// emulado. Se reconocen por la orden MP3 (0x07 con el indice en la primera palabra y una direccion de RAM en la segunda); el
+// MIXER de Donkey Kong 64 usa el mismo codigo, pero con dos desplazamientos de la memoria de trabajo, menores de 0x1000
+bool audio_hle_needs_rsp(const uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
+    static std::atomic<bool> s_mp3{ false };
+    if (s_mp3.load(std::memory_order_relaxed)) return true;
+    const uint32_t list = dataPtr & kRdramMask;
+    if (!rdram || !dataSize || dataSize > 0x20000u || list + dataSize > 0x00800000u) return false;
+    if (!isNAudioList(rdram, list, dataSize)) return false;
+    for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {
+        const uint32_t w0 = (uint32_t)ramRead32(rdram, list + off), w1 = (uint32_t)ramRead32(rdram, list + off + 4);
+        if ((w0 >> 24) == 0x07u && (w0 & 0x00FFFFFFu) < 0x20u && w1 < 0x00800000u && (w1 & 0xFFFFu) >= 0x1000u) {
+            s_mp3 = true;
+            AUD_LOGI("Audio HLE: el juego usa voces MP3, se emula su microcodigo de audio");
+            return true;
+        }
+    }
+    return false;
+}
+
 void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
     std::lock_guard<std::mutex> lock(g_taskMutex);
     const uint32_t list = dataPtr & kRdramMask;

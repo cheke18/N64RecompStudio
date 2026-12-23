@@ -1182,3 +1182,10 @@ Cuatro cosas, todas genericas salvo el microcodigo:
 - **Sin audio:** la rutina que arma cada cuadro de sonido (`800095A0`) lee `AI_LEN` (`0xA450`) y `classifyStatic` la tomaba por rutina de hardware: quedaba vacia. Los registros AI estan emulados: si solo toca esos y llama a otras, se interpreta (mismo criterio que VI/PI/SI/DP).
 - **Congelacion al empezar partida:** proteccion anticopia del juego. Suma su codigo paginado (`151DDC20-151DE7D4`, espera `BFC924E3`) y si no cuadra borra la primera instruccion de `10003330`. La suma daba 0 porque las lecturas de datos sin pagina no iban a su paginador: pone **el mismo salto en los dos vectores** y `detectTlbDemand` lo tomaba por libultra. Ahora basta con que ejecute `tlbwr` (libultra solo usa `tlbwi`).
 - Probado 180 s con partida nueva: 30 fps, 30 tareas de audio/s. Pendiente menor: sus luces puntuales no se calculan.
+
+## (97) 23-dic-2026 — Voces MP3: se emula el microcodigo de audio; Conker suena sus voces
+
+- `audio_hle_needs_rsp`: si una lista n_audio trae la orden MP3 (`0x07` con indice en `w0` y direccion de RAM en `w1`; el MIXER de DK64 usa dos desplazamientos < `0x1000`), desde ahi el juego va con `rsp_lle` (unos 20-40 ms de CPU por segundo). Conker pasa de casi mudo (pico < 700) a ~15000.
+- Ojo: emularlo SIN soltar el turno dejaba a Conker sin audio a los ~25 s; se suelta como en cualquier tarea emulada.
+- **Pendiente en Conker:** musica y efectos muestreados no arrancan: el juego no emite ni una orden ADPCM (`0x01`) en ninguna escena (tambien con el HLE de antes). No es la partida (igual con EEPROM a `FF` o a `00`). Buscar en el lado de la CPU (secuenciador / banco de sonido).
+- Comprobado con voces MP3 (70 s): Perfect Dark, Banjo-Tooie y Jet Force Gemini siguen con su sonido (no llegaron a emitir MP3 en ese tramo). Donkey Kong 64 no activa el camino nuevo; en 1 de 7 pasadas (con el PC cargado) se quedo en negro a los ~15 s leyendo `MI_INTR_MASK` en bucle (`8000BC30` / `8073B26C`), no reproducido despues: intermitente a vigilar.

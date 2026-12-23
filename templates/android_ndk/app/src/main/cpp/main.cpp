@@ -539,7 +539,9 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
     // En la consola el RSP trabaja a la vez que la CPU. Dibujar o emular un microcodigo lleva varios milisegundos:
     // con el turno retenido, los demas hilos del juego esperaban (Zelda perdia retrazos de su hilo de audio en las
     // escenas cargadas y el sonido se cortaba)
-    const bool emulated = needsRspEmulation(type), ownGraphics = type == 1u && !emulated && rcp_hle_needs_rsp(rdram);
+    // El audio con voces MP3 se emula (la traduccion no las decodifica)
+    const bool mp3 = type == 2u && !needsRspEmulation(type) && audio_hle_needs_rsp(rdram, data, bytes);
+    const bool emulated = mp3 || needsRspEmulation(type), ownGraphics = type == 1u && !emulated && rcp_hle_needs_rsp(rdram);
     bool detached = false;
     if (gsched::isGuest()) {
         std::unique_lock<std::mutex> lk(g_mqMutex);
