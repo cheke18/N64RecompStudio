@@ -1161,3 +1161,10 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - Guarda solo en Controller Pak: `pak_table.h` 0x73A88E3D pasa de 3 a 11 (Controller Pak puesto, Rumble quitado).
 - Verificado: menus, seleccion de coche y circuito, carrera a 30 sin cortes de audio.
 - Metodo util: compilar `N64_STALE` para que un rango de direcciones vaya al interprete y biseccionar (variables de entorno), en la copia de pruebas.
+
+## (94) 23-dic-2026 — Mortal Kombat Trilogy (NMKE) jugable: rutina de reinicio de proceso sin reconocer
+
+- Sintoma: menu de modos, y al salir de el (por tiempo, 16 s) pantalla negra a 60 fps con audio. Con Start si se entra (A no selecciona).
+- Causa: el juego reinicia un proceso con `80080A84` (carga solo `$gp/$fp/$sp/$ra` de la estructura y `jr $ra`). No encajaba como longjmp (no carga `$s0-$s7`) y volvia a su llamador: la escena nunca cambiaba y el menu seguia con sus objetos ya borrados.
+- Arreglo (exportador, `findGuestSetjmp`): mapa aparte `restarts` (no se mezcla con `longjmps`, que se usa para emparejar los cambios de proceso por el desplazamiento de `$ra`); esa rutina lleva la entrada `n64_longjmp`, que al ver una direccion en `ra` crea una fibra nueva. Solo se aplica si el juego ya usa corrutinas.
+- Verificado: menu, seleccion de personaje, torre, combate, pausa y demostracion; 60 listas/s sin cortes de audio.

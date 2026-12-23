@@ -930,9 +930,15 @@ namespace
     // `swaps`: cambio de proceso en una sola rutina (Mortal Kombat Mythologies, motor de Midway): guarda $ra, $sp y $s0-$s7 en la
     // estructura de $a1, llama a las rutinas que desactivan y restauran las interrupciones y carga los mismos registros de la de $a0.
     // Su longjmp tambien llama a esas rutinas (`jal`) y por eso no cumplia el patron de hoja: carga $ra y $s0-$s7 por $a0 y $sp por $s0
-    void findGuestSetjmp(const std::filesystem::path& dir, std::map<std::string, int>& setjmps, std::map<std::string, int>& longjmps, std::map<std::string, int>& swaps)
+    // `restarts`: salto a un contexto nuevo (Mortal Kombat Trilogy reinicia asi un proceso al cambiar de pantalla): carga solo
+    // $sp y $ra de la estructura y hace `jr $ra`. Sin tratarlo como un longjmp volvia a su llamador y la escena no cambiaba
+    void findGuestSetjmp(const std::filesystem::path& dir, std::map<std::string, int>& setjmps, std::map<std::string, int>& longjmps, std::map<std::string, int>& swaps,
+                         std::map<std::string, int>& restarts)
     {
         std::error_code ec;
+        const std::regex restartRa(R"(: lw\s+\$ra, (0x[0-9A-Fa-f]+|-?\d+)\(\$s0\))");
+        const std::regex restartSp(R"(: lw\s+\$sp, (0x[0-9A-Fa-f]+|-?\d+)\(\$s0\))");
+        const std::regex restartSaved(R"(: (sw|sd)\s|: lw\s+\$s[0-7], )");
         const std::regex saved(R"((sw|lw)\s+\$(ra|sp|s[0-7]), (0x[0-9A-Fa-f]+|-?\d+)\(\$a0\))");
         const std::regex savedA1(R"((sw|lw)\s+\$(ra|sp|s[0-7]), (0x[0-9A-Fa-f]+|-?\d+)\(\$a1\))");
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
@@ -947,6 +953,13 @@ namespace
                 const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
                 at = next;
                 const bool hasCalls = body.find(": jal") != std::string::npos;
+                std::smatch ra;
+                if (body.size() < 6000 && body.find("$s0, $a0, $zero") != std::string::npos && std::regex_search(body, ra, restartRa) &&
+                    std::regex_search(body, restartSp) && body.find(": jr          $ra") != std::string::npos && !std::regex_search(body, restartSaved))
+                {
+                    restarts[body.substr(start.size(), body.find('(') - start.size())] = static_cast<int>(std::strtol(ra[1].str().c_str(), nullptr, 0));
+                    continue;
+                }
                 if (body.size() > 12000 || body.find("$s7, ") == std::string::npos || body.find("($a0)") == std::string::npos ||
                     (hasCalls && (body.size() > 9000 || body.find(": jr          $ra") == std::string::npos)))
                     continue;
@@ -991,6 +1004,7 @@ namespace
             }
         }
         if (setjmps.empty() || longjmps.empty()) { setjmps.clear(); longjmps.clear(); }
+        if (longjmps.empty() && swaps.empty()) restarts.clear();
         // Un cambio sin el longjmp de su misma estructura (Off Road Challenge, Rugrats) se restaura ejecutando su propio cuerpo
     }
 
@@ -2057,8 +2071,8 @@ return false;
 if (!next("Adaptando el código C recompilado", 0.15f, 0.7f)) return false;
 std::map<std::string, std::string> guards;
 StaticCoro staticCoro;  // cambio de proceso propio del motor (Acclaim)
-std::map<std::string, int> setjmps, longjmps, swaps;
-findGuestSetjmp(recompOutputDir, setjmps, longjmps, swaps);
+std::map<std::string, int> setjmps, longjmps, swaps, restarts;
+findGuestSetjmp(recompOutputDir, setjmps, longjmps, swaps, restarts);
 guestSetjmpFound = !setjmps.empty();
 {
     std::filesystem::path image = std::filesystem::path(recompOutputDir) / "recomp_rom.z64";
@@ -2088,6 +2102,7 @@ const std::regex stackStore(R"(// 0x[0-9A-F]+: sw\s+\$sp, \S+\(\$(?!sp)\w+\))"),
     stackJump(R"(// 0x[0-9A-F]+: jr\s+\$(?!ra)\w+)");
 for (const auto& found : setjmps) logs.push_back("setjmp del juego: " + found.first);
 for (const auto& found : longjmps) logs.push_back("longjmp del juego: " + found.first);
+for (const auto& found : restarts) logs.push_back("Reinicio de proceso del juego: " + found.first);
 for (const auto& found : swaps) logs.push_back("Cambio de proceso del juego (guarda en $a1, carga de $a0): " + found.first);
 // Enlazador en ejecucion de Rare (Jet Force Gemini, Mickey's Speedway USA): las llamadas a un modulo sin cargar van a
 // una funcion que busca el modulo segun desde donde la llaman (`addiu $t5, $ra, -8`). El codigo recompilado no rellena
@@ -2178,6 +2193,9 @@ return false;
                         const auto jump = longjmps.find(name);
                         if (jump != longjmps.end())
                             lineC += " if (n64_longjmp(rdram, ctx, " + name + ", " + std::to_string(jump->second) + "u)) return;";
+                        const auto restart = restarts.find(name);
+                        if (restart != restarts.end() && jump == longjmps.end())
+                            lineC += " if (n64_longjmp(rdram, ctx, " + name + ", " + std::to_string(restart->second) + "u)) return;";
                         if (spawns.count(name) != 0 && !longjmps.empty())
                             lineC += " { n64_spawn_stack(rdram, ctx, " + longjmps.begin()->first + "); return; }";
                         const auto swapFn = swaps.find(name);
