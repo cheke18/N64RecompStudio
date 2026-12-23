@@ -1203,3 +1203,11 @@ El barrido de las 292 ROM mostro juegos que antes funcionaban. Metodo que sirvio
 
 ## 2026-12-23 - (100) Top Gear Hyper-Bike se paraba a los 15 s
 Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque la cola llena despues de recibir el aviso de audio. `FIFO_FULL` se calculaba solo por bytes pendientes; ahora, con avisos registrados, se libera al entregarlos (`g_aiSlot`).
+
+## 2026-12-23 — (101) Shadows of the Empire: pantalla negra intermitente
+
+- **Sintoma:** mismo exe, unas veces salia la intro y otras todo negro, dibujando exactamente lo mismo.
+- **Causa:** el juego borra la pantalla en una tarea grafica y dibuja en otra. La deteccion de "cuadros repartidos" (`rcp_hle.cpp`) ignoraba las tareas de 6 vertices, asi que cada tarea se publicaba como un cuadro; segun la fase, solo se presentaba el borrado.
+- **Arreglo:** el borrado de pantalla entera cuenta como la primera de las dos tareas (`wholeClear`). Verificado: intro completa, portada y menus; NSME, NGEE, NFXE, NKTE, NZLE y NWPE bien.
+- **Barrido 3 (292 juegos):** muchas marcas de FPS/silencio eran carga del PC; aislados, NKTE/NZLE/NMGE/NM4E vuelven a su valor. NFFE no tenia fallo (arranca el audio al llegar al menu).
+- **Pendiente:** imagenes como ruido en el menu "Please Select" de Pokemon Stadium (NPOE); NREE negro en las tomas b/c del lote.

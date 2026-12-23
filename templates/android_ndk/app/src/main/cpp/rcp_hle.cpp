@@ -1659,11 +1659,19 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (!frame.batches.empty()) frame.batches.back().count = (GLsizei)(nextFrom - (size_t)frame.batches.back().first);
         g_drawImage = g_paintImage;
     }
-    if (!g_splitFrames && !g_memBackgrounds && frame.verts.size() > 6u) {  // dos tareas seguidas en la misma imagen sin que el VI cambie
+    bool wholeClear = frame.verts.size() == 6u;  // una tarea que solo borra la pantalla entera
+    if (wholeClear) {
+        float left = 1.f, right = -1.f, bottom = 1.f, top = -1.f;
+        for (const GlVertex& v : frame.verts) { left = std::min(left, v.x); right = std::max(right, v.x); bottom = std::min(bottom, v.y); top = std::max(top, v.y); }
+        wholeClear = left < -0.97f && right > 0.97f && bottom < -0.97f && top > 0.97f;
+    }
+    // Dos tareas seguidas en la misma imagen sin que el VI cambie. El borrado cuenta como la primera de las dos (Shadows of
+    // the Empire borra en una lista y dibuja en otra: publicadas por separado, la pantalla podia quedarse siempre en negro)
+    if (!g_splitFrames && !g_memBackgrounds && (frame.verts.size() > 6u || wholeClear)) {
         static uint32_t s_image = 0, s_swaps = 0, s_hits = 0, s_since = 0;
         const uint32_t swaps = g_viSwaps.load();
         if (++s_since > 8u) s_hits = 0;  // una coincidencia suelta (pantalla de carga) no cuenta
-        if (g_drawImage != 0 && g_drawImage == s_image && swaps == s_swaps) {
+        if (!wholeClear && g_drawImage != 0 && g_drawImage == s_image && swaps == s_swaps) {
             s_since = 0;
             if (++s_hits >= 4u) { g_splitFrames = true; RCP_LOGI("RCP: cuadros repartidos en varias tareas"); }
         }
@@ -1673,11 +1681,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     MemoryFrame* over = nullptr;  // la tarea dibuja sobre un fondo de la RDRAM que aun no se ha presentado
     for (MemoryFrame& m : g_memFrames) if (m.pending && m.image == g_drawImage && m.verts.size() < 200000u) over = &m;
     if (over && over->pixels == 0u && ++over->tasks > (g_splitFrames ? 64u : 8u)) { over->pending = false; over = nullptr; }  // el VI no lo muestra
-    if (!over && g_memBackgrounds && frame.verts.size() == 6u) {  // una tarea que solo borra la pantalla entera
-        float left = 1.f, right = -1.f, bottom = 1.f, top = -1.f;
-        for (const GlVertex& v : frame.verts) { left = std::min(left, v.x); right = std::max(right, v.x); bottom = std::min(bottom, v.y); top = std::max(top, v.y); }
-        if (left < -0.97f && right > 0.97f && bottom < -0.97f && top > 0.97f) over = claimMemoryFrame(g_drawImage, 0u);
-    }
+    if (!over && g_memBackgrounds && wholeClear) over = claimMemoryFrame(g_drawImage, 0u);
     if (!over && g_splitFrames && g_drawImage != 0 && !frame.verts.empty()) over = claimMemoryFrame(g_drawImage, 0u);
     if (!frame.verts.empty() && over) {
         for (DrawBatch b : frame.batches) { b.first += (GLint)over->verts.size(); over->batches.push_back(b); }
