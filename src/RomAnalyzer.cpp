@@ -2002,6 +2002,8 @@ namespace
                 if (base == 32u && op == 0x23u && rt == target) { base = rs; low = simm; candidates = 1u << rs; }
                 else if (!table && candidates == (1u << (base & 31u)) && base != 32u && op == 0 && (w & 0x3Fu) == 0x21u && rd == base) candidates = (1u << rs) | (1u << rt);
                 else if (!table && op == 0x09u && rs == rt && (candidates & (1u << rt))) added[rt] += simm;
+                // `lui r; addiu s, r, lo`: la mitad alta queda en otro registro (Bass Hunter 64)
+                else if (!table && op == 0x09u && rs != 0u && (candidates & (1u << rt))) { added[rs] = added[rt] + simm; candidates = 1u << rs; }
                 else if (!table && op == 0x0Fu && (candidates & (1u << rt))) table = (w << 16) + added[rt] + low;
                 else if (!count && op == 0x0Bu) count = w & 0xFFFFu;
                 if (table && count) break;

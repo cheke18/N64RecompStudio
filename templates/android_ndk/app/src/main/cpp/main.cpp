@@ -298,7 +298,8 @@ static std::mutex g_mqMutex;  // colas de mensajes y planificador
 // con la direccion de KSEG0 equivalente para las comprobaciones de rango
 static inline bool tlbSegment(uint32_t a) { return a < 0x80000000u || a >= 0xC0000000u; }  // lo que pasa por la TLB
 static inline uint32_t tlbRam(uint32_t a) {
-    if (tlbSegment(a) && g_n64TlbUsed != 0) { const uint32_t m = n64_tlb_lookup(a); if (m < 0x00800000u) return 0x80000000u | m; }
+    // NULL no se traduce aunque el juego mapee la direccion 0 (Bomberman 64): en las funciones de hilos es "este hilo"
+    if (a != 0u && tlbSegment(a) && g_n64TlbUsed != 0) { const uint32_t m = n64_tlb_lookup(a); if (m < 0x00800000u) return 0x80000000u | m; }
     return a;
 }
 
