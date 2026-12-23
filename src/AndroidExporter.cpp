@@ -1318,7 +1318,7 @@ namespace
         // osContInit espera para siempre la interrupcion del SI y las tareas llegan en blanco (Beetle Adventure Racing)
         // Y con los registros del comando del RDP (osDpSetNextBuffer, 0xA410): el runtime ejecuta la lista que le entrega la CPU.
         // Vacia, Killer Instinct Gold nunca dibujaba (su planificador espera el aviso del RDP tras enviar cada lista)
-        bool hardware = false, beyondVi = false, calls = false, romBase = false, beyondPi = false, beyondDma = false, beyondDp = false, beyondAi = false;
+        bool hardware = false, beyondVi = false, calls = false, romBase = false, beyondPi = false, beyondDma = false, beyondDp = false, beyondAi = false, beyondSpMem = false;
         auto note = [&](uint32_t insn) {
             if (!isHardware(insn)) return;
             hardware = true;
@@ -1329,6 +1329,9 @@ namespace
             // La longitud pendiente del audio (AI_LEN) tambien esta emulada: la rutina que arma cada cuadro de sonido la lee
             // para saber cuanto producir. Vacia, Conker no enviaba ni una tarea de audio
             beyondAi = beyondAi || !((insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA450u);
+            // La memoria del RSP (DMEM y la primera palabra de IMEM) tambien esta emulada: ahi mira el juego lo que dejo el
+            // IPL3. Vacias, las pruebas antipirateria de Cruis'n World y F-Zero X fallaban y el juego se quedaba clavado
+            beyondSpMem = beyondSpMem || !((insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA400u);
         };
         for (uint32_t i = 0, farthest = 0; i < 0x800u && start + i * 4ull + 8 <= rom.size(); ++i)
         {
@@ -1352,7 +1355,7 @@ namespace
             if ((op == 2u || loopsBack || (op == 0u && (insn & 63u) == 8u)) && farthest <= i + 1u)
             {
                 note(word(start + (i + 1u) * 4ull));
-                const bool emulated = (!beyondVi && calls) || (!beyondPi && romBase) || (!beyondDma && calls) || (!beyondDp && calls) || (!beyondAi && calls);
+                const bool emulated = (!beyondVi && calls) || (!beyondPi && romBase) || (!beyondDma && calls) || (!beyondDp && calls) || (!beyondAi && calls) || !beyondSpMem;
                 return hardware && !emulated ? 2 : 1;
             }
         }
@@ -2093,7 +2096,11 @@ if (!staticCoro.switches.empty())
     for (const auto& name : staticCoro.recompiled) longjmps[name] = static_cast<int>(staticCoro.longjmps[name]);
 const bool fullFpu = usesFullFpuRegisters(recompOutputDir);
 if (fullFpu) logs.push_back("FPU con 32 registros independientes (FR=1)");
-const StackSwitches stack = findStackSwitches(recompOutputDir);
+StackSwitches stack = findStackSwitches(recompOutputDir);
+// Un setjmp y un longjmp de libultra tambien guardan y cargan $sp y $ra en los mismos sitios: ya tienen su tratamiento y el
+// de cambio de tarea los rompia (Mario Party, Bomberman 64, F-Zero X se cerraban al primer longjmp)
+for (const auto& found : longjmps) stack.raSwaps.erase(found.first);
+for (const auto& found : setjmps) stack.savers.erase(found.first);
 const GreenTasks green = findGreenTasks(recompOutputDir);
 if (!green.runner.empty()) logs.push_back("Tareas cooperativas del juego: arranque " + green.runner + ", epilogo " + green.epilogue + ", reanudacion " + green.resume);
 const std::set<std::string> spawns = (!setjmps.empty() && !longjmps.empty()) ? findStackSpawns(recompOutputDir) : std::set<std::string>();

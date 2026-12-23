@@ -1102,13 +1102,10 @@ static void deliverDeferredLocked(uint8_t* rdram) {
     }
 }
 
-// Cola del SI que registro este hilo con osSetEventMesg: sus accesos al SI avisan a esa, aunque otro hilo registre la suya
-// despues (Aidyn Chronicles: el hilo de la partida registra una cola de su pila y el de los mandos se quedaba esperando)
-static thread_local OsEvent t_siOwn = { 0u, 0u };
 static std::map<uint32_t, uint32_t> g_siQueuesEver;  // colas que algun hilo registro para el SI -> su mensaje (g_mqMutex)
 static void postOsEvent(uint8_t* rdram, int event) {
     std::unique_lock<std::mutex> lk(g_mqMutex);
-    const OsEvent target = (event == OS_EVENT_SI && t_siOwn.mq) ? t_siOwn : g_osEvents[event];
+    const OsEvent target = g_osEvents[event];  // como la consola: la ultima cola registrada
     const bool sent = postEventLocked(rdram, target);
     if (!sent && gsched::active() && (event == OS_EVENT_SP || event == OS_EVENT_DP) && g_osEvents[event].mq) {
         ++g_deferredEvents[event == OS_EVENT_DP ? 1 : 0];
@@ -1146,7 +1143,6 @@ extern "C" void n64_on_os_set_event_mesg(uint8_t* rdram, recomp_context* ctx) { 
     g_osEvents[event] = { tlbRam((uint32_t)ctx->r5), (uint32_t)ctx->r6 };
     if (event == 12u /* OS_EVENT_FAULT */ && g_mapsTlb.load()) n64_data_faults = 1;
     if (event == OS_EVENT_SI) g_siQueuesEver[g_osEvents[event].mq] = g_osEvents[event].msg;
-    if (event == OS_EVENT_SI && gsched::isGuest()) t_siOwn = g_osEvents[event];
     { static int s_logs = 0; if (s_logs < 24) { ++s_logs; LOGI("osSetEventMesg evento=%u cola=0x%08X", event, (uint32_t)ctx->r5); } }
     updateNativeEventsLocked();
 }
@@ -1908,6 +1904,9 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
     g_mmioOps++;
 #ifdef N64_WINDOWS
     if (isUnmappedPhysical(paddr)) noteWildAccess("lectura", paddr);
+    // Sin lector 64DD el bus del cartucho devuelve la mitad baja de la direccion repetida. Con cero, F-Zero X creia que habia
+    // lector, arrancaba su controlador y se quedaba esperando al disco
+    if (paddr >= 0x05000000u && paddr < 0x06000000u) return (paddr & 0xFFFFu) * 0x00010001u;
     noteHotMmio(paddr);
 #endif
     if (paddr == 0x04400010u) {
