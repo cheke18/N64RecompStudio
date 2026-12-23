@@ -1118,3 +1118,9 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - Sin sonido a los pocos segundos: su hilo de audio (pri 20) lanza tareas al RSP el mismo, y mientras se dibujaba la tarea grafica del planificador del juego (pri 30) con el turno suelto, veia el RSP libre y anotaba la suya antes; los avisos SP llegaban cruzados. `runRspTask` ya no suelta el turno si un hilo MENOS prioritario tambien lanza tareas (`lowerThreadLaunchesRsp`). En los juegos con un solo lanzador (Zelda) no cambia nada.
 - Triangulos gigantes: su microcodigo (suma 1C4F7869) usa vertices de 12 bytes (x,y,z, indice de color, s,t) y la orden 0x07 fija la tabla de colores/normales. Añadido en rcp_hle.cpp (`g_pdVtx`, `g_pdColorBase`).
 - Verificado: logotipo, introduccion 3D, menu de nombre de agente; audio 30 tareas/s sin huecos; 30/60 fps. arm64 sintaxis 0 errores.
+
+## (88) 22-dic-2026 — War Gods (NWAE) jugable: cambio de proceso en una rutina con `jr $ra`
+
+- En negro con 3 cuadros: `func_803094d0` guarda ra/sp/s0-s7 en $a0, carga $a0 de una global y restaura de ahi. `findGuestSetjmp` la tomaba por setjmp (10 `sw`) y el proceso nunca arrancaba; el juego caia en su comprobacion de pila y quedaba en `b .`.
+- Ahora un setjmp no puede cargar `$sp`, y `findStackSwitches` reconoce `raSwaps` (guarda y carga $sp y $ra, sin `jal`, `jr $ra`): usan los ganchos `n64_switch_*` y el retorno pasa por `n64_switch_leave`.
+- Verificado: seleccion, VS y combate a 60 fps con audio.

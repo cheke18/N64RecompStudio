@@ -954,7 +954,7 @@ namespace
                     }
                     continue;
                 }
-                if (stores.size() == 10 && storedRa >= 0) setjmps[name] = storedRa;
+                if (stores.size() == 10 && storedRa >= 0 && loads.count("sp") == 0) setjmps[name] = storedRa;  // si ademas carga $sp es un cambio (findStackSwitches)
                 else if (loads.size() == 10 && loadedRa >= 0)
                 {
                     // Cambio de proceso en una hoja (Rugrats in Paris): guarda ra,sp,s0-s7 en $a1 y carga los de $a0 (sin llamadas)
@@ -1111,7 +1111,9 @@ namespace
     // Cambio de tarea propio (Chopper Attack): una rutina guarda $sp en una estructura, lo carga de otra y salta con un
     // registro que no es $ra a la direccion guardada en la pila nueva. `switches` hacen ese salto; `savers` guardan su
     // contexto y llaman a una de ellas
-    struct StackSwitches { std::set<std::string> switches, savers; };
+    // `raSwaps`: cambio en una sola rutina que guarda el contexto entero, carga el de otra pila y vuelve con `jr $ra`
+    // (War Gods): el salto es el propio retorno
+    struct StackSwitches { std::set<std::string> switches, savers, raSwaps; };
 
     StackSwitches findStackSwitches(const std::filesystem::path& dir)
     {
@@ -1133,6 +1135,9 @@ namespace
                 at = next;
                 if (body.find("sw          $sp, ") == std::string::npos || !std::regex_search(body, store)) continue;
                 const std::string name = body.substr(start.size(), body.find('(') - start.size());
+                static const std::regex storeRa(R"(sw\s+\$ra, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"), loadRa(R"(lw\s+\$ra, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))");
+                if (std::regex_search(body, load) && body.find(": jal") == std::string::npos && body.find(": jr          $ra") != std::string::npos &&
+                    std::regex_search(body, storeRa) && std::regex_search(body, loadRa)) { result.raSwaps.insert(name); continue; }
                 if (std::regex_search(body, load) && std::regex_search(body, jump)) result.switches.insert(name);
                 else candidates[name] = body;
             }
@@ -1990,6 +1995,7 @@ const StackEscapes escapeInfo = findStackEscapes(recompOutputDir);
 for (const auto& found : escapeInfo.escapes) logs.push_back("Salida de proceso del juego: " + found);
 for (const auto& found : escapeInfo.marks) logs.push_back("Marca de salida de proceso del juego: " + found);
 for (const auto& found : stack.switches) logs.push_back("Cambio de tarea del juego: " + found);
+for (const auto& found : stack.raSwaps) logs.push_back("Cambio de proceso del juego (vuelve con jr $ra): " + found);
 const std::regex stackStore(R"(// 0x[0-9A-F]+: sw\s+\$sp, \S+\(\$(?!sp)\w+\))"), stackLoad(R"(// 0x[0-9A-F]+: lw\s+\$sp, \S+\(\$(?!sp)\w+\))"),
     stackJump(R"(// 0x[0-9A-F]+: jr\s+\$(?!ra)\w+)");
 for (const auto& found : setjmps) logs.push_back("setjmp del juego: " + found.first);
@@ -2034,9 +2040,9 @@ return false;
                 std::string lineC;
                 std::vector<std::string> patchedLines;
                 std::set<std::string> jumpVariables;
-                bool inSwitch = false, inSaver = false, switchJump = false;
+                bool inSwitch = false, inSaver = false, switchJump = false, inRaSwap = false, raJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
-                bool needsCoro = !setjmps.empty() || !swaps.empty() || !spawns.empty() || !stack.switches.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
+                bool needsCoro = !setjmps.empty() || !swaps.empty() || !spawns.empty() || !stack.switches.empty() || !stack.raSwaps.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
                 uint32_t lastJal = 0;
                 // `div` / `divu` con divisor 0: la CPU no se detiene (LO = -1 o 1, HI = dividendo) y el compilador del juego comprueba
                 // el divisor despues (`bne rt, zero; break 7`); el division del PC si lo hacia, y cerraba el hilo del juego (NHL Breakaway)
@@ -2090,14 +2096,16 @@ return false;
                             lineC += " if (n64_swap_context(rdram, ctx, 0x" + hexAddr + "u, " + (selfSwap ? name : longjmpName) + ", " + std::to_string(swapFn->second) + "u, " + (selfSwap ? "1u" : "0u") + ")) return;";
                         }
                         inSwitch = stack.switches.count(name) != 0;
-                        inSaver = inSwitch || stack.savers.count(name) != 0;
+                        inRaSwap = stack.raSwaps.count(name) != 0;
+                        raJump = false;
+                        inSaver = inSwitch || inRaSwap || stack.savers.count(name) != 0;
                         switchJump = false;
                         switchHook.clear();
                         if (inSaver) lineC += " n64_switch_enter(ctx);";
                     }
                     // En el primer include del archivo: los trozos funcs_large*.c solo incluyen recomp.h
                     if (needsCoro && lineC.rfind("#include \"", 0) == 0) { lineC += "\n#include \"n64_coro.h\""; needsCoro = false; }
-                    if (!stack.switches.empty())
+                    if (!stack.switches.empty() || !stack.raSwaps.empty())
                     {
                         const size_t text = lineC.find_first_not_of(" \t");
                         const bool comment = text != std::string::npos && lineC.compare(text, 2, "//") == 0;
@@ -2106,10 +2114,16 @@ return false;
                             if (std::regex_search(lineC, stackStore)) switchHook = " n64_switch_save(ctx);";
                             else if (std::regex_search(lineC, stackLoad)) switchHook = " n64_switch_load(ctx);";
                             else if (inSwitch && std::regex_search(lineC, stackJump)) switchJump = true;
+                            else if (inRaSwap && lineC.find(": jr          $ra") != std::string::npos) raJump = true;
                         }
                         else if (inSaver && text != std::string::npos)
                         {
                             afterLine.swap(switchHook);
+                            if (raJump && lineC.compare(text, 7, "return;") == 0)
+                            {
+                                lineC.insert(text, "n64_switch_leave(rdram, ctx, (uint32_t)ctx->r31); ");
+                                raJump = false;
+                            }
                             const size_t call = switchJump ? lineC.find("LOOKUP_FUNC(ctx->r") : std::string::npos;
                             const size_t paren = call == std::string::npos ? std::string::npos : lineC.find(")(rdram, ctx);", call);
                             if (paren != std::string::npos)
