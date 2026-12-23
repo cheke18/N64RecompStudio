@@ -1137,3 +1137,10 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - Ahora solo cuenta una imagen no nula junto (±16 KB) a uno de los 4 ultimos origenes del VI. Verificado: 60 bloques de audio/s sin huecos, titulo y menu de torneo.
 - "PERF juego" cuenta listas graficas, no cuadros (Dark Rift marca 180 con 60 cuadros reales).
 - A vigilar en el barrido: juegos cuya cadencia dependia de esta espera (Donkey Kong 64 a 30 fps).
+
+## (91) 22-dic-2026 — WCW Mayhem (NWME) jugable: los sustitutos al interprete ya no van a la tabla de funciones
+
+- En negro con la pantalla "Please Wait" eterna. El codigo del juego (desde 0x80037840, comprimido) se interpreta, y `missing_stubs.c` + `func_table.c` hacian que `nativeAt` tomara esos sustitutos por codigo recompilado: cada llamada anidaba otra ejecucion con `ra` centinela. El cambio de tarea de EA (`80098B70` guarda sp/ra y carga los de otra) volvia a quien lo pedia y la tarea principal no se reanudaba.
+- Ahora los sustitutos cuyo cuerpo es solo `n64_interp_call` se quedan fuera de `func_table.c`.
+- Verificado: titulo, menus y combate completo con audio sin huecos.
+- Tambien verificado hoy sin cambios propios: Polaris SnoCross (NPXE) llega a carrera con cronometro a tiempo real y sin silencios.

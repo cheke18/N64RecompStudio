@@ -2780,6 +2780,9 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
             return "{ (void)rdram; ctx->r2 = 0; }";
         };
 
+        // Sustitutos que solo mandan al interprete: no van a la tabla de funciones. Si estan, el interprete los toma por codigo
+        // recompilado y anida una ejecucion en cada llamada; el cambio de tarea de EA (WCW Mayhem) volvia asi a quien lo pedia
+        std::set<std::string> interpretedStubs;
         std::ofstream stubsOut(recompDir / "missing_stubs.c", std::ios::trunc);
         if (stubsOut.is_open())
         {
@@ -2835,7 +2838,9 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                                 continue;
                             }
                         }
-                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << stubText(fname) << "\n";
+                        const std::string text = stubText(fname);
+                        if (text.rfind("{ n64_interp_call(", 0) == 0) interpretedStubs.insert(fname);
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << text << "\n";
                         stubCount++;
                     }
                 }
@@ -2869,7 +2874,9 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                                 continue;
                             }
                         }
-                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << stubText(fname) << "\n";
+                        const std::string text = stubText(fname);
+                        if (text.rfind("{ n64_interp_call(", 0) == 0) interpretedStubs.insert(fname);
+                        stubsOut << "void " << fname << "(uint8_t* rdram, recomp_context* ctx) " << text << "\n";
                         stubCount++;
                     }
                 }
@@ -2897,7 +2904,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 std::string hexPart = fn.substr(5, 8);
                 char* endp = nullptr;
                 uint32_t addr = static_cast<uint32_t>(std::strtoul(hexPart.c_str(), &endp, 16));
-                if (endp && *endp == '\0' && addr >= 0x70000000u)
+                if (endp && *endp == '\0' && addr >= 0x70000000u && !interpretedStubs.count(fn))
                 {
                     entries.emplace_back(addr, fn);
                 }
