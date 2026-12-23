@@ -577,13 +577,19 @@ static void completeRspTask(uint8_t* rdram, uint32_t type, bool emulated) {
         static uint32_t s_image = 0, s_frameTick = ~0u;
         uint32_t wait = 0;
         const uint32_t image = rcp_hle_color_image();
-        if (gsched::active() && g_nativeEvents.load() && image != s_image) {
+        // Solo cuentan las imagenes que llegan a la pantalla (junto a un origen reciente del VI): Dark Rift reparte cada
+        // cuadro en seis listas con destinos fuera de pantalla y, con un retrazo cada una, el audio se quedaba sin muestras
+        static uint32_t s_shown[4] = {}, s_shownNext = 0;
+        const uint32_t origin = g_viOrigin.load() & 0x00FFFFFFu;
+        if (origin && std::find(std::begin(s_shown), std::end(s_shown), origin) == std::end(s_shown)) s_shown[s_shownNext++ & 3u] = origin;
+        const bool shown = image && std::any_of(std::begin(s_shown), std::end(s_shown), [image](uint32_t o) { return o && o - image + 0x4000u < 0x8000u; });
+        if (gsched::active() && g_nativeEvents.load() && image != s_image && shown) {
             std::lock_guard<std::mutex> lk(g_mqMutex);
             const int32_t early = s_frameTick == ~0u ? 0 : (int32_t)(s_frameTick + g_frameRetraces.load() - g_vblankTick);
             wait = early > 0 ? (uint32_t)early : 0u;
             s_frameTick = g_vblankTick + wait;
         }
-        s_image = image;
+        if (shown) s_image = image;
         // Sin G_RDPFULLSYNC en la lista no hay interrupcion DP (Knife Edge: su planificador se detiene si llega una de mas)
         if (!emulated && !rcp_hle_task_full_sync()) {}
         else if (wait) { ++g_dpPending; g_dpCountdown = wait; }

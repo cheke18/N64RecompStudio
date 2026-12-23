@@ -1130,3 +1130,10 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - Iba a 4 fps y el audio se ahogaba (8 tareas/s): el hilo principal (pri 107) sondea colas en `b L_80000CAC`; en el estado 2 no llama a nadie y solo lo desalojaba el vigilante a los 100 ms.
 - `addSpinYields`: todo `b`/`j` incondicional que vuelve atras dentro de la misma funcion lleva `n64_spin_yield()`, haya llamadas o no. Ojo: el comentario justo antes del `goto` es el de la ranura de retardo; el salto es el anterior.
 - Verificado: 60 fps, sin silencios, demo y menu con imagen correcta.
+
+## (90) 22-dic-2026 — Dark Rift (NDKE): audio completo y 60 fps (la espera de cuadro solo para imagenes visibles)
+
+- Faltaba audio (entrada 8133 de 11023): cada cuadro son 3 listas graficas y, al cambiar de imagen de destino (incluidas las de fuera de pantalla y la nula), `completeRspTask` retenia el aviso DP un retrazo entero por lista: el bucle del juego paraba 66 ms cada 3 vueltas.
+- Ahora solo cuenta una imagen no nula junto (±16 KB) a uno de los 4 ultimos origenes del VI. Verificado: 60 bloques de audio/s sin huecos, titulo y menu de torneo.
+- "PERF juego" cuenta listas graficas, no cuadros (Dark Rift marca 180 con 60 cuadros reales).
+- A vigilar en el barrido: juegos cuya cadencia dependia de esta espera (Donkey Kong 64 a 30 fps).
