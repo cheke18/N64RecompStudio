@@ -1330,11 +1330,12 @@ static void flushSaves();
 // ---- Temporizadores (osSetTimer) -------------------------------------------------------------
 // La interrupcion de comparacion de la CPU no existe: el exportador engancha osSetTimer y un hilo entrega el
 // mensaje a su hora. El tiempo del juego no avanza en pausa. Protegido por g_timerMutex (se toma antes que g_mqMutex)
-struct GuestTimer { uint32_t addr, mq, msg, event; uint64_t due, interval; };  // due e interval en ns de juego
+struct GuestTimer { uint32_t addr, mq, msg, event; uint64_t due, interval; bool ai = false; };  // due e interval en ns de juego
 static std::mutex g_timerMutex;
 static std::condition_variable g_timerCv;
 static std::vector<GuestTimer> g_timers;
 static uint64_t g_gameTimeNs = 0;
+static std::atomic<int> g_aiSlot{ -1 };  // bufer de audio en espera: 1 = lo hay, 0 = ya se dio el aviso, -1 = el juego no usa avisos
 static uint64_t cyclesToNs(uint64_t cycles) { return cycles > (1ull << 50) ? (1ull << 55) : cycles * 64u / 3u; }  // 46,875 MHz
 
 static void timerThreadMain() {
@@ -1356,6 +1357,7 @@ static void timerThreadMain() {
             // addr = 0: aviso de la interfaz de audio o del RDP (event), que no tienen OSTimer
             const bool armed = t.addr == 0 || (uint32_t)n64_mem_read32(g_rdram, t.addr) == t.addr;
             if (armed && g_gameTimeNs < t.due) { ++i; continue; }
+            if (t.ai) g_aiSlot.store(0);  // cabe otro bufer de audio
             if (armed && t.event) { g_miIntr.fetch_or(0x20u); postOsEvent(g_rdram, (int)t.event); }  // dibujo terminado
             else if (armed) {
                 std::lock_guard<std::mutex> queues(g_mqMutex);
@@ -1410,7 +1412,8 @@ static void scheduleAiInterrupt(uint32_t bytes, uint32_t rate) {
         static uint64_t s_end = 0;  // en tiempo de juego
         const uint64_t starts = g_gameTimeNs > s_end + 100000000ull ? g_gameTimeNs : s_end;
         s_end = starts + (uint64_t)(bytes / 4u) * 1000000000ull / rate;
-        if (g_timers.size() < 64) g_timers.push_back({ 0, event.mq, event.msg, 0, starts, 0 });
+        if (g_timers.size() < 64) g_timers.push_back({ 0, event.mq, event.msg, 0, starts, 0, true });
+        g_aiSlot.store(1);
     }
     g_timerCv.notify_all();
 }
@@ -1929,7 +1932,8 @@ extern "C" uint32_t n64_mmio_read32(uint32_t paddr) {
         uint32_t st = g_aiControl.load() ? 0x02000000u : 0u;
         const uint32_t pending = audio_out_pending_bytes();
         if (pending > 0u) st |= 0x40000000u;
-        if (pending >= 16384u) st |= 0x80000000u;
+        // Quien ya recibio el aviso de "cabe otro" no puede ver la cola llena: Top Gear Hyper-Bike lo comprueba y se para
+        if (pending >= 16384u && g_aiSlot.load() != 0) st |= 0x80000000u;
         return st;
     }
     if (paddr == 0x04600010u) g_cartLatch = 0;  // quien mira PI_STATUS ya esperó a que la escritura termine

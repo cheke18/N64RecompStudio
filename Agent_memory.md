@@ -1200,3 +1200,6 @@ El barrido de las 292 ROM mostro juegos que antes funcionaban. Metodo que sirvio
 ## 2026-12-23 - (99) Yoshi's Story y Mortal Kombat 4 vuelven a arrancar
 - **Yoshi's Story en negro:** tiene EEPROM de 16 Kbit y se declaraba de 4; desde que `pause_self` no vuelve, el fallo de la comprobacion lo deja parado. `NYS` en la lista de 16 Kbit (main.cpp).
 - **Mortal Kombat 4 (barra verde, `Corrutina: no hay tarea`):** su salida de proceso guarda `$sp/$ra` y llama con `jalr`; la regla de tareas en rutinas separadas (Rainbow Six) la emparejaba y borraba la salida. La rutina que guarda no puede llevar `jalr`. Rainbow Six (NR6E) sigue bien.
+
+## 2026-12-23 - (100) Top Gear Hyper-Bike se paraba a los 15 s
+Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque la cola llena despues de recibir el aviso de audio. `FIFO_FULL` se calculaba solo por bytes pendientes; ahora, con avisos registrados, se libera al entregarlos (`g_aiSlot`).
