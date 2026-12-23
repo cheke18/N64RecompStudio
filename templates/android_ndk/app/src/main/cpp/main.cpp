@@ -2972,6 +2972,21 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
                 }
         }
     }
+    // Un juego que usa el RCP y pasa a pintar con la CPU (video de Resident Evil 2): si la imagen de un mismo framebuffer
+    // cambia sin cuadros del RCP, manda la CPU y no se vuelve a pintar encima el ultimo cuadro (un negro de fundido).
+    // Una pantalla fija del RCP no cambia la RDRAM, y se sigue repintando como antes
+    static bool s_cpuOwns = false;
+    static struct { uint32_t origin; uint64_t hash; } s_seen[4];
+    static uint32_t s_seenNext = 0;
+    if (rcpActive) { s_cpuOwns = false; for (auto& seen : s_seen) seen = {}; }
+    else if (!s_cpuOwns && hasPx) {
+        uint64_t hash = 1469598103934665603ull;
+        for (size_t i = 0; i < (size_t)fbW * fbH; i += 7) hash = (hash ^ e.rgbaBuffer[i]) * 1099511628211ull;
+        bool known = false;
+        for (auto& seen : s_seen)
+            if (seen.origin == orig) { known = true; s_cpuOwns = seen.hash != hash; }
+        if (!known) s_seen[s_seenNext++ & 3u] = { orig, hash };
+    }
     if (!rcpActive && !hasPx) {
         fbW = 320; fbH = 240;
         window[0] = window[1] = 0.f; window[2] = window[3] = 1.f;
@@ -2985,7 +3000,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     const bool stretch = menu_settings().fullScreen;
     float asp = (float)e.width / e.height, tAsp = stretch ? (float)e.width / e.height : 4.f / 3.f;
     float sx = (asp > tAsp) ? (tAsp / asp) : 1.f, sy = (asp > tAsp) ? 1.f : (asp / tAsp);
-    if (rcpActive) {  // fondo negro en la zona de juego (igual que el viewport del RCP)
+    if (rcpActive || s_cpuOwns) {  // fondo negro en la zona de juego (igual que el viewport del RCP)
         const int gw = (asp > tAsp) ? (int)(e.height * tAsp) : e.width, gh = (asp > tAsp) ? e.height : (int)(e.width / tAsp);
         glEnable(GL_SCISSOR_TEST); glScissor((e.width - gw) / 2, (e.height - gh) / 2, gw, gh);
         glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT); glDisable(GL_SCISSOR_TEST);
@@ -3002,7 +3017,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     glDeleteBuffers(1, &vbo);
 
     const uint64_t t1 = perfNowNs();
-    rcp_hle_render_gl(e.width, e.height);
+    if (!s_cpuOwns) rcp_hle_render_gl(e.width, e.height);
     const uint64_t t2 = perfNowNs();
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     g_padAlpha = menu_settings().padOpacity / 100.f;

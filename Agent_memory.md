@@ -1211,3 +1211,9 @@ Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque 
 - **Arreglo:** el borrado de pantalla entera cuenta como la primera de las dos tareas (`wholeClear`). Verificado: intro completa, portada y menus; NSME, NGEE, NFXE, NKTE, NZLE y NWPE bien.
 - **Barrido 3 (292 juegos):** muchas marcas de FPS/silencio eran carga del PC; aislados, NKTE/NZLE/NMGE/NM4E vuelven a su valor. NFFE no tenia fallo (arranca el audio al llegar al menu).
 - **Pendiente:** imagenes como ruido en el menu "Please Select" de Pokemon Stadium (NPOE); NREE negro en las tomas b/c del lote.
+
+## 2026-12-23 — (102) Resident Evil 2: el video de intro salia en negro
+
+- **Causa:** el video lo pinta la CPU en la RDRAM (32 bits). El camino de imagen de la CPU si se activaba, pero despues `rcp_hle_render_gl` repintaba encima el ultimo cuadro del RCP (un negro de fundido).
+- **Arreglo (`main.cpp`, renderFrame):** si el juego deja de enviar cuadros del RCP y cambia la imagen de un mismo framebuffer, manda la CPU (`s_cpuOwns`) y no se repinta el RCP. Una pantalla fija del RCP no cambia la RDRAM y sigue igual.
+- Verificado: Angel Studios, Umbrella y la intro completa; NSME, NGEE, NFXE, NKTE, NSWE, NZLE bien.
