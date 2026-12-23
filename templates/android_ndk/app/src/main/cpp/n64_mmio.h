@@ -22,6 +22,7 @@ extern uint32_t g_n64TlbUsed;  // ranuras a revisar; 0 = nada mapeado
 // 1 cuando el juego instala su propio refill de la TLB (vector 0x80000000 distinto del general) y escribe la TLB el mismo:
 // una pagina sin mapear la trae su codigo. n64_tlb_miss (mips_interp.cpp) lo ejecuta y da la direccion fisica o 0xFFFFFFFF
 extern uint32_t n64_tlb_demand;
+extern uint32_t n64_tlb_random_used;  // 1 cuando el juego ejecuta `tlbwr`: solo lo hace un refill propio (libultra usa `tlbwi`)
 uint32_t n64_tlb_miss(uint32_t vaddr);
 
 // 1 cuando el juego mapea paginas y ademas atiende los fallos de TLB (OS_EVENT_FAULT): un acceso a datos sin pagina en la

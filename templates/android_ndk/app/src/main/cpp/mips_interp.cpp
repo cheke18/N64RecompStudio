@@ -640,6 +640,7 @@ private:
         const uint32_t funct = insn & 63u;
         if (funct == 2u) n64_tlb_write(t_cp0[0] & 63u, t_cp0[5], t_cp0[10], t_cp0[2], t_cp0[3]);  // tlbwi
         else if (funct == 6u) {                                                                    // tlbwr
+            n64_tlb_random_used = 1;
             if (t_tlbRandom <= (t_cp0[6] & 31u) || t_tlbRandom > 31u) t_tlbRandom = 31u; else --t_tlbRandom;
             n64_tlb_write(t_tlbRandom, t_cp0[5], t_cp0[10], t_cp0[2], t_cp0[3]);
         }
@@ -725,6 +726,7 @@ extern "C" void n64_interp_call_if_changed(uint8_t* rdram, recomp_context* ctx, 
 extern "C" void n64_set_guest_context(recomp_context* ctx) { t_guestContext = ctx; }
 
 extern "C" uint32_t n64_tlb_demand = 0;
+extern "C" uint32_t n64_tlb_random_used = 0;
 // Acceso a memoria virtual sin pagina con un juego que pagina por su cuenta (n64_vaddr_to_paddr)
 extern "C" uint32_t n64_tlb_miss(uint32_t vaddr) {
     static thread_local bool t_busy = false;

@@ -1176,3 +1176,9 @@ Cuatro cosas, todas genericas salvo el microcodigo:
 - **Rutina que prepara la cache de paginas** (`80005B04`, escribe `Context`/`Wired` y llama a `malloc`): el exportador la dejaba como funcion vacia; `writesTlbEntry` la interpreta ahora.
 - **Microcodigo grafico propio** (`F3DEXBG` y, a mitad de lista, `F3DEX.NoN` con el mismo formato): ordenes `0x10-0x1F` = 4 triangulos (indices de 5 bits: `w0>>23`, `w0>>18`, `((w0>>15)&7)<<2|w1>>30`, `w0>>10`, `w0>>5`, `w0`, y seis de `w1`), normales X,Y en una tabla aparte (`G_MOVEMEM` 14) y Z en el `flag` del vertice; el color del vertice sigue siendo color.
 - Pendiente: sus luces puntuales no se calculan (color del vertice tal cual) y el audio no produce tareas.
+
+## (96) 23-dic-2026 — Conker (NFUE): audio y congelacion resueltos; jugable a 30 fps
+
+- **Sin audio:** la rutina que arma cada cuadro de sonido (`800095A0`) lee `AI_LEN` (`0xA450`) y `classifyStatic` la tomaba por rutina de hardware: quedaba vacia. Los registros AI estan emulados: si solo toca esos y llama a otras, se interpreta (mismo criterio que VI/PI/SI/DP).
+- **Congelacion al empezar partida:** proteccion anticopia del juego. Suma su codigo paginado (`151DDC20-151DE7D4`, espera `BFC924E3`) y si no cuadra borra la primera instruccion de `10003330`. La suma daba 0 porque las lecturas de datos sin pagina no iban a su paginador: pone **el mismo salto en los dos vectores** y `detectTlbDemand` lo tomaba por libultra. Ahora basta con que ejecute `tlbwr` (libultra solo usa `tlbwi`).
+- Probado 180 s con partida nueva: 30 fps, 30 tareas de audio/s. Pendiente menor: sus luces puntuales no se calculan.

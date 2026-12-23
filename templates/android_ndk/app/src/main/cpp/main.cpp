@@ -1769,7 +1769,8 @@ extern "C" uint32_t n64_tlb_data_fault(uint32_t vaddr) {
 static void detectTlbDemand() {
     if (n64_tlb_demand || !g_rdram || !g_interpWritesTlb.load(std::memory_order_relaxed)) return;
     const uint32_t* vectors = (const uint32_t*)g_rdram;  // libultra pone el mismo salto en los dos vectores; quien pagina, no
-    if ((vectors[0] >> 16) != 0x3C1Au || (vectors[0] == vectors[0x60] && vectors[1] == vectors[0x61])) return;
+    // Con los dos saltos iguales solo lo delata que escriba con `tlbwr` (Conker pagina desde su manejador unico)
+    if ((vectors[0] >> 16) != 0x3C1Au || (!n64_tlb_random_used && vectors[0] == vectors[0x60] && vectors[1] == vectors[0x61])) return;
     n64_tlb_demand = 1;
     LOGI("TLB: el juego trae sus paginas con su propio refill (%08X %08X)", vectors[0], vectors[1]);
 }

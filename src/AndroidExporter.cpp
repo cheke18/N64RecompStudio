@@ -1318,7 +1318,7 @@ namespace
         // osContInit espera para siempre la interrupcion del SI y las tareas llegan en blanco (Beetle Adventure Racing)
         // Y con los registros del comando del RDP (osDpSetNextBuffer, 0xA410): el runtime ejecuta la lista que le entrega la CPU.
         // Vacia, Killer Instinct Gold nunca dibujaba (su planificador espera el aviso del RDP tras enviar cada lista)
-        bool hardware = false, beyondVi = false, calls = false, romBase = false, beyondPi = false, beyondDma = false, beyondDp = false;
+        bool hardware = false, beyondVi = false, calls = false, romBase = false, beyondPi = false, beyondDma = false, beyondDp = false, beyondAi = false;
         auto note = [&](uint32_t insn) {
             if (!isHardware(insn)) return;
             hardware = true;
@@ -1326,6 +1326,9 @@ namespace
             beyondPi = beyondPi || !((insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA460u);
             beyondDma = beyondDma || !((insn >> 26) == 15u && ((insn & 0xFFFFu) == 0xA480u || (insn & 0xFFFFu) == 0xA404u));
             beyondDp = beyondDp || !((insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA410u);
+            // La longitud pendiente del audio (AI_LEN) tambien esta emulada: la rutina que arma cada cuadro de sonido la lee
+            // para saber cuanto producir. Vacia, Conker no enviaba ni una tarea de audio
+            beyondAi = beyondAi || !((insn >> 26) == 15u && (insn & 0xFFFFu) == 0xA450u);
         };
         for (uint32_t i = 0, farthest = 0; i < 0x800u && start + i * 4ull + 8 <= rom.size(); ++i)
         {
@@ -1349,7 +1352,7 @@ namespace
             if ((op == 2u || loopsBack || (op == 0u && (insn & 63u) == 8u)) && farthest <= i + 1u)
             {
                 note(word(start + (i + 1u) * 4ull));
-                const bool emulated = (!beyondVi && calls) || (!beyondPi && romBase) || (!beyondDma && calls) || (!beyondDp && calls);
+                const bool emulated = (!beyondVi && calls) || (!beyondPi && romBase) || (!beyondDma && calls) || (!beyondDp && calls) || (!beyondAi && calls);
                 return hardware && !emulated ? 2 : 1;
             }
         }
