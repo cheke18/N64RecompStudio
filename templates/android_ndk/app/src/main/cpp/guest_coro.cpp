@@ -18,6 +18,7 @@ extern "C" int n64_interp_run_to(uint8_t* rdram, recomp_context* ctx, uint32_t v
 #include <android/log.h>
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace {
 
@@ -41,6 +42,12 @@ std::map<uint32_t, void*> g_tasks;
 thread_local uint32_t t_savedSp = 0, t_loadedSp = 0;
 struct Task { uint8_t* rdram; recomp_context* ctx; uint32_t entry; };
 thread_local Task t_task{};
+
+// Tareas cooperativas (n64_green_*): se distinguen por el $sp con el que ceden
+std::map<uint32_t, void*> g_green;          // $sp de la tarea suspendida -> su fibra
+std::map<void*, void*> g_greenCaller;       // fibra de tarea -> fibra del planificador que le dio el turno
+std::vector<void*> g_greenDone;             // fibras de tareas que ya volvieron, por borrar
+thread_local Task t_green{};
 
 thread_local Pending t_pending{};
 thread_local Start t_start{};
@@ -112,7 +119,63 @@ void CALLBACK taskMain(void*) {
     }
 }
 
+void CALLBACK greenMain(void*) {
+    const Task task = t_green;
+    n64_run_guest(task.rdram, task.ctx, task.entry);
+    void* here = GetCurrentFiber();
+    void* caller = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        caller = g_greenCaller[here];
+        g_greenCaller.erase(here);
+        g_greenDone.push_back(here);
+    }
+    SwitchToFiber(caller);  // la tarea ha terminado: no se vuelve aqui
+}
+
 }  // namespace
+
+extern "C" void n64_green_run(uint8_t* rdram, recomp_context* ctx, uint32_t target, uint32_t resume) {
+    void* here = currentFiber();
+    void* next = nullptr;
+    const uint32_t key = (uint32_t)ctx->r29;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        for (void* done : g_greenDone) DeleteFiber(done);
+        g_greenDone.clear();
+        const auto found = g_green.find(key);
+        if (found != g_green.end()) {
+            if (target == resume) next = found->second;
+            else if (found->second != here) { g_greenCaller.erase(found->second); DeleteFiber(found->second); }
+            g_green.erase(found);
+        }
+    }
+    if (!next) {
+        if (target == resume) { n64_run_guest(rdram, ctx, target); return; }  // sin fibra: solo restaura y vuelve
+        t_green = { rdram, ctx, target };
+        next = CreateFiberEx(64 * 1024, 4 * 1024 * 1024, FIBER_FLAG_FLOAT_SWITCH, greenMain, nullptr);
+        if (!next) { n64_run_guest(rdram, ctx, target); return; }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_greenCaller[next] = here;
+    }
+    SwitchToFiber(next);
+}
+
+extern "C" int n64_green_leave(uint8_t*, recomp_context* ctx) {
+    void* here = currentFiber();
+    void* caller = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        const auto found = g_greenCaller.find(here);
+        if (found == g_greenCaller.end()) return 0;  // no es una tarea: el epilogo sigue como esta
+        caller = found->second;
+        g_green[(uint32_t)ctx->r29] = here;
+    }
+    SwitchToFiber(caller);
+    return 1;
+}
 
 extern "C" void n64_switch_enter(recomp_context* ctx) { ctx->r31 = (gpr)(int32_t)kSwitchToken; }
 extern "C" void n64_switch_save(recomp_context* ctx) { t_savedSp = (uint32_t)ctx->r29; }
@@ -294,6 +357,8 @@ extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t en
 extern "C" jmp_buf* n64_setjmp_mark(uint8_t*, recomp_context*, uint32_t) { return nullptr; }
 extern "C" int n64_longjmp(uint8_t*, recomp_context*, recomp_func_t*, uint32_t) { return 0; }
 extern "C" void n64_longjmp_tail(uint8_t* rdram, recomp_context* ctx, uint32_t vram) { n64_interp_call(rdram, ctx, vram); }
+extern "C" void n64_green_run(uint8_t* rdram, recomp_context* ctx, uint32_t target, uint32_t) { n64_run_guest(rdram, ctx, target); }
+extern "C" int n64_green_leave(uint8_t*, recomp_context*) { return 0; }
 extern "C" void n64_switch_enter(recomp_context*) {}
 extern "C" void n64_switch_save(recomp_context*) {}
 extern "C" void n64_switch_load(recomp_context*) {}

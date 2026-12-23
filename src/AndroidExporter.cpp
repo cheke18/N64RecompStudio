@@ -1185,6 +1185,54 @@ namespace
         return result;
     }
 
+    // Planificador de tareas cooperativas (Rally Challenge 2000): el arranque guarda su $sp en una global y llama a la tarea
+    // con `jalr`; el epilogo recupera ese $sp; la tarea cede guardando sus registros, apuntando como funcion propia a la
+    // rutina que la reanuda y saltando al epilogo. Recompilado, ceder era una llamada mas y la tarea seguia en el sitio
+    struct GreenTasks { std::string runner, epilogue, resume; uint32_t resumeAddr = 0; };
+
+    GreenTasks findGreenTasks(const std::filesystem::path& dir)
+    {
+        std::map<std::string, std::string> epilogues, yields, runners;
+        std::set<std::string> returns;
+        std::error_code ec;
+        const std::string start = "RECOMP_FUNC void ";
+        const std::regex spToGlobal(R"(sw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"),
+            resumeAt(R"(lui\s+\$v0, 0x([0-9A-F]+)[\s\S]{0,200}?addiu\s+\$v0, \$v0, (-?)0x([0-9A-F]+))");
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            for (size_t at = code.find(start); at != std::string::npos;)
+            {
+                const size_t next = code.find(start, at + start.size());
+                const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
+                at = next;
+                const std::string name = body.substr(start.size(), body.find('(') - start.size());
+                if (body.find(": jr          $ra") != std::string::npos && body.find("lw          $ra, ") != std::string::npos) returns.insert(name);
+                if (body.size() > 12000) continue;
+                const bool restoresSp = body.find("addu        $sp, $v0, $zero") != std::string::npos;
+                const bool savesSp = std::regex_search(body, spToGlobal);
+                if (restoresSp && !savesSp && body.find(": jal") == std::string::npos && body.find(": jr          $ra") != std::string::npos) epilogues[name] = body;
+                else if (restoresSp && savesSp && body.find("LOOKUP_FUNC(ctx->r") != std::string::npos) runners[name] = body;
+                else if (savesSp && body.find(": j           L_") != std::string::npos) yields[name] = body;
+            }
+        }
+        for (const auto& [name, body] : yields)
+            for (const auto& [epilogue, unused] : epilogues)
+            {
+                std::smatch m;
+                if (body.find(" " + epilogue + "(rdram, ctx);") == std::string::npos || !std::regex_search(body, m, resumeAt)) continue;
+                const int low = static_cast<int>(std::strtol(m[3].str().c_str(), nullptr, 16)) * (m[2].length() ? -1 : 1);
+                const uint32_t address = (static_cast<uint32_t>(std::strtoul(m[1].str().c_str(), nullptr, 16)) << 16) + static_cast<uint32_t>(low);
+                char resume[24];
+                std::snprintf(resume, sizeof(resume), "func_%08x", address);
+                // El arranque es el que contiene el mismo epilogo a continuacion de su `jalr`
+                if (returns.count(resume) && runners.size() == 1) return { runners.begin()->first, epilogue, resume, address };
+            }
+        return {};
+    }
+
     // Salida de proceso al estilo longjmp (Mortal Kombat 4, motor de Midway): una rutina "marca" guarda $ra, $fp y $sp en una
     // estructura fija y llama al proceso con `jalr`; la rutina "salida" (hoja: carga $sp, $fp y $ra de esa estructura y hace
     // `jr $ra`) devuelve el control a quien llamo a la marca, abandonando las pilas del proceso. Recompilado, la salida solo
@@ -2026,6 +2074,8 @@ if (!staticCoro.switches.empty())
 const bool fullFpu = usesFullFpuRegisters(recompOutputDir);
 if (fullFpu) logs.push_back("FPU con 32 registros independientes (FR=1)");
 const StackSwitches stack = findStackSwitches(recompOutputDir);
+const GreenTasks green = findGreenTasks(recompOutputDir);
+if (!green.runner.empty()) logs.push_back("Tareas cooperativas del juego: arranque " + green.runner + ", epilogo " + green.epilogue + ", reanudacion " + green.resume);
 const std::set<std::string> spawns = (!setjmps.empty() && !longjmps.empty()) ? findStackSpawns(recompOutputDir) : std::set<std::string>();
 for (const auto& found : spawns) logs.push_back("Arranque de proceso en pila nueva del juego: " + found);
 StackEscapes escapeInfo = findStackEscapes(recompOutputDir);
@@ -2080,7 +2130,8 @@ return false;
                 std::set<std::string> jumpVariables;
                 bool inSwitch = false, inSaver = false, switchJump = false, inRaSwap = false, raJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
-                bool needsCoro = !setjmps.empty() || !swaps.empty() || !spawns.empty() || !stack.switches.empty() || !stack.raSwaps.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
+                std::string greenIn;  // funcion actual, para los ganchos de las tareas cooperativas
+                bool needsCoro = !green.runner.empty() || !setjmps.empty() || !swaps.empty() || !spawns.empty() || !stack.switches.empty() || !stack.raSwaps.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
                 uint32_t lastJal = 0;
                 // `div` / `divu` con divisor 0: la CPU no se detiene (LO = -1 o 1, HI = dividendo) y el compilador del juego comprueba
                 // el divisor despues (`bne rt, zero; break 7`); el division del PC si lo hacia, y cerraba el hilo del juego (NHL Breakaway)
@@ -2088,6 +2139,10 @@ return false;
                     divUnsigned(R"(lo = S32\(U32\((ctx->r\d+|0)\) / U32\((ctx->r\d+|0)\)\); hi = S32\(U32\(\1\) % U32\(\2\)\);)");
                 while (std::getline(inC, lineC))
                 {
+                    // `cfc1` del registro de control lleva ademas el resultado de la ultima comparacion (bit 23): Rally Challenge
+                    // combina asi las comparaciones de su prueba de visibilidad y sin el bit no dibujaba ni la pista ni el coche
+                    if (const size_t cfc = lineC.find("= get_cop1_cs();"); cfc != std::string::npos)
+                        lineC.replace(cfc, 16, "= (get_cop1_cs() | (c1cs ? 0x800000u : 0u));");
                     if (lineC.find("lo = S32(") != std::string::npos && lineC.find(" / ") != std::string::npos)
                     {
                         lineC = std::regex_replace(lineC, divSigned, "if (S32($2) != 0) { lo = S32(S64(S32($1)) / S64(S32($2))); hi = S32(S64(S32($1)) % S64(S32($2))); } else { lo = S32($1) < 0 ? 1 : -1; hi = S32($1); }");
@@ -2186,6 +2241,25 @@ return false;
                                 const std::string callee = lineC.substr(text, paren - text);
                                 if (escapeInfo.marks.count(callee)) lineC.replace(text, paren + 13 - text, "N64_ESC_MARK(" + callee + ");");
                                 else if (escapeInfo.escapes.count(callee)) lineC.replace(text, paren + 13 - text, "N64_ESC_JUMP(" + callee + ");");
+                            }
+                        }
+                    }
+                    if (!green.runner.empty())
+                    {
+                        if (lineC.rfind("RECOMP_FUNC void ", 0) == 0)
+                        {
+                            greenIn = lineC.substr(17, lineC.find('(') - 17);
+                            if (greenIn == green.epilogue) lineC += " if (n64_green_leave(rdram, ctx)) { " + green.resume + "(rdram, ctx); return; }";
+                        }
+                        else if (greenIn == green.runner)
+                        {
+                            const size_t call = lineC.find("LOOKUP_FUNC(ctx->r");
+                            const size_t paren = call == std::string::npos ? std::string::npos : lineC.find(")(rdram, ctx);", call);
+                            if (paren != std::string::npos)
+                            {
+                                char address[16];
+                                std::snprintf(address, sizeof(address), "0x%08Xu", green.resumeAddr);
+                                lineC = lineC.substr(0, call) + "n64_green_run(rdram, ctx, (uint32_t)" + lineC.substr(call + 12, paren - call - 12) + ", " + address + ");";
                             }
                         }
                     }

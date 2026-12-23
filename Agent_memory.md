@@ -1153,3 +1153,11 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - Verificado: menu, campaña nueva, carga y mision en 3D a 60 listas/s, audio sin huecos.
 - A vigilar en el barrido: juegos con libultra de GCC (que sigan teniendo `osSetEventMesg`; si alguno queda en negro, mirar esto primero).
 - Pruebas: las flechas del teclado usan `GetKeyState` y no responden a `PostMessage`; para menus usar I/K (botones C) o T/G/F/H (cruceta).
+
+## (93) 22-dic-2026 — Rally Challenge 2000 (NWQE) jugable: tareas cooperativas propias y `cfc1` sin el bit de comparacion
+
+- En negro: su planificador llama a cada tarea con `jalr` (800717A0), la tarea cede saltando al epilogo (80071820) y otra rutina la reanuda (80071934). `findGreenTasks` (exportador) reconoce las tres y `n64_green_run` / `n64_green_leave` (guest_coro.cpp) dan una fibra a cada tarea (solo Windows; en Android se queda como estaba).
+- En carrera solo se veia el cielo (ni pista ni coche): la prueba de visibilidad combina comparaciones leyendo el registro de control de la FPU (`cfc1`), y el codigo recompilado no ponia el bit 23 (condicion). Ahora `get_cop1_cs() | (c1cs << 23)`. Es generico: otros juegos con `cfc1` pudieron tener objetos invisibles; vigilar en el barrido.
+- Guarda solo en Controller Pak: `pak_table.h` 0x73A88E3D pasa de 3 a 11 (Controller Pak puesto, Rumble quitado).
+- Verificado: menus, seleccion de coche y circuito, carrera a 30 sin cortes de audio.
+- Metodo util: compilar `N64_STALE` para que un rango de direcciones vaya al interprete y biseccionar (variables de entorno), en la copia de pruebas.

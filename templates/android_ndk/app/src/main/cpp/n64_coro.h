@@ -39,6 +39,11 @@ int n64_swap_context(uint8_t* rdram, recomp_context* ctx, uint32_t entry, recomp
 // Arranque de un proceso en pila nueva (NBA Hangtime): `$sp = $a0; $a0 = $a2; salta a $a1` en su propia fibra. Quien lo lanza sigue
 // cuando algun proceso hace longjmp a su estructura (`longjmpFn` es el longjmp del juego)
 void n64_spawn_stack(uint8_t* rdram, recomp_context* ctx, recomp_func_t* longjmpFn);
+// Tareas cooperativas de un planificador propio (Rally Challenge 2000): el planificador llama a la tarea con `jalr`; la
+// tarea cede saltando al epilogo del planificador y este, mas tarde, llama a la rutina que la reanuda (`resume`). Cada
+// tarea corre en su fibra: `run` sustituye al `jalr` y `leave` va al entrar en el epilogo (1 = la tarea se ha reanudado)
+void n64_green_run(uint8_t* rdram, recomp_context* ctx, uint32_t target, uint32_t resume);
+int n64_green_leave(uint8_t* rdram, recomp_context* ctx);
 
 #ifdef __cplusplus
 }
