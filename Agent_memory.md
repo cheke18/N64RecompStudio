@@ -1144,3 +1144,12 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - Ahora los sustitutos cuyo cuerpo es solo `n64_interp_call` se quedan fuera de `func_table.c`.
 - Verificado: titulo, menus y combate completo con audio sin huecos.
 - Tambien verificado hoy sin cambios propios: Polaris SnoCross (NPXE) llega a carrera con cronometro a tiempo real y sin silencios.
+
+## (92) 22-dic-2026 — Rainbow Six (NR6E) jugable: gancho de osSetEventMesg equivocado y tareas en dos rutinas
+
+- Sin graficos (audio en silencio). Dos causas:
+  1. `n64_on_os_set_event_mesg` (ruta GCC) tambien se ponia en una funcion que programa temporizadores (indexa de 8 en 8, dos llamadas): su "evento 4" pisaba la cola del aviso SP y el hilo grafico esperaba para siempre. Ahora la ruta GCC exige ademas que conserve el tercer argumento (`addu $sN, $a2, $zero`).
+  2. La biblioteca de tareas del juego guarda el contexto en una rutina (8001D850) y lo restaura en otra (8001D904, `lw $sp` + `jr $ra`): se emparejan por los desplazamientos de `$sp`/`$ra` y se tratan como `raSwaps` (ya no cuentan como "salida de proceso").
+- Verificado: menu, campaña nueva, carga y mision en 3D a 60 listas/s, audio sin huecos.
+- A vigilar en el barrido: juegos con libultra de GCC (que sigan teniendo `osSetEventMesg`; si alguno queda en negro, mirar esto primero).
+- Pruebas: las flechas del teclado usan `GetKeyState` y no responden a `PostMessage`; para menus usar I/K (botones C) o T/G/F/H (cruceta).

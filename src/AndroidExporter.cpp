@@ -18,6 +18,7 @@
 #include <string>
 #include <regex>
 #include <set>
+#include <tuple>
 #include <map>
 #include <vector>
 
@@ -763,7 +764,8 @@ namespace
             return "n64_on_os_set_event_mesg";
         // osSetEventMesg: indexa la tabla de eventos (evento * 8) y guarda cola y mensaje
         // (variante con un evento especial, p. ej. 14: una tercera llamada tras una comparacion `bne`: Harvest Moon 64)
-        if (lines <= 50 && (calls == 2 || (calls == 3 && has(R"(bne \$s\d, \$\w+, L_)"))) && has(R"(sll \$\w+, \$\w+, 3\n)") && std::regex_search(code, m, std::regex(R"(sw \$\w+, 0x0\(\$(\w+)\)\n)")) &&
+        // Recibe tres argumentos y conserva el tercero: una funcion que programa temporizadores (Rainbow Six) indexaba de 8 en 8 con dos llamadas y pisaba el aviso SP
+        if (lines <= 50 && (calls == 2 || (calls == 3 && has(R"(bne \$s\d, \$\w+, L_)"))) && has(R"(addu \$s\d, \$a2, \$zero\n)") && has(R"(sll \$\w+, \$\w+, 3\n)") && std::regex_search(code, m, std::regex(R"(sw \$\w+, 0x0\(\$(\w+)\)\n)")) &&
             code.find(", 0x4($" + m[1].str() + ")") != std::string::npos && !has("break ") && !has(R"(lhu )"))
             return "n64_on_os_set_event_mesg";
         // osViSetEvent: cola (0x10), mensaje (0x14) y periodo (0x2) en el contexto de video siguiente
@@ -1137,6 +1139,9 @@ namespace
     {
         StackSwitches result;
         std::map<std::string, std::string> candidates;
+        // Guardado y restauracion en rutinas separadas (la biblioteca de tareas de EA: Rainbow Six): se emparejan por los
+        // desplazamientos de $sp y $ra dentro de la estructura de la tarea
+        std::vector<std::tuple<std::string, std::string, std::string>> raSavers, raRestores;  // nombre, desplazamiento de sp, de ra
         std::error_code ec;
         const std::regex store(R"(sw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"), load(R"(lw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"),
             jump(R"(: jr\s+\$(?!ra)\w+)");
@@ -1151,6 +1156,17 @@ namespace
                 const size_t next = code.find(start, at + start.size());
                 const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
                 at = next;
+                {
+                    static const std::regex spStore(R"(sw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"), spLoad(R"(lw\s+\$sp, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"),
+                        raStore(R"(sw\s+\$ra, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"), raLoad(R"(lw\s+\$ra, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))");
+                    const bool storesSp = body.find("sw          $sp, ") != std::string::npos, loadsSp = body.find("lw          $sp, ") != std::string::npos;
+                    std::smatch spAt, raAt;
+                    if (!storesSp && loadsSp && body.find(": jal") == std::string::npos && body.find(": jr          $ra") != std::string::npos &&
+                        std::regex_search(body, spAt, spLoad) && std::regex_search(body, raAt, raLoad))
+                        raRestores.emplace_back(body.substr(start.size(), body.find('(') - start.size()), spAt[1].str(), raAt[1].str());
+                    else if (storesSp && !loadsSp && std::regex_search(body, spAt, spStore) && std::regex_search(body, raAt, raStore))
+                        raSavers.emplace_back(body.substr(start.size(), body.find('(') - start.size()), spAt[1].str(), raAt[1].str());
+                }
                 if (body.find("sw          $sp, ") == std::string::npos || !std::regex_search(body, store)) continue;
                 const std::string name = body.substr(start.size(), body.find('(') - start.size());
                 static const std::regex storeRa(R"(sw\s+\$ra, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))"), loadRa(R"(lw\s+\$ra, (0x[0-9A-F]+|-?\d+)\(\$(?!sp)\w+\))");
@@ -1163,6 +1179,9 @@ namespace
         for (const auto& candidate : candidates)
             for (const auto& name : result.switches)
                 if (candidate.second.find(" " + name + "(rdram, ctx);") != std::string::npos) result.savers.insert(candidate.first);
+        for (const auto& [restore, sp, ra] : raRestores)
+            for (const auto& [saver, savedSp, savedRa] : raSavers)
+                if (savedSp == sp && savedRa == ra) { result.raSwaps.insert(restore); result.savers.insert(saver); }
         return result;
     }
 
@@ -2009,7 +2028,8 @@ if (fullFpu) logs.push_back("FPU con 32 registros independientes (FR=1)");
 const StackSwitches stack = findStackSwitches(recompOutputDir);
 const std::set<std::string> spawns = (!setjmps.empty() && !longjmps.empty()) ? findStackSpawns(recompOutputDir) : std::set<std::string>();
 for (const auto& found : spawns) logs.push_back("Arranque de proceso en pila nueva del juego: " + found);
-const StackEscapes escapeInfo = findStackEscapes(recompOutputDir);
+StackEscapes escapeInfo = findStackEscapes(recompOutputDir);
+for (const auto& found : stack.raSwaps) escapeInfo.escapes.erase(found);  // restaurar una tarea no es salir de un proceso
 for (const auto& found : escapeInfo.escapes) logs.push_back("Salida de proceso del juego: " + found);
 for (const auto& found : escapeInfo.marks) logs.push_back("Marca de salida de proceso del juego: " + found);
 for (const auto& found : stack.switches) logs.push_back("Cambio de tarea del juego: " + found);
