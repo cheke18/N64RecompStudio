@@ -296,6 +296,24 @@ namespace
             const size_t end = code.find(';', at);
             if (end == std::string::npos) break;
             const std::string label = "\n" + code.substr(at + 5, end - at - 5) + ":";
+            // Un `b` incondicional hacia atras es el bucle principal de un hilo: aunque dentro haya llamadas, puede que en un
+            // estado no pase por ninguna (Roadsters sondea sus colas y el retrazo tardaba 100 ms en desalojarlo)
+            size_t comment = code.rfind("// 0x", at);  // el de la ranura de retardo; el salto es el anterior
+            if (comment != std::string::npos && comment > 0) comment = code.rfind("// 0x", comment - 1);
+            const bool endless = comment != std::string::npos && (code.compare(comment + 15, 2, "b ") == 0 || code.compare(comment + 15, 2, "j ") == 0);
+            if (endless)
+            {
+                const size_t function = code.rfind("RECOMP_FUNC", at);
+                const size_t earlier = code.rfind(label, at);
+                if (earlier != std::string::npos && function != std::string::npos && earlier > function)
+                {
+                    static const std::string always = "n64_spin_yield(); ";
+                    code.insert(at, always);
+                    at += always.size();
+                    ++added;
+                    continue;
+                }
+            }
             const size_t from = at > 4000 ? at - 4000 : 0;  // un bucle de espera es corto
             const size_t found = code.substr(from, at - from).rfind(label);
             if (found == std::string::npos) continue;  // salto hacia delante (o bucle largo)

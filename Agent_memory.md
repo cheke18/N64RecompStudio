@@ -1124,3 +1124,9 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - En negro con 3 cuadros: `func_803094d0` guarda ra/sp/s0-s7 en $a0, carga $a0 de una global y restaura de ahi. `findGuestSetjmp` la tomaba por setjmp (10 `sw`) y el proceso nunca arrancaba; el juego caia en su comprobacion de pila y quedaba en `b .`.
 - Ahora un setjmp no puede cargar `$sp`, y `findStackSwitches` reconoce `raSwaps` (guarda y carga $sp y $ra, sin `jal`, `jr $ra`): usan los ganchos `n64_switch_*` y el retorno pasa por `n64_switch_leave`.
 - Verificado: seleccion, VS y combate a 60 fps con audio.
+
+## (89) 22-dic-2026 — Roadsters (NRRE) a 60 fps: bucle principal sin ningun punto de relevo
+
+- Iba a 4 fps y el audio se ahogaba (8 tareas/s): el hilo principal (pri 107) sondea colas en `b L_80000CAC`; en el estado 2 no llama a nadie y solo lo desalojaba el vigilante a los 100 ms.
+- `addSpinYields`: todo `b`/`j` incondicional que vuelve atras dentro de la misma funcion lleva `n64_spin_yield()`, haya llamadas o no. Ojo: el comentario justo antes del `goto` es el de la ranura de retardo; el salto es el anterior.
+- Verificado: 60 fps, sin silencios, demo y menu con imagen correcta.
