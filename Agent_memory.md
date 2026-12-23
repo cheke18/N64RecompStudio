@@ -1196,3 +1196,7 @@ El barrido de las 292 ROM mostro juegos que antes funcionaban. Metodo que sirvio
 - **Cruis'n World en negro:** desde 42ea3be `pause_self` no vuelve. El juego hace cinco pruebas antipirateria y, si fallan, se queda en `b self`; dos leen DMEM/IMEM (`0xA4000000`, `0xA4001000`) y el exportador las sustituia por "devuelve 0" (hardware). `classifyStatic`: una rutina que solo toca la memoria del RSP se interpreta (`beyondSpMem`).
 - **F-Zero X en negro:** buscaba el lector 64DD y la lectura de `0x05000508` devolvia 0 ("hay lector"), arrancaba el controlador y esperaba al disco. `0x05000000..0x05FFFFFF` devuelve el bus abierto (mitad baja de la direccion repetida).
 - **Dual Heroes sin pasar del arranque:** desde 3816f4c los avisos del SI iban a la cola que registro el hilo (`t_siOwn`), no a la ultima registrada como en la consola. Quitado; Aidyn Chronicles sigue funcionando (lo cubre la entrega en `osRecvMesg`).
+
+## 2026-12-23 - (99) Yoshi's Story y Mortal Kombat 4 vuelven a arrancar
+- **Yoshi's Story en negro:** tiene EEPROM de 16 Kbit y se declaraba de 4; desde que `pause_self` no vuelve, el fallo de la comprobacion lo deja parado. `NYS` en la lista de 16 Kbit (main.cpp).
+- **Mortal Kombat 4 (barra verde, `Corrutina: no hay tarea`):** su salida de proceso guarda `$sp/$ra` y llama con `jalr`; la regla de tareas en rutinas separadas (Rainbow Six) la emparejaba y borraba la salida. La rutina que guarda no puede llevar `jalr`. Rainbow Six (NR6E) sigue bien.

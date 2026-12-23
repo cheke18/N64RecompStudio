@@ -737,7 +737,7 @@ static void loadSaves(const char* dir) {
     LOGI("Partidas de esta ROM en: %s", g_saveDir.empty() ? "(sin carpeta: no se guardara)" : g_saveDir.c_str());
     if (!g_saveDir.empty()) menu_set_controls_folder(g_saveDir.c_str());
     // Juegos conocidos con EEPROM de 16 Kbit; el resto se declara de 4 Kbit (se guardan 2 KB en ambos casos)
-    static const char* const k16k[] = { "NB7", "NDO", "NFU", "NPD", "NMV", "NMX" };
+    static const char* const k16k[] = { "NB7", "NDO", "NFU", "NPD", "NMV", "NMX", "NYS" };  // Yoshi_s Story se queda parado si no es la suya
     for (const char* id : k16k)
         if (g_romCopy.size() > 0x3E && std::memcmp(g_romCopy.data() + 0x3B, id, 3) == 0) g_eeprom16k = true;
     for (SaveStore* store : { &g_eeprom, &g_sram, &g_flash, &g_pak }) {

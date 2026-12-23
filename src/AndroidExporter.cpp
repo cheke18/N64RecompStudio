@@ -1181,7 +1181,8 @@ namespace
                     if (!storesSp && loadsSp && body.find(": jal") == std::string::npos && body.find(": jr          $ra") != std::string::npos &&
                         std::regex_search(body, spAt, spLoad) && std::regex_search(body, raAt, raLoad))
                         raRestores.emplace_back(body.substr(start.size(), body.find('(') - start.size()), spAt[1].str(), raAt[1].str());
-                    else if (storesSp && !loadsSp && std::regex_search(body, spAt, spStore) && std::regex_search(body, raAt, raStore))
+                    // La que guarda no llama a nadie por registro: con `jalr` es la marca de una salida de proceso (Mortal Kombat 4)
+                    else if (storesSp && !loadsSp && body.find(": jalr") == std::string::npos && std::regex_search(body, spAt, spStore) && std::regex_search(body, raAt, raStore))
                         raSavers.emplace_back(body.substr(start.size(), body.find('(') - start.size()), spAt[1].str(), raAt[1].str());
                 }
                 if (body.find("sw          $sp, ") == std::string::npos || !std::regex_search(body, store)) continue;
