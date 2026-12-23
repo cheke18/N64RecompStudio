@@ -1112,3 +1112,9 @@ Dos causas encadenadas (las dos genericas, sin GameID):
 - NBME (regresion desde 7bd9d53, 15-dic): el juego mapea la TLB en la direccion 0 y `tlbRam` traducia tambien NULL, que en osSetThreadPri/osStopThread/osDestroyThread es "este hilo" (tocaban un hilo basura y el juego moria a los 5 DMA). Ahora `tlbRam` deja NULL como esta. Verificado: titulo, menu y eleccion de partida, sin huecos.
 - Como se localizo: compilar el estudio de commits antiguos (`git archive` en build/tmp/oldstudio; `build/tmp/trabajo/bisect.sh <commit>`, borrando su carpeta build en cada paso porque las fechas de git engañan a MSBuild).
 - Pasada de 24 juegos dudosos: la mayoria bien. Pendientes de esa tanda: audio en NDKE/NPDE/NRRE/NHGE, NRRE a 4 fps, NWAE en negro, NPXE parado en el aviso legal y NMKE a 0 fps en el menu.
+
+## (87) 22-dic-2026 — Perfect Dark (NPDE) con sonido y graficos correctos
+
+- Sin sonido a los pocos segundos: su hilo de audio (pri 20) lanza tareas al RSP el mismo, y mientras se dibujaba la tarea grafica del planificador del juego (pri 30) con el turno suelto, veia el RSP libre y anotaba la suya antes; los avisos SP llegaban cruzados. `runRspTask` ya no suelta el turno si un hilo MENOS prioritario tambien lanza tareas (`lowerThreadLaunchesRsp`). En los juegos con un solo lanzador (Zelda) no cambia nada.
+- Triangulos gigantes: su microcodigo (suma 1C4F7869) usa vertices de 12 bytes (x,y,z, indice de color, s,t) y la orden 0x07 fija la tabla de colores/normales. Añadido en rcp_hle.cpp (`g_pdVtx`, `g_pdColorBase`).
+- Verificado: logotipo, introduccion 3D, menu de nombre de agente; audio 30 tareas/s sin huecos; 30/60 fps. arm64 sintaxis 0 errores.

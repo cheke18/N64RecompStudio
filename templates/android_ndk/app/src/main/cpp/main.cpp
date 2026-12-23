@@ -511,6 +511,19 @@ static bool emulateGraphicsTask(uint8_t* rdram) {
 // mira antes de copiar la cabecera de la tarea siguiente, y la de otro hilo pisaba la DMEM en uso (Battle for Naboo)
 static std::atomic<bool> g_rspBusy{ false };
 static std::mutex g_rspMutex;  // hay un solo RSP: una tarea cada vez
+// Soltar el turno mientras se dibuja deja correr a hilos menos prioritarios antes de que quien lanzo la tarea la anote:
+// en la consola sigue enseguida, porque el RSP trabaja aparte. Solo importa si uno de esos hilos tambien lanza tareas
+// (Perfect Dark: su hilo de audio veia el RSP libre a media tarea grafica del planificador, los avisos SP llegaban
+// cruzados y el juego se quedaba mudo). Entonces quien lanza conserva el turno
+static std::set<uint32_t> g_rspLaunchers;  // hilos que han lanzado tareas; protegido por g_mqMutex
+static bool lowerThreadLaunchesRsp(uint8_t* rdram) {
+    const uint32_t self = gsched::currentKey();
+    g_rspLaunchers.insert(self);
+    const int32_t own = n64_mem_read32(rdram, (uint64_t)(0x80000000u + self + 4u));
+    for (uint32_t key : g_rspLaunchers)
+        if (key != self && n64_mem_read32(rdram, (uint64_t)(0x80000000u + key + 4u)) < own) return true;
+    return false;
+}
 
 static void completeRspTask(uint8_t* rdram, uint32_t type, bool emulated);
 static void findCachePatches(const uint8_t* rdram);
@@ -528,10 +541,13 @@ static void runRspTask(uint8_t* rdram, std::unique_lock<std::mutex>& rsp) {
     // escenas cargadas y el sonido se cortaba)
     const bool emulated = needsRspEmulation(type), ownGraphics = type == 1u && !emulated && rcp_hle_needs_rsp(rdram);
     bool detached = false;
-    if (gsched::isGuest() && (emulated || type == 1u)) {
+    if (gsched::isGuest()) {
         std::unique_lock<std::mutex> lk(g_mqMutex);
-        g_rspBusy = true;
-        detached = gsched::detach(lk);
+        const bool keepTurn = lowerThreadLaunchesRsp(rdram);  // se anotan tambien los que lanzan audio
+        if (!keepTurn && (emulated || type == 1u)) {
+            g_rspBusy = true;
+            detached = gsched::detach(lk);
+        }
     }
     bool finished = true;
     if (emulated) emulateRspTask(rdram);
@@ -1985,7 +2001,7 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
             return;
         }
         if ((val & 0x01u) != 0u) {  // SP_CLR_HALT: ejecutar la tarea del RSP
-            std::unique_lock<std::mutex> rsp(g_rspMutex);
+                std::unique_lock<std::mutex> rsp(g_rspMutex);
             runRspTask(g_rdram, rsp);
         }
         return;

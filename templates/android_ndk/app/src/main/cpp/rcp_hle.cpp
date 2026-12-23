@@ -315,10 +315,17 @@ static void shadeVertex(float tx, float ty, float tz, float& r, float& g, float&
     r = std::min(r, 1.f); g = std::min(g, 1.f); b = std::min(b, 1.f);
 }
 
+// Perfect Dark: vertices de 12 bytes (x, y, z, indice de color, s, t) y los 4 bytes de color o normal en una tabla aparte
+// que fija la orden 0x07
+static bool g_pdVtx = false;
+static uint32_t g_pdColorBase = 0;
+
 static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n) {
-    if (n > 64 || v0 + n > 64 || va == 0 || va + n * 16 > 0x00800000u) return;
+    const uint32_t stride = g_pdVtx ? 12u : 16u;
+    if (n > 64 || v0 + n > 64 || va == 0 || va + n * stride > 0x00800000u) return;
     for (uint32_t i = 0; !(i >= n); ++i) {
-        uint32_t vp = va + i * 16;
+        uint32_t vp = va + i * stride;
+        const uint32_t col = g_pdVtx ? ((g_pdColorBase + rdByte(r, vp+7)) & 0x007FFFFFu) : vp + 12u;  // donde esta el color
         float vx = (float)rdBE16S(r, vp), vy = (float)rdBE16S(r, vp+2), vz = (float)rdBE16S(r, vp+4);
         float cx = g_mvp[0]*vx + g_mvp[4]*vy + g_mvp[8]*vz + g_mvp[12];
         float cy = g_mvp[1]*vx + g_mvp[5]*vy + g_mvp[9]*vz + g_mvp[13];
@@ -326,10 +333,10 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
         float cw = g_mvp[3]*vx + g_mvp[7]*vy + g_mvp[11]*vz + g_mvp[15];
         // vp+8 / vp+10: s,t en S10.5, escalados por G_TEXTURE
         float tu = (float)rdBE16S(r, vp+8) * g_texScaleS / 32.f, tv = (float)rdBE16S(r, vp+10) * g_texScaleT / 32.f;
-        float cr = rdByte(r,vp+12)/255.f, cg = rdByte(r,vp+13)/255.f, cb = rdByte(r,vp+14)/255.f;
+        float cr = rdByte(r,col)/255.f, cg = rdByte(r,col+1)/255.f, cb = rdByte(r,col+2)/255.f;
         if (g_geomMode & GEO_LIGHTING) {  // bytes 12..14 son la normal, no el color
             float tx, ty, tz;
-            transformNormal((float)(int8_t)rdByte(r,vp+12), (float)(int8_t)rdByte(r,vp+13), (float)(int8_t)rdByte(r,vp+14), tx, ty, tz);
+            transformNormal((float)(int8_t)rdByte(r,col), (float)(int8_t)rdByte(r,col+1), (float)(int8_t)rdByte(r,col+2), tx, ty, tz);
             shadeVertex(tx, ty, tz, cr, cg, cb);
             g_stats.litVtx++;
             if (g_geomMode & GEO_TEXTURE_GEN) {  // coordenadas de reflejo a partir de la normal (brillos, metal)
@@ -342,7 +349,7 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
             }
         }
         g_stats.vtx++;
-        float ca = rdByte(r,vp+15)/255.f;
+        float ca = rdByte(r,col+3)/255.f;
         if (g_geomMode & GEO_FOG) {  // el RSP sustituye el alfa por el factor de niebla segun la profundidad
             const float depth = cw > 0.0001f ? std::max(-1.f, std::min(1.f, cz / cw)) : -1.f;
             ca = std::max(0.f, std::min(255.f, depth * g_fogMul + g_fogOffset)) / 255.f;
@@ -370,10 +377,10 @@ static int dkrMicrocode(const uint8_t* rdram, uint32_t text) {
     uint32_t crc = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < 4096u; ++i) { crc ^= rdram[text + i]; for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u))); }
     crc = ~crc;
-    const int kind = (crc == 0x6E6FC893u || crc == 0x8D91244Fu) ? 1 : (crc == 0xBDE9D1FBu ? 2 : 0);
+    const int kind = (crc == 0x6E6FC893u || crc == 0x8D91244Fu) ? 1 : (crc == 0xBDE9D1FBu ? 2 : (crc == 0x1C4F7869u ? 3 : 0));  // 3: Perfect Dark
     const int slot = s_next++ & 3;
     s_at[slot] = text; s_head[slot][0] = head[0]; s_head[slot][1] = head[1]; s_kind[slot] = kind;
-    if (kind) { static int s_logs = 0; if (s_logs < 1) { ++s_logs; RCP_LOGI("RCP microcodigo: Rare (%s)", kind == 1 ? "Diddy Kong Racing" : "Jet Force Gemini"); } }
+    if (kind == 1 || kind == 2) { static int s_logs = 0; if (s_logs < 1) { ++s_logs; RCP_LOGI("RCP microcodigo: Rare (%s)", kind == 1 ? "Diddy Kong Racing" : "Jet Force Gemini"); } }
     return kind;
 }
 
@@ -1396,6 +1403,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     if (!rdpList) g_lastUcode = ucode;
     bool f2 = ucode == UCODE_F3DEX2, ex = ucode == UCODE_F3DEX;
     g_dkr = (ucode == UCODE_FAST3D && !rdpList && !stream) ? dkrMicrocode(rdram, rcp_hle_read_dmem(0xFD0u)) : 0;
+    g_pdVtx = g_dkr == 3;
+    if (g_pdVtx) g_dkr = 0;
     g_dkrMtxBase = g_dkrVtxBase = g_dkrNext = 0; g_dkrBillboard = false;
     // Fast3D preliminar de Wave Race 64 y Shadows of the Empire: G_VTX lleva (n << 9 | 16n - 1) y los indices van x5.
     // Se reconoce por esa longitud: en el Fast3D normal es multiplo de 16
@@ -1515,6 +1524,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 }
                 g_isRect = false;
             }
+            else if (op == 0x04u && g_pdVtx) loadVertices(rdram, resolveAddr(w1), (w0>>16)&0x0Fu, ((w0>>20)&0x0Fu)+1u);
             else if (op == 0x04u && !ex) {
                 const uint32_t count = (w0>>9)&0x7Fu;
                 if (count && (w0 & 0x1FFu) == count * 16u - 1u) beta = true;
@@ -1522,6 +1532,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 else loadVertices(rdram, resolveAddr(w1), (w0>>16)&0x0Fu, ((w0>>20)&0x0Fu)+1u);
             }
             else if (op == 0x04u) loadVertices(rdram, resolveAddr(w1), ((w0>>16)&0xFFu)/2u, (w0>>10)&0x3Fu);
+            else if (op == 0x07u && g_pdVtx) g_pdColorBase = resolveAddr(w1);
             else if (op == 0xBFu) { const int d = ex ? 2 : beta ? 5 : 10; pushTri(frame, ((w1>>16)&0xFFu)/d, ((w1>>8)&0xFFu)/d, (w1&0xFFu)/d); }
             else if (op == 0xB5u && !g_lineUcode) {  // G_QUAD (con F3DEX 0.95, el logotipo entero de Mario Kart 64)
                 const int d = ex ? 2 : beta ? 5 : 10;
