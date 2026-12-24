@@ -959,7 +959,16 @@ static bool combinerUsesTexel1(uint32_t c0, uint32_t c1, int cycles) {
 
 static float shiftScale(int s) { return s == 0 ? 1.f : (s <= 10 ? 1.f / (float)(1 << s) : (float)(1 << (16 - s))); }
 
+// Imagen diminuta que el VI nunca muestra (una textura que el juego prepara: Conker usa 64x64): aqui solo hay una
+// superficie y lo dibujado alli salia como un recuadro en la esquina de la pantalla
+static bool scratchImage() {
+    if (!g_colorImg || !g_colorWidth || g_colorWidth > 128u || g_colorWidth >= g_screenWidth.load()) return false;
+    for (const auto& origin : g_shownOrigins) { const uint32_t at = origin.load(); if (at >= g_colorImg && at - g_colorImg < 0x1000u) return false; }
+    return true;
+}
+
 static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n) {
+    if (scratchImage()) return;
     st.scissor = g_scissor;
     g_drawImage = g_paintImage = g_colorImg ? g_colorImg : g_lastColorImg;
     if (f.batches.empty() || !(f.batches.back().st == st))

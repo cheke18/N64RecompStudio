@@ -1249,3 +1249,10 @@ Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque 
 - Verificado (imagen): NSME, NGEE, NFXE, NKTE, NBOE, NDTE, NG5E, NGBE, NM8E, NP3E, NPOE, NQ8E, NV8E, NVGE, NWKX, NDOE, NFUE, NIJE, NAIE. Sintaxis arm64 correcta.
 - **Metodo que sirvio:** volcar la imagen YUV de origen y reconstruirla por macrobloques (estaba perfecta en memoria: el fallo era de presentacion), y anotar por tarea `g_drawImage`/`g_colorImg` junto con los cambios del VI.
 - Los triangulos azules y el recuadro gris arriba a la izquierda de NM8E son su transicion de entrada (`sideBuffer` no se activa alli).
+
+## 2026-12-24 — (107) Conker: quitado el recuadro blanco de la esquina; Donkey Kong 64 vigilado
+
+- **Causa:** Conker prepara texturas en una imagen de 64 de ancho (`0x0DE080`); sus primitivas se pintaban tambien en la unica superficie, como un recuadro en la esquina.
+- **Arreglo:** `scratchImage()` en `rcp_hle.cpp` (ancho <= 128, menor que la pantalla y nunca mostrada por el VI): `appendVerts` no la pinta.
+- Verificado: NFUE sin recuadro; NSME, NGEE, NFXE, NKTE correctos.
+- Donkey Kong 64: 5 arranques seguidos con imagen; el negro a los 12 s es una transicion de la intro.
