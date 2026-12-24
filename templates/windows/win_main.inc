@@ -637,6 +637,33 @@ void pollControllers() {
     setActivePadSource(ActivePadSource::None); clearGamepadAxes();
 }
 
+// Pruebas largas sin nadie delante (N64_AUTOPLAY=1): el propio runtime pulsa botones, sin depender del foco de la
+// ventana. Va por g_xrPad, que en Windows no usa ningun mando real. Primero Start / A para pasar menus y despues
+// juega: avanza, gira y pulsa A, B y Z; un Start suelto cada minuto por si quedo en un menu
+static void autoplayTick() {
+    static const bool s_on = std::getenv("N64_AUTOPLAY") != nullptr;
+    if (!s_on) return;
+    static const uint64_t s_start = perfNowNs();
+    static uint16_t s_last = 0;
+    const uint64_t ms = (perfNowNs() - s_start) / 1000000ull;
+    const uint16_t A = 0x8000, B = 0x4000, Z = 0x2000, START = 0x1000;
+    uint16_t buttons = 0; int x = 0, y = 0;
+    if (ms < 8000) {}                                        // logotipos: sin tocar nada
+    else if (ms < 60000) {                                   // menus: Start, A, A
+        const uint64_t t = ms % 4500;
+        if (t < 150) buttons = START; else if ((t >= 1500 && t < 1650) || (t >= 3000 && t < 3150)) buttons = A;
+    } else {                                                 // juego
+        static const int kStick[8][2] = { {0,80}, {0,80}, {60,55}, {0,80}, {-60,55}, {0,80}, {80,0}, {-80,0} };
+        const int* d = kStick[(ms / 2500) % 8]; x = d[0]; y = d[1];
+        if (ms % 2000 < 1400) buttons |= A;
+        if (ms % 5000 < 150) buttons |= B;
+        if (ms % 7000 < 300) buttons |= Z;
+        if (ms % 60000 < 150) buttons = START;
+    }
+    g_xrPad.latched.fetch_or((uint16_t)(buttons & ~s_last));
+    s_last = buttons; g_xrPad.buttons = buttons; g_xrPad.stickX = (int8_t)x; g_xrPad.stickY = (int8_t)y;
+}
+
 LONG WINAPI crashFilter(EXCEPTION_POINTERS* info) {
     const std::string path = win_exe_dir() + "\\crash.txt";
     if (FILE* f = std::fopen(path.c_str(), "w")) {
@@ -694,7 +721,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { if (msg.message == WM_QUIT) g_quit = true; TranslateMessage(&msg); DispatchMessageW(&msg); }
         if (g_quit) break;
         if (g_background.load()) { Sleep(30); continue; }
-        pollControllers(); detectFrameRate();
+        pollControllers(); autoplayTick(); detectFrameRate();
         static uint64_t s_statusAt = 0;
         if (perfNowNs() - s_statusAt >= 2000000000ull) {
             s_statusAt = perfNowNs();

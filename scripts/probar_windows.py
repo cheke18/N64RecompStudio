@@ -172,6 +172,47 @@ def log_summary(folder):
     return info
 
 
+def gameplay_problems(folder, r):
+    """Fallos durante una prueba larga, a partir de todas las lineas PERF (una cada 5 s) y de las capturas."""
+    path = os.path.join(folder, "n64port.log")
+    fps, audio = [], []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"PERF juego=([\d.]+)", line)
+                if m:
+                    fps.append(float(m.group(1)))
+                m = re.match(r"PERF audio:.*entrada (\d+) muestras/s.*silencio (\d+)", line)
+                if m:
+                    audio.append((int(m.group(1)), int(m.group(2))))
+    problems = []
+    if not r.get("vivo") or r.get("crash"):
+        problems.append("se cierra")
+    # Cuelgue: dos ventanas seguidas sin un solo cuadro despues de haber dibujado
+    first = next((i for i, v in enumerate(fps) if v > 0), None)
+    if first is None:
+        problems.append("nunca dibuja")
+    else:
+        if any(a == 0 and b == 0 for a, b in zip(fps[first:], fps[first + 1:])):
+            problems.append("se cuelga")
+        moving = sorted(v for v in fps[first:] if v > 0)
+        median = moving[len(moving) // 2]
+        slow = sum(1 for v in moving if v < 0.6 * median)
+        if slow >= 2:
+            problems.append("caida de fps (%d de %d ventanas)" % (slow, len(moving)))
+    sounding = next((i for i, (samples, _) in enumerate(audio) if samples > 0), None)
+    if sounding is None:
+        problems.append("sin audio")
+    else:
+        cuts = sum(1 for samples, silent in audio[sounding + 1:] if samples == 0 or silent > 0)
+        if cuts:
+            problems.append("cortes de audio (%d ventanas)" % cuts)
+    dark = [b < 8 and c < 3 for b, c in zip(r.get("serie_brillo", []), r.get("serie_contraste", []))]
+    if any(a and b for a, b in zip(dark, dark[1:])):
+        problems.append("pantalla negra")
+    return problems
+
+
 def classify(r):
     if not r.get("ok"):
         return "no compila"
@@ -190,8 +231,10 @@ def classify(r):
 
 def test(exe, name):
     folder = os.path.dirname(exe)
+    seconds = ARGS.jugar or ARGS.segundos
     code, text = run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", PROBE, "-Exe", exe,
-                      "-ShotDir", SHOTS, "-Name", name, "-Seconds", str(ARGS.segundos)], ARGS.segundos + 120)
+                      "-ShotDir", SHOTS, "-Name", name, "-Seconds", str(ARGS.segundos), "-Jugar", str(ARGS.jugar)],
+                     seconds + 120)
     data = {}
     for line in reversed(text.splitlines()):
         if line.startswith("{"):
@@ -202,6 +245,8 @@ def test(exe, name):
             break
     data.pop("nombre", None)
     data.update(log_summary(folder))
+    if ARGS.jugar:
+        data["problemas"] = gameplay_problems(folder, data)
     return data
 
 
@@ -219,7 +264,13 @@ def main():
     parser.add_argument("--rehacer", action="store_true")
     parser.add_argument("--plantilla", default="", help="carpeta de plantilla alternativa (instantanea)")
     parser.add_argument("--cli", default="", help="N64RecompCli.exe alternativo (copia congelada de build/Release)")
+    parser.add_argument("--jugar", type=int, default=0,
+                        help="prueba larga de N segundos (180 o mas) con botones automaticos; resultados en lote_juego.jsonl")
     ARGS = parser.parse_args()
+    if ARGS.jugar:
+        global RESULTS, SHOTS
+        RESULTS = os.path.join(RELEASE, "lote_juego.jsonl")
+        SHOTS = os.path.join(RELEASE, "lote_juego")
     if ARGS.cli:
         global CLI
         CLI = os.path.abspath(ARGS.cli)
@@ -234,6 +285,9 @@ def main():
     todo = [row for row in android.catalog(ARGS.carpeta)
             if lo <= os.path.basename(row[0])[0].upper() <= hi and ARGS.solo.lower() in os.path.basename(row[0]).lower()
             and (not ARGS.ids or row[1] in ARGS.ids.split(","))]
+    if ARGS.ids:  # en el orden pedido: primero los prioritarios
+        order = ARGS.ids.split(",")
+        todo.sort(key=lambda row: order.index(row[1]))
     done = {} if ARGS.rehacer else read_results()
     pendientes = [row for row in todo if os.path.basename(row[0]) not in done]
     print("%d ROMs en el rango, %d por probar" % (len(todo), len(pendientes)), flush=True)
