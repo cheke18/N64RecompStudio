@@ -3079,12 +3079,13 @@ static void logPerf() {
 // ---- Pausa, estados guardados y menu lateral -------------------------------------------------
 static bool g_activityResumed = true, g_hasFocus = true;  // ciclo de vida de la actividad
 static uint16_t g_keyBits = 0, g_axisBits = 0;  // mando fisico: botones por teclas y por ejes (hilo de render)
+static uint32_t g_keyPads = 0, g_axisPads = 0;  // Android: entradas pulsadas (bit n = PadInput n), antes de aplicar el mapa de controles
 
 static void releaseControllers() {
     for (PadState* pad : { &g_pad1, &g_gamepad, &g_xrPad }) {
         pad->buttons = 0; pad->latched = 0; pad->stickX = 0; pad->stickY = 0; pad->normX = 0.f; pad->normY = 0.f;
     }
-    g_keyBits = g_axisBits = 0;
+    g_keyBits = g_axisBits = 0; g_keyPads = 0;
     g_padDirty = true;
 }
 
@@ -3445,26 +3446,6 @@ static void applyMenu(MenuAction action) {
 }
 
 // ---- Mando fisico (Bluetooth / USB) ----------------------------------------------------------
-#ifndef N64_WINDOWS
-static uint16_t n64ButtonForKey(int32_t key) {
-    switch (key) {
-        case AKEYCODE_BUTTON_A: return 0x8000;                       // A
-        case AKEYCODE_BUTTON_B: case AKEYCODE_BUTTON_X: return 0x4000;  // B (X ocupa su sitio en un mando moderno)
-        case AKEYCODE_BUTTON_Y: return 0x0008;                       // C arriba
-        case AKEYCODE_BUTTON_L2: return 0x2000;                      // Z
-        case AKEYCODE_BUTTON_L1: return 0x0020;                      // L
-        case AKEYCODE_BUTTON_R1: case AKEYCODE_BUTTON_R2: return 0x0010;  // R
-        case AKEYCODE_BUTTON_START: return 0x1000;
-        case AKEYCODE_DPAD_UP: return 0x0800;
-        case AKEYCODE_DPAD_DOWN: return 0x0400;
-        case AKEYCODE_DPAD_LEFT: return 0x0200;
-        case AKEYCODE_DPAD_RIGHT: return 0x0100;
-        default: return 0;
-    }
-}
-
-#endif
-
 static void publishGamepad() {
     const uint16_t buttons = (uint16_t)(g_keyBits | g_axisBits);
     g_gamepad.latched.fetch_or((uint16_t)(buttons & ~g_gamepad.buttons.load()));
@@ -3501,10 +3482,10 @@ static int32_t handleKey(const AInputEvent* ev) {
         if (first) applyMenu(menu_toggle());
         return 1;
     }
-    const uint16_t bit = n64ButtonForKey(key);
+    const int pad = padInputForKey(key);
     const bool confirm = key == AKEYCODE_BUTTON_A || key == AKEYCODE_DPAD_CENTER || key == AKEYCODE_ENTER;
     if (menu_is_open()) {
-        if (!bit && !confirm) return 0;
+        if ((!pad || pad == PAD_L3 || pad == PAD_R3) && !confirm) return 0;
         if (down) {
             if (confirm) { if (first) applyMenu(menu_key(MenuKey::Select)); }
             else if (key == AKEYCODE_DPAD_UP) applyMenu(menu_key(MenuKey::Up));
@@ -3515,8 +3496,9 @@ static int32_t handleKey(const AInputEvent* ev) {
         }
         return 1;
     }
-    if (!bit) return 0;  // volumen y demas teclas las gestiona el sistema
-    if (down) g_keyBits |= bit; else g_keyBits &= (uint16_t)~bit;
+    if (!pad) return 0;  // volumen y demas teclas las gestiona el sistema
+    if (down) g_keyPads |= 1u << pad; else g_keyPads &= ~(1u << pad);
+    g_keyBits = control_map_buttons(menu_control_map(), g_keyPads);
     publishGamepad();
     return 1;
 }
@@ -3528,33 +3510,39 @@ static int32_t handleJoystick(const AInputEvent* ev) {
     const float scale = length > dead ? std::min(1.f, (length - dead) / (0.95f - dead)) / length : 0.f;  // zona muerta circular
     x *= scale; y *= scale;
     const float hatX = axis(AMOTION_EVENT_AXIS_HAT_X), hatY = axis(AMOTION_EVENT_AXIS_HAT_Y);
-    if (menu_is_capturing()) return 1;  // asignando un boton: el stick y la cruceta no navegan
-    if (menu_is_open()) {
-        // Un paso por cada inclinacion desde el centro (cruceta o stick)
-        static int s_direction = 0;
-        const float mx = hatX != 0.f ? hatX : x, my = hatY != 0.f ? hatY : -y;
-        const int direction = my < -0.5f ? 1 : my > 0.5f ? 2 : mx < -0.5f ? 3 : mx > 0.5f ? 4 : 0;
-        if (direction && direction != s_direction) {
-            static const MenuKey kKeys[] = { MenuKey::Up, MenuKey::Down, MenuKey::Left, MenuKey::Right };
-            applyMenu(menu_key(kKeys[direction - 1]));
-        }
-        s_direction = direction;
+    // Gatillos, stick derecho y cruceta, como entradas del mapa de controles
+    uint32_t pads = 0;
+    const float rx = axis(AMOTION_EVENT_AXIS_Z), ry = axis(AMOTION_EVENT_AXIS_RZ);  // stick derecho
+    if (ry < -0.5f) pads |= 1u << PAD_RS_UP;
+    if (ry > 0.5f)  pads |= 1u << PAD_RS_DOWN;
+    if (rx < -0.5f) pads |= 1u << PAD_RS_LEFT;
+    if (rx > 0.5f)  pads |= 1u << PAD_RS_RIGHT;
+    // Gatillos: segun el mando llegan como LTRIGGER / RTRIGGER o como BRAKE / GAS
+    if (std::max(axis(AMOTION_EVENT_AXIS_LTRIGGER), axis(AMOTION_EVENT_AXIS_BRAKE)) > 0.35f) pads |= 1u << PAD_L2;
+    if (std::max(axis(AMOTION_EVENT_AXIS_RTRIGGER), axis(AMOTION_EVENT_AXIS_GAS)) > 0.35f) pads |= 1u << PAD_R2;
+    if (hatY < -0.5f) pads |= 1u << PAD_DPAD_UP;
+    if (hatY > 0.5f)  pads |= 1u << PAD_DPAD_DOWN;
+    if (hatX < -0.5f) pads |= 1u << PAD_DPAD_LEFT;
+    if (hatX > 0.5f)  pads |= 1u << PAD_DPAD_RIGHT;
+    const uint32_t pressed = pads & ~g_axisPads;
+    g_axisPads = pads;
+    // Un paso del menu por cada inclinacion desde el centro (cruceta o stick)
+    static int s_direction = 0;
+    const float mx = hatX != 0.f ? hatX : x, my = hatY != 0.f ? hatY : -y;
+    const int direction = my < -0.5f ? 1 : my > 0.5f ? 2 : mx < -0.5f ? 3 : mx > 0.5f ? 4 : 0;
+    const bool step = direction && direction != s_direction;
+    s_direction = direction;
+    if (menu_is_capturing()) {  // asignando un boton: nada navega; lo que siga apretado al terminar no cuenta como paso nuevo
+        for (int p = 1; p < PAD_INPUT_COUNT; ++p)
+            if (pressed & (1u << p)) { applyMenu(menu_capture_pad(p) ? MenuAction::SettingsChanged : MenuAction::None); break; }
         return 1;
     }
-    uint16_t bits = 0;
-    const float rx = axis(AMOTION_EVENT_AXIS_Z), ry = axis(AMOTION_EVENT_AXIS_RZ);  // stick derecho: botones C
-    if (ry < -0.5f) bits |= 0x0008;
-    if (ry > 0.5f)  bits |= 0x0004;
-    if (rx < -0.5f) bits |= 0x0002;
-    if (rx > 0.5f)  bits |= 0x0001;
-    // Gatillos: segun el mando llegan como LTRIGGER / RTRIGGER o como BRAKE / GAS
-    if (std::max(axis(AMOTION_EVENT_AXIS_LTRIGGER), axis(AMOTION_EVENT_AXIS_BRAKE)) > 0.35f) bits |= 0x2000;  // Z
-    if (std::max(axis(AMOTION_EVENT_AXIS_RTRIGGER), axis(AMOTION_EVENT_AXIS_GAS)) > 0.35f) bits |= 0x0010;    // R
-    if (hatY < -0.5f) bits |= 0x0800;
-    if (hatY > 0.5f)  bits |= 0x0400;
-    if (hatX < -0.5f) bits |= 0x0200;
-    if (hatX > 0.5f)  bits |= 0x0100;
-    g_axisBits = bits;
+    if (menu_is_open()) {
+        static const MenuKey kKeys[] = { MenuKey::Up, MenuKey::Down, MenuKey::Left, MenuKey::Right };
+        if (step) applyMenu(menu_key(kKeys[direction - 1]));
+        return 1;
+    }
+    g_axisBits = control_map_buttons(menu_control_map(), pads);
     g_gamepad.stickX = (int8_t)std::lround(x * 80.f); g_gamepad.stickY = (int8_t)std::lround(y * 80.f);
     publishGamepad();
     return 1;

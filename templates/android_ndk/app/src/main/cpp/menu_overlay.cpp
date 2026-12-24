@@ -130,6 +130,10 @@ void resetDefaultControls() {
     g_ctrlMap.slots[BIND_START]   = { PAD_START,     PAD_NONE, 0x0D };
     g_ctrlMap.slots[BIND_L]       = { PAD_L1,        PAD_NONE, 'A' };
     g_ctrlMap.slots[BIND_R]       = { PAD_R1,        PAD_NONE, 'S' };
+#ifndef N64_WINDOWS  // en Android R2 siempre ha sido R, no Z
+    g_ctrlMap.slots[BIND_Z].padAlt = PAD_NONE;
+    g_ctrlMap.slots[BIND_R].padAlt = PAD_R2;
+#endif
     g_ctrlMap.slots[BIND_C_UP]    = { PAD_RS_UP,     PAD_NORTH,'I' };
     g_ctrlMap.slots[BIND_C_DOWN]  = { PAD_RS_DOWN,   PAD_NONE, 'K' };
     g_ctrlMap.slots[BIND_C_LEFT]  = { PAD_RS_LEFT,   PAD_NONE, 'J' };

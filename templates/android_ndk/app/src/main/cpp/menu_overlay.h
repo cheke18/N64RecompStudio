@@ -69,6 +69,19 @@ struct ControlMap {
     ControlBinding slots[BIND_COUNT];
 };
 
+// Botones de N64 (bits de osContPad) que activan las entradas fisicas pulsadas (bit n = PadInput n)
+inline uint16_t control_map_buttons(const ControlMap& map, uint32_t pads) {
+    static constexpr uint16_t kBits[BIND_COUNT] = {
+        0x8000, 0x4000, 0x2000, 0x1000, 0x0020, 0x0010,
+        0x0008, 0x0004, 0x0002, 0x0001, 0x0800, 0x0400, 0x0200, 0x0100
+    };
+    uint16_t bits = 0;
+    pads &= ~1u;  // PAD_NONE no es una entrada
+    for (int i = 0; i < BIND_COUNT; ++i)
+        if (pads & ((1u << map.slots[i].pad) | (1u << map.slots[i].padAlt))) bits |= kBits[i];
+    return bits;
+}
+
 struct MenuSettings {
     int padOpacity = kDefaultPadOpacity;
     int volume = 100;
