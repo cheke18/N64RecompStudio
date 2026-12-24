@@ -534,8 +534,8 @@ static void loadTile(const uint8_t* r, uint32_t w0, uint32_t w1) {
     uint32_t uls = ((w0>>12)&0xFFFu)>>2, ult = (w0&0xFFFu)>>2, lrs = ((w1>>12)&0xFFFu)>>2, lrt = (w1&0xFFFu)>>2;
     if (!(lrs >= uls) || !(lrt >= ult)) return;
     uint32_t rowBytes = (((lrs - uls + 1u) << g_timgSiz) + 1u) >> 1;
-    // En 32 bits el hardware reparte cada texel entre las dos mitades de TMEM y `line` cuenta solo una
-    const uint32_t stride = t.line * (g_timgSiz == 3u ? 16u : 8u);
+    // En 32 bits (y en YUV) el hardware reparte cada texel entre las dos mitades de TMEM y `line` cuenta solo una
+    const uint32_t stride = t.line * (g_timgSiz == 3u || (t.fmt == 1u && g_timgSiz == 2u) ? 16u : 8u);
     const uint32_t end = t.tmem * 8u + (lrt - ult + 1u) * stride;
     g_tmemBigAt = (end > 4096u && end <= sizeof(g_tmem) && stride >= rowBytes / 2u) ? t.tmem : ~0u;
     const uint32_t room = g_tmemBigAt != ~0u ? (uint32_t)sizeof(g_tmem) : 4096u;
@@ -718,6 +718,12 @@ static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x, uint32_t fli
     else if (t.siz == 2) v = (byteAt(row + x*2) << 8) | byteAt(row + x*2 + 1);
     else return rgba32(byteAt(row + x*4), byteAt(row + x*4 + 1), byteAt(row + x*4 + 2), byteAt(row + x*4 + 3));
     switch (t.fmt) {
+        case 1: {  // YUV (fondos de los menus de Vigilante 8): cada pareja de texeles es U Y0 V Y1
+            const uint32_t pair = row + (uint32_t)(x & ~1) * 2u;
+            const float l = (float)byteAt(row + x*2 + 1), cb = (float)byteAt(pair) - 128.f, cr = (float)byteAt(pair + 2) - 128.f;
+            auto clip = [](float c) { return (uint32_t)std::min(255.f, std::max(0.f, c + 0.5f)); };
+            return rgba32(clip(l + 1.371f * cr), clip(l - 0.336f * cb - 0.698f * cr), clip(l + 1.732f * cb), 255u);
+        }
         case 2: {
             const uint16_t c = g_tlut[(t.siz == 0 ? t.palette * 16u + v : v) & 255u];
             if (tlutType() == 3u) return rgba32(c >> 8, c >> 8, c >> 8, c & 255u);
@@ -754,7 +760,7 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     const TexAxis as = texAxis(srcW, t.masks, t.cms), at = texAxis(srcH, t.maskt, t.cmt);
     int w = as.size, h = at.size;
     const uint32_t rowBytes = (((uint32_t)srcW << t.siz) + 1u) >> 1;
-    uint32_t stride = t.line * (t.siz == 3 ? 16u : 8u);
+    uint32_t stride = t.line * (t.siz == 3 || (t.fmt == 1u && t.siz == 2u) ? 16u : 8u);
     if (stride == 0) stride = (rowBytes + 7u) & ~7u;
     g_tmemReadMask = g_tmemBigAt == t.tmem ? (uint32_t)sizeof(g_tmem) - 1u : 4095u;
     if (srcW * srcH > 128 * 128) {

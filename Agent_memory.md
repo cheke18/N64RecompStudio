@@ -1223,3 +1223,12 @@ Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque 
 - **Causa:** el juego compone esas imagenes con rectangulos (IA8 y RGBA16) en framebuffers fuera de pantalla (anchos 128, 172 y 538) y luego las usa como textura. El motor solo dibujaba en la ventana, asi que la textura leia restos.
 - **Arreglo (`rcp_hle.cpp`, `offscreenTexRect`):** en imagenes de 16 bits que no son de pantalla, los rectangulos con textura (y el relleno que los precede) se escriben tambien en la RDRAM, con su combinador y mezcla por alfa. El dibujo en GL no cambia. Marca en el registro: "RCP: imagen compuesta fuera de pantalla"; `probar_windows.py` la anota como `fuera_pantalla`.
 - Verificado: "Game Pak Check" y "Please Select" completos; NSME, NGEE, NFXE, NKTE, NZLE y NREE bien.
+
+## 2026-12-23 — (104) Vigilante 8 (los dos): fondos de los menus como ruido; barrido final
+
+- **Causa:** el motor no decodificaba texturas YUV (formato 1); salian como si fueran RGBA16.
+- **Arreglo (`rcp_hle.cpp`):** `decodeTexel` convierte U Y0 V Y1 a RGB y las filas se miden como en 32 bits (`line` cuenta una mitad), tanto al cargar (`loadTile`) como al leer.
+- Verificado: arte de menus y logo visibles en NVGE; NV8E llega al juego; NSME, NGEE, NFXE y NKTE bien.
+- **Pendiente (cosmetico):** rectangulos negros sobre parte del menu en NVGE y bloque de ruido tras "PRESS START" en NV8E.
+- **Barrido de comprobacion (tras (103)):** los 292 ROM compilan, arrancan y dan imagen. Las variaciones de fps repetidas a solas (NG5E, N9BE, NB4E, N8ME, NFDE) son de escena; NG5E igual con la version anterior.
+- Sigue pendiente: musica/efectos por muestras de Conker; DK64 en negro una vez (no repetido); silencios cortos al arrancar (NWAE unos 5 s, NTME, NBUE, NHGE, NFWE, NF2P).
