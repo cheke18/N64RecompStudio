@@ -622,6 +622,7 @@ extern "C" void n64_on_send_display_list(uint8_t* rdram, recomp_context* ctx) {
 
 // ---- Mando (HLE de libultra: osContInit / osContStartReadData / osContGetReadData) ----
 static bool isRdramRange(uint32_t a, uint32_t bytes) { return a >= 0x80000400u && a < 0x80800000u - bytes; }
+static void pifStatusRequest();
 
 extern "C" void n64_os_cont_init(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t bits = (uint32_t)ctx->r5, status = (uint32_t)ctx->r6;
@@ -634,6 +635,7 @@ extern "C" void n64_os_cont_init(uint8_t* rdram, recomp_context* ctx) {
             n64_mem_write8(rdram, s + 3u, port == 0 ? 0u : 0x08u);     // CONT_NO_RESPONSE_ERROR
         }
     }
+    pifStatusRequest();
     LOGI("osContInit HLE: mando en puerto 1 (bits=0x%08X status=0x%08X)", bits, status);
     ctx->r2 = 0;
 }
@@ -652,6 +654,7 @@ extern "C" void n64_os_cont_start_read_data(uint8_t* rdram, recomp_context* ctx)
         msg.r5 = (gpr)(int32_t)message;
         n64_os_send_mesg(rdram, &msg);
     }
+    pifStatusRequest();
     ctx->r2 = 0;
 }
 
@@ -841,6 +844,17 @@ static void cartSaveTransfer(uint8_t* rdram, bool toRdram, uint32_t device, uint
 
 // PIF: ejecuta los comandos joybus que libultra deja en su RAM (mandos y EEPROM)
 static uint8_t g_pifRam[64];
+static bool g_pifUnread = false;  // el juego escribio ordenes en la PIF RAM y todavia no las ha leido
+// libultra real deja en la PIF RAM la ultima peticion; con el mando en HLE nadie la escribe y un osContStartQuery
+// posterior (con __osContLastCmd a 0 no la reescribe) leia la PIF vacia: ningun puerto tenia Controller Pak
+static void pifStatusRequest() {
+    if (g_pifUnread) return;  // en la consola el cerrojo del SI impide pisar la transferencia de otro hilo
+    std::memset(g_pifRam, 0, sizeof(g_pifRam));
+    static const uint8_t kQuery[8] = { 0xFF, 0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF, 0xFF };
+    for (int port = 0; port < 4; ++port) std::memcpy(g_pifRam + port * 8, kQuery, sizeof(kQuery));
+    g_pifRam[32] = 0xFE;
+    g_pifRam[63] = 1;
+}
 
 // CRC de los 32 bytes de datos del Controller Pak (polinomio 0x85)
 static uint8_t pakCrc(const uint8_t* data) {
@@ -2065,8 +2079,10 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
         if (paddr == 0x04800010u) {  // SI_PIF_ADDR_WR64B: RDRAM -> PIF
             for (uint32_t i = 0; i < 64; ++i) g_pifRam[i] = g_rdram[(g_siDramAddr + i) ^ 3u];
             g_pifChallenged = false;
+            g_pifUnread = true;
             if (g_pifRam[63] == 0x02) pifCicChallenge();
         } else {                     // SI_PIF_ADDR_RD64B: ejecutar y devolver PIF -> RDRAM
+            g_pifUnread = false;
             if (!g_pifChallenged) pifRunCommands();
             g_pifChallenged = false;
             for (uint32_t i = 0; i < 64; ++i) g_rdram[(g_siDramAddr + i) ^ 3u] = g_pifRam[i];

@@ -1276,3 +1276,11 @@ Grupos por firma (pendientes):
 - El programa **compila las ROM a ports nativos** para Windows, Quest y Android; no es un emulador. Cada juego debe poder jugarse como en la consola original.
 - Al elegir arreglos: primero la recompilacion nativa y el runtime; no tapar fallos mandando mas codigo al interprete salvo que no haya otra opcion (y entonces anotarlo como pendiente).
 - Criterio de "bueno": llega a la partida con imagen, sonido y velocidad correctos. Orden: los mas vendidos y despues todo el catalogo.
+
+## 2026-12-24 — (110) "No Controller Pak" en World Cup 98 (N8WE) resuelto
+
+- **Causa:** libultra deja en la PIF RAM la ultima peticion; con el mando en HLE (`osContInit` / `osContStartReadData`) nadie la escribia, y un `osContStartQuery` posterior (con `__osContLastCmd` a 0 no la reescribe) leia la PIF vacia: ningun puerto tenia Pak.
+- **Arreglo (`main.cpp`):** `pifStatusRequest()` deja la peticion de estado de los 4 puertos. No pisa la PIF si el juego ha escrito ordenes y aun no las ha leido (`g_pifUnread`): en la consola lo impide el cerrojo del SI.
+- Verificado: N8WE llega al partido; NSME 30, NGEE 60, NFXE 30, NKTE 30 fps sin silencios; sintaxis arm64 de `main.cpp` sin errores. N9BE ya no se "congela": era el titulo fijo y mudo, que solo avanza con Start.
+- Pendiente: el camino `libultra_sig` / interprete no pone `__osMaxControllers = 4`; medir N8WE a solas (con carga bajaba a 19 fps en el partido).
+- Con el PC cargado salen avisos `Planificador: el hilo X no entrega el turno` (8 en NGEE) que no se repiten a solas.
