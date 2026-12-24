@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory = $true)][string]$ShotDir,
     [Parameter(Mandatory = $true)][string]$Name,
     [int]$Seconds = 22,
-    [switch]$SinTeclas  # solo capturar: para ver titulos que cualquier boton salta
+    [switch]$SinTeclas,  # solo capturar: para ver titulos que cualquier boton salta
+    [int]$Jugar = 0      # prueba larga de N segundos: el runtime pulsa los botones solo (N64_AUTOPLAY)
 )
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -28,6 +29,7 @@ public class Win {
 [Win]::SetProcessDPIAware() | Out-Null
 New-Item -ItemType Directory -Force -Path $ShotDir | Out-Null
 $env:N64_LOG = '1'
+if ($Jugar -gt 0) { $env:N64_AUTOPLAY = '1'; $SinTeclas = $true; $Seconds = $Jugar } else { $env:N64_AUTOPLAY = $null }
 $p = Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe) -PassThru
 $t0 = Get-Date
 function Elapsed { ((Get-Date) - $t0).TotalSeconds }
@@ -87,15 +89,26 @@ function Take([string]$label) {
 }
 function Press([string]$keys) { if (-not $SinTeclas -and -not $p.HasExited -and (InFront $p.MainWindowHandle)) { [System.Windows.Forms.SendKeys]::SendWait($keys) } }
 
-WaitUntil 7
-$s1 = Take 'a'
-Press '{ENTER}'; WaitUntil ($Seconds * 0.45)
-Press 'x'; WaitUntil ($Seconds * 0.6)
-Press '{ENTER}'; WaitUntil ($Seconds * 0.75)
-$s2 = Take 'b'
-Press 'x'; WaitUntil ($Seconds * 0.95)
-$s3 = Take 'c'
-WaitUntil $Seconds
+$serie = @()
+if ($Jugar -gt 0) {
+    for ($t = 15; $t -le $Seconds -and -not $p.HasExited; $t += 15) {
+        WaitUntil $t
+        $s = Take ('t{0:d3}' -f $t)
+        if ($s) { $serie += $s }
+    }
+    $s1 = $null; $s2 = $null; $s3 = $null
+    if ($serie.Count) { $s1 = $serie[0]; $s2 = $serie[[int][math]::Floor($serie.Count / 2)]; $s3 = $serie[-1] }
+} else {
+    WaitUntil 7
+    $s1 = Take 'a'
+    Press '{ENTER}'; WaitUntil ($Seconds * 0.45)
+    Press 'x'; WaitUntil ($Seconds * 0.6)
+    Press '{ENTER}'; WaitUntil ($Seconds * 0.75)
+    $s2 = Take 'b'
+    Press 'x'; WaitUntil ($Seconds * 0.95)
+    $s3 = Take 'c'
+    WaitUntil $Seconds
+}
 
 $alive = -not $p.HasExited
 $exit = $null
@@ -114,6 +127,8 @@ $result = [ordered]@{
     contraste = @($s1, $s2, $s3 | ForEach-Object { if ($_) { $_.std } else { $null } })
     cambio_ab = ImageDiff $s1 $s2; cambio_bc = ImageDiff $s2 $s3
     sin_foco = $script:sinFoco
+    serie_brillo = @($serie | ForEach-Object { $_.mean })
+    serie_contraste = @($serie | ForEach-Object { $_.std })
     crash = if (Test-Path $crash) { (Get-Content $crash -Raw).Trim() } else { '' }
 }
 $result | ConvertTo-Json -Compress
