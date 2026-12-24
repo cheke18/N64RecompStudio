@@ -1256,3 +1256,17 @@ Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque 
 - **Arreglo:** `scratchImage()` en `rcp_hle.cpp` (ancho <= 128, menor que la pantalla y nunca mostrada por el VI): `appendVerts` no la pinta.
 - Verificado: NFUE sin recuadro; NSME, NGEE, NFXE, NKTE correctos.
 - Donkey Kong 64: 5 arranques seguidos con imagen; el negro a los 12 s es una transicion de la intro.
+
+## 2026-12-24 — (108) Barrido completo en Windows (292 ROM): resumen de fallos
+
+- **Resultado:** 292/292 compilan, arrancan y dan "imagen"; 0 cierres, 0 `ACCESO FUERA`, 0 `LOOKUP`, 0 `glError`. La metrica "imagen" no ve rotulos en blanco ni menus rotos. Datos: `build/Release/lote_windows.jsonl` desde la linea 1292; comparar con `build/tmp/trabajo/analiza.py`.
+- **Ojo, fiabilidad:** 25 ROM tienen `sin_foco` > 0 (el equipo estaba en uso: Start / A no llegaron y no pasaron de la primera pantalla). El barrido ademas compila la siguiente ROM mientras prueba la actual: fps y silencios hay que repetirlos a solas.
+
+Grupos por firma (pendientes):
+1. **Rotulos como cajas blancas:** NWRE (visto en capturas), NDNE (~17 fps), NQKE.
+2. **NXOE (Cruis'n Exotica):** pantalla en blanco con texturas descolocadas.
+3. **Cuelgue:** NDOE (logo de Rare y negro, fps 0, `MMIO CALIENTE 0x0430000C` en 8000BC30 / 8073B26C); intermitente, con el PC cargado.
+4. **Silencio alto (sin escuchar):** NDOE 425k, NWAE 252k, NZLE 81k (ademas 17,7 fps frente a 60), NWVE 69k, NVLE 53k, NTME 34k, NW2E 30k, NBUE 28k, NFWE 24k, NRIE 23k, NHGE 20k, NF2P, NVGE, NWME, NL2E (tambien `MMIO CALIENTE`), NGVE, NBQE, NV8E, NTPE. Los de NHGE / NFWE / NF2P / NBUE ya se anotaron como silencio de arranque, no retroceso (105).
+5. **Sin audio abierto:** NFFE (comprobar en el menu).
+6. **fps bajos a confirmar a solas:** NNME, NREE, NVGE 0 (posible pantalla fija o video), N9BE 0,2, N9CE 11, NV8E 11,6 (antes 60, menos `draws`: mirar primero), NWLE 14,8, NTKE, NT2E, NJOE, NF2P, NNBE, NDNE (15-17), NZLE, NQBE y NRCE (~40 frente a 60), NWVE y NW2E.
+7. **Otros:** N8WE avisa "No Controller Pak Found" (revisar `pak_table.h`); NBME y NW8E con capturas en negro (puede ser transicion); NKTE, fotograma encogido en el paso titulo -> demo.
