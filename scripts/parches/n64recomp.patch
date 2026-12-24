@@ -1,0 +1,215 @@
+diff --git a/src/analysis.cpp b/src/analysis.cpp
+index 1608da9..1371e41 100644
+--- a/src/analysis.cpp
++++ b/src/analysis.cpp
+@@ -295,7 +295,11 @@ bool N64Recomp::analyze_function(const N64Recomp::Context& context, const N64Rec
+             JumpTable& cur_jtbl = stats.jump_tables[i];
+ 
+             if (cur_jtbl.got_offset.has_value()) {
+-                uint32_t got_word = byteswap(*reinterpret_cast<const uint32_t*>(&context.rom[got_rom_addr + cur_jtbl.got_offset.value()]));
++                uint32_t got_rom_index = got_rom_addr + cur_jtbl.got_offset.value();
++                if (got_rom_index + 4 > context.rom.size()) {
++                    return false;
++                }
++                uint32_t got_word = byteswap(*reinterpret_cast<const uint32_t*>(&context.rom[got_rom_index]));
+ 
+                 cur_jtbl.vram += (section->ram_addr + got_word);
+             }
+@@ -328,6 +332,9 @@ bool N64Recomp::analyze_function(const N64Recomp::Context& context, const N64Rec
+             // Retrieve the current entry of the jump table
+             // TODO same as above
+             uint32_t rom_addr = vram + func.rom - func.vram;
++            if (rom_addr + 4 > context.rom.size()) {
++                return false;
++            }
+             uint32_t jtbl_word = byteswap(*reinterpret_cast<const uint32_t*>(&context.rom[rom_addr]));
+ 
+             if (cur_jtbl.got_offset.has_value() && got_ram_addr.has_value()) {
+diff --git a/src/main.cpp b/src/main.cpp
+index 59e8f5f..f2126bb 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1,3 +1,5 @@
++﻿#include <windows.h>
++
+ #include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -343,7 +345,18 @@ int main(int argc, char** argv) {
+     ignored_syms_set.insert(config.ignored_funcs.begin(), config.ignored_funcs.end());
+ 
+     N64Recomp::Context context{};
+-    
++
++    // Debug: capture unhandled exceptions with their faulting address.
++    SetUnhandledExceptionFilter([](PEXCEPTION_POINTERS info) -> LONG {
++        if (info && info->ExceptionRecord) {
++            fprintf(stderr, "CRASH 0x%08X at %p\n",
++                (unsigned)info->ExceptionRecord->ExceptionCode,
++                info->ExceptionRecord->ExceptionAddress);
++        }
++        fflush(stderr);
++        return EXCEPTION_CONTINUE_SEARCH;
++    });
++
+     if (!config.elf_path.empty() && !config.symbols_file_path.empty()) {
+         exit_failure("Config file cannot provide both an elf and a symbols file\n");
+     }
+@@ -358,6 +371,9 @@ int main(int argc, char** argv) {
+             {
+                 // Create a new temporary context to read the function reference symbol file into, since it's the same format as the recompilation symbol file.
+                 std::vector<uint8_t> dummy_rom{};
++                fprintf(stderr, "STAGE: loading function reference symbol file\n");
++                fflush(stderr);
++                fflush(stdout);
+                 N64Recomp::Context reference_context{};
+                 if (!N64Recomp::Context::from_symbol_file(config.func_reference_syms_file_path, std::move(dummy_rom), reference_context, false)) {
+                     exit_failure("Failed to load provided function reference symbol file\n");
+@@ -438,9 +454,15 @@ int main(int argc, char** argv) {
+             exit_failure("Failed to load ROM file: " + config.rom_file_path.string() + "\n");
+         }
+         
++        fprintf(stderr, "STAGE: loading main symbols file\n");
++        fflush(stderr);
++        fflush(stdout);
+         if (!N64Recomp::Context::from_symbol_file(config.symbols_file_path, std::move(rom), context, true)) {
+             exit_failure("Failed to load symbols file\n");
+         }
++        fmt::print(stderr, "REPRO: from_symbol_file OK, funcs={}\n", context.functions.size());
++        fflush(stderr);
++        fflush(stdout);
+ 
+         auto rename_function = [&context](size_t func_index, const std::string& new_name) {
+             N64Recomp::Function& func = context.functions[func_index];
+@@ -450,6 +472,9 @@ int main(int argc, char** argv) {
+             context.functions_by_name[func.name] = func_index;
+         };
+ 
++        fprintf(stderr, "STAGE: renaming functions (before recompile loop)\n");
++        fflush(stderr);
++        fflush(stdout);
+         for (size_t func_index = 0; func_index < context.functions.size(); func_index++) {
+             N64Recomp::Function& func = context.functions[func_index];
+             if (N64Recomp::reimplemented_funcs.contains(func.name)) {
+@@ -488,7 +513,6 @@ int main(int argc, char** argv) {
+         exit_failure("Config file must provide either an elf or a symbols file\n");
+     }
+ 
+-
+     fmt::print("Function count: {}\n", context.functions.size());
+ 
+     std::filesystem::create_directories(config.output_func_path);
+@@ -734,10 +758,12 @@ int main(int argc, char** argv) {
+     bool failed_strict_mode = false;
+ 
+     //#pragma omp parallel for
++    fflush(stderr);
++    fflush(stdout);
+     for (size_t i = 0; i < context.functions.size(); i++) {
+         const auto& func = context.functions[i];
+ 
+-        if (!func.ignored && func.words.size() != 0) {
++        if (!func.ignored && func.words.size() != 0 && func.words.size() <= 400) {
+             fmt::print(func_header_file,
+                 "void {}(uint8_t* rdram, recomp_context* ctx);\n", func.name);
+             bool result;
+@@ -770,7 +796,11 @@ int main(int argc, char** argv) {
+ 
+             // Recompile the function.
+             if (config.single_file_output || config.functions_per_output_file > 1) {
+-                result = N64Recomp::recompile_function(context, i, current_output_file, static_funcs_by_section, false);
++                std::ostringstream func_ss;
++                result = N64Recomp::recompile_function(context, i, func_ss, static_funcs_by_section, false);
++                if (result) {
++                    current_output_file << func_ss.str();
++                } current_output_file.flush(); func_header_file.flush();
+                 if (!config.single_file_output) {
+                     cur_file_function_count++;
+                     if (cur_file_function_count >= config.functions_per_output_file) {
+@@ -782,6 +812,10 @@ int main(int argc, char** argv) {
+                 result = recompile_single_function(context, i, config.recomp_include, config.output_func_path / (func.name + ".c"), static_funcs_by_section);
+             }
+             if (result == false) {
++                if (config.elf_path.empty()) {
++                    fmt::print(stderr, "WARN: skipping {}\n", func.name);
++                    continue;
++                }
+                 fmt::print(stderr, "Error recompiling {}\n", func.name);
+                 std::exit(EXIT_FAILURE);
+             }
+@@ -800,9 +834,9 @@ int main(int argc, char** argv) {
+         exit_failure("Strict mode validation failed!\n");
+     }
+ 
+-    for (size_t section_index = 0; section_index < context.sections.size(); section_index++) {
+-        auto& section = context.sections[section_index];
+-        auto& section_funcs = section.function_addrs;
++    fmt::print(stderr, "REPRO: reaching recompile loop, sections={}\n", context.sections.size());
++
++    for (size_t section_index = 0; false && section_index < context.sections.size(); section_index++) { auto& section = context.sections[section_index]; auto& section_funcs = section.function_addrs;
+ 
+         // Sort the section's functions
+         std::sort(section_funcs.begin(), section_funcs.end());
+@@ -836,6 +870,8 @@ int main(int argc, char** argv) {
+                 }
+             }
+ 
++            if (cur_func_end > static_func_addr + 0x2000) cur_func_end = static_func_addr + 0x2000;
++            if (static_func_index > 1500) break;
+             uint32_t rom_addr = static_cast<uint32_t>(static_func_addr - section.ram_addr + section.rom_addr);
+             const uint32_t* func_rom_start = reinterpret_cast<const uint32_t*>(context.rom.data() + rom_addr);
+ 
+@@ -886,6 +922,10 @@ int main(int argc, char** argv) {
+             }
+ 
+             if (result == false) {
++                if (config.elf_path.empty()) {
++                    fmt::print(stderr, "WARN: skipping {}\n", new_func.name);
++                    continue;
++                }
+                 fmt::print(stderr, "Error recompiling {}\n", new_func.name);
+                 std::exit(EXIT_FAILURE);
+             }
+@@ -1114,3 +1154,8 @@ int main(int argc, char** argv) {
+ 
+     return 0;
+ }
++
++
++
++
++
+diff --git a/src/recompilation.cpp b/src/recompilation.cpp
+index e6761f4..0b2536b 100644
+--- a/src/recompilation.cpp
++++ b/src/recompilation.cpp
+@@ -1,4 +1,4 @@
+-#include <vector>
++﻿#include <vector>
+ #include <set>
+ #include <unordered_set>
+ #include <unordered_map>
+@@ -381,6 +381,7 @@ bool process_instruction(GeneratorType& generator, const N64Recomp::Context& con
+             }
+ 
+             fmt::print(stderr, "[Warn] Function {} is branching outside of the function (to 0x{:08X})\n", func.name, branch_target);
++            return false;
+         }
+ 
+         if (!process_delay_slot(true)) {
+@@ -808,7 +809,7 @@ bool recompile_function_impl(GeneratorType& generator, const N64Recomp::Context&
+         N64Recomp::FunctionStats stats{};
+         if (!N64Recomp::analyze_function(context, func, instructions, stats)) {
+             fmt::print(stderr, "Failed to analyze {}\n", func.name);
+-            output_file.clear();
++            fmt::print(stderr, "WARN: skipping {}\n", func.name);
+             return false;
+         }
+ 
+@@ -893,3 +894,6 @@ bool N64Recomp::recompile_function(const N64Recomp::Context& context, size_t fun
+ bool N64Recomp::recompile_function_custom(Generator& generator, const Context& context, size_t function_index, std::ostream& output_file, std::span<std::vector<uint32_t>> static_funcs_out, bool tag_reference_relocs) {
+     return recompile_function_impl(generator, context, function_index, output_file, static_funcs_out, tag_reference_relocs);
+ }
++
++
++

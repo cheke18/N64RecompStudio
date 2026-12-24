@@ -1,0 +1,50 @@
+# Compila el Studio y la CLI desde una copia limpia, con los mismos pasos que el README
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Preparar dependencias y compilar N64Recomp
+        run: python scripts/preparar_dependencias.py --compilar
+
+      - name: Configurar
+        run: cmake -S . -B build -A x64
+
+      - name: Compilar N64RecompStudio y N64RecompCli (Release)
+        run: cmake --build build --config Release --parallel
+
+      - name: Comprobar el resultado
+        run: |
+          $files = @(
+            "build/Release/N64RecompStudio.exe",
+            "build/Release/N64RecompCli.exe",
+            "build/Release/templates/android_ndk/app/build.gradle",
+            "build/Release/templates/windows/CMakeLists.txt",
+            "third_party/N64Recomp/build/Release/N64Recomp.exe",
+            "third_party/N64Recomp/build_dbg/Debug/N64Recomp.exe"
+          )
+          foreach ($f in $files) { if (-not (Test-Path $f)) { throw "Falta $f" } }
+          # Sin argumentos la CLI muestra su uso y sale con 2: prueba que el ejecutable arranca
+          & build/Release/N64RecompCli.exe
+          if ($LASTEXITCODE -ne 2) { throw "N64RecompCli salio con $LASTEXITCODE" }
+          exit 0
