@@ -113,6 +113,7 @@ static uint32_t g_geomMode = 0;
 static bool g_f3dex2 = false, g_texOn = false;
 static Scissor g_scissor = SCISSOR_FULL;
 static Viewport g_viewport = VIEWPORT_FULL;
+static float g_clipRatio = 1.f;                         // G_MW_CLIP: hasta donde recorta el RSP, en ventanas graficas
 static uint32_t g_rdpHalf1 = 0;                          // destino de G_BRANCH_Z
 static float g_texScaleS = 1.f, g_texScaleT = 1.f;
 static RspLight g_lights[8];
@@ -967,14 +968,24 @@ static bool scratchImage() {
     return true;
 }
 
-static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n) {
+static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n, const Scissor& scissor) {
     if (scratchImage()) return;
-    st.scissor = g_scissor;
+    st.scissor = scissor;
     g_drawImage = g_paintImage = g_colorImg ? g_colorImg : g_lastColorImg;
     if (f.batches.empty() || !(f.batches.back().st == st))
         f.batches.push_back({ (GLint)f.verts.size(), 0, st });
     f.verts.insert(f.verts.end(), v, v + n);
     f.batches.back().count += n;
+}
+
+// El RSP recorta los triangulos al volumen de vision (ensanchado por la razon de recorte): fuera de ahi no pintan aunque la
+// tijera sea mayor. Mario Kart 64 abre la demo y las carreras con una ventana que crece desde el centro sobre blanco
+static Scissor clipToViewport(Scissor s) {
+    const float rx = std::fabs(g_viewport.sx) * g_clipRatio, ry = std::fabs(g_viewport.sy) * g_clipRatio;
+    auto part = [](float v) { return (uint16_t)std::lround(std::max(0.f, std::min(1.f, v)) * 65535.f); };
+    s.x0 = std::max(s.x0, part((1.f + g_viewport.tx - rx) * 0.5f)); s.x1 = std::min(s.x1, part((1.f + g_viewport.tx + rx) * 0.5f));
+    s.y0 = std::max(s.y0, part((1.f - g_viewport.ty - ry) * 0.5f)); s.y1 = std::min(s.y1, part((1.f - g_viewport.ty + ry) * 0.5f));
+    return s;
 }
 
 static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
@@ -1020,7 +1031,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
             q.v = (q.v * st2 - t.ult / 4.f + half) / g_texH;
         }
     }
-    appendVerts(f, st, v, 3);
+    appendVerts(f, st, v, 3, clipToViewport(g_scissor));
 }
 
 // Dos triangulos que cubren [x0,x1] x [y0,y1] en pixeles de la N64
@@ -1028,7 +1039,7 @@ template <class Vertex>
 static void pushRect(FrameBuild& f, const DrawState& st, float x0, float y0, float x1, float y1, Vertex&& vertex) {
     const GlVertex q00 = vertex(x0, y0), q10 = vertex(x1, y0), q01 = vertex(x0, y1), q11 = vertex(x1, y1);
     const GlVertex quad[6] = { q00, q10, q01, q10, q11, q01 };
-    appendVerts(f, st, quad, 6);
+    appendVerts(f, st, quad, 6, g_scissor);
 }
 
 static GlVertex screenVertex(float x, float y, float r, float g, float b, float u, float v) {
@@ -1403,7 +1414,7 @@ static void rdpTriangle(FrameBuild& f, const uint32_t* w) {
     auto triangle = [&](float ax, float ay, float bx, float by, float cx, float cy) {
         if (std::fabs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) < 0.002f) return;
         const GlVertex v[3] = { vertex(ax, ay), vertex(bx, by), vertex(cx, cy) };
-        appendVerts(f, st, v, 3);
+        appendVerts(f, st, v, 3, g_scissor);
     };
     const bool sharpTop = std::fabs(hTop - mTop) < 0.75f, sharpBottom = std::fabs(hBottom - lBottom) < 0.75f;
     if (middle > yh && middle < yl && sharpTop && sharpBottom) { triangle(hTop, yh, lMid, middle, hBottom, yl); return; }  // lo normal
@@ -1560,6 +1571,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_color32 = g_color16 = false; g_offFill.pending = false; g_stats = {};
     g_drawImage = g_paintImage = 0;
     g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
+    g_clipRatio = f2 ? 2.f : 1.f;  // la de fabrica: F3DEX2 trae 2, los anteriores 1
     if (stream) {
         g_cc0 = kept.cc0; g_cc1 = kept.cc1; g_otherL = kept.l; g_otherH = kept.h; g_colorImg = kept.color; g_depthImg = kept.depth;
         g_color32 = kept.wide; g_scissor = kept.scissor;
@@ -1599,6 +1611,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         } else if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
             const Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
             f2 = next == UCODE_F3DEX2; ex = next == UCODE_F3DEX; g_f3dex2 = f2;
+            g_clipRatio = f2 ? 2.f : 1.f;
         } else if (f2 && g_s2dex && op >= 0x01u && op <= 0x0Bu) {  // objetos 2D: fondos y carga de paletas
             if (op == 0x09u || op == 0x0Au) drawBackground(frame, rdram, resolveAddr(w1), op == 0x0Au);
             else if (op == 0x05u) loadObjectTexture(rdram, resolveAddr(w1));
@@ -1634,6 +1647,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xDCu && (w0&0xFFu)==10u) { int idx = (int)(((w0>>8)&0xFFu)*8u) / 24;  // G_MV_LIGHT: 0,1 = ejes de reflejo
                 if (idx >= 2) loadLight(rdram, resolveAddr(w1), idx - 2); else loadVector(rdram, resolveAddr(w1), g_lookat[idx]); }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==10u) setLightColor((w0&0xFFFFu), 24u, w1);  // G_MW_LIGHTCOL
+            else if (op == 0xDBu && ((w0>>16)&0xFFu)==4u && (w0&0xFFFFu)==4u) g_clipRatio = (float)std::max(1u, std::min(w1, 6u));  // G_MW_CLIP
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==2u) g_numDirLights = std::min((int)(w1/24u), 7);
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
         } else if (g_dkr && (op == 0x01u || op == 0x02u || op == 0x04u || op == 0x05u || op == 0x07u || op == 0xBFu ||
@@ -1715,6 +1729,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 else if (idx == 0x84u || idx == 0x82u) loadVector(rdram, resolveAddr(w1), g_lookat[idx == 0x84u ? 0 : 1]); }
             else if (op == 0xBAu) { uint32_t sft = (w0>>8)&0xFFu, len = w0&0xFFu;  // G_SETOTHERMODE_H
                 if (sft < 32u && len > 0u && !(len > 32u)) { uint32_t m = (len >= 32u ? 0xFFFFFFFFu : ((1u<<len)-1u)) << sft; g_otherH = (g_otherH & ~m) | (w1 & m); g_texDirty = true; } }
+            else if (op == 0xBCu && (w0&0xFFu)==4u && ((w0>>8)&0xFFFFu)==4u) g_clipRatio = (float)std::max(1u, std::min(w1, 6u));  // G_MW_CLIP
             else if (op == 0xBCu && (w0&0xFFu)==10u) setLightColor((w0>>8)&0xFFFFu, 32u, w1);  // G_MW_LIGHTCOL
             else if (op == 0xBCu && (w0&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
             else if (op == 0xBCu && (w0&0xFFu)==2u) g_numDirLights = std::max(0, std::min((int)((w1 - 0x80000000u)/32u) - 1, 7));  // G_MW_NUMLIGHT

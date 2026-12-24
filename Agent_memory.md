@@ -1284,3 +1284,9 @@ Grupos por firma (pendientes):
 - Verificado: N8WE llega al partido; NSME 30, NGEE 60, NFXE 30, NKTE 30 fps sin silencios; sintaxis arm64 de `main.cpp` sin errores. N9BE ya no se "congela": era el titulo fijo y mudo, que solo avanza con Start.
 - Pendiente: el camino `libultra_sig` / interprete no pone `__osMaxControllers = 4`; medir N8WE a solas (con carga bajaba a 19 fps en el partido).
 - Con el PC cargado salen avisos `Planificador: el hilo X no entrega el turno` (8 en NGEE) que no se repiten a solas.
+
+## 2026-12-24 — (111) Mario Kart 64: fotograma encogido entre el titulo y la demostracion
+
+- **Causa:** la ventana grafica que crece es un efecto del juego, pero debe salir centrada: no se recortaban los triangulos al viewport, y pintaban fuera de el sobre el blanco.
+- **Arreglo (`rcp_hle.cpp`, `clipToViewport`):** recorte al viewport ensanchado por la razon de recorte (`G_MW_CLIP`; 2 en F3DEX2, 1 en los demas). Los rectangulos no se recortan.
+- Verificado: la ventana crece desde el centro; NSME 30, NGEE 60, NFXE 30, NKTE 30 y Kirby 64 (F3DEX2) 30 fps con imagen correcta; sintaxis arm64 de `rcp_hle.cpp` sin errores.
