@@ -1270,3 +1270,9 @@ Grupos por firma (pendientes):
 5. **Sin audio abierto:** NFFE (comprobar en el menu).
 6. **fps bajos a confirmar a solas:** NNME, NREE, NVGE 0 (posible pantalla fija o video), N9BE 0,2, N9CE 11, NV8E 11,6 (antes 60, menos `draws`: mirar primero), NWLE 14,8, NTKE, NT2E, NJOE, NF2P, NNBE, NDNE (15-17), NZLE, NQBE y NRCE (~40 frente a 60), NWVE y NW2E.
 7. **Otros:** N8WE avisa "No Controller Pak Found" (revisar `pak_table.h`); NBME y NW8E con capturas en negro (puede ser transicion); NKTE, fotograma encogido en el paso titulo -> demo.
+
+## 2026-12-24 — (109) Objetivo (aclarado por el usuario)
+
+- El programa **compila las ROM a ports nativos** para Windows, Quest y Android; no es un emulador. Cada juego debe poder jugarse como en la consola original.
+- Al elegir arreglos: primero la recompilacion nativa y el runtime; no tapar fallos mandando mas codigo al interprete salvo que no haya otra opcion (y entonces anotarlo como pendiente).
+- Criterio de "bueno": llega a la partida con imagen, sonido y velocidad correctos. Orden: los mas vendidos y despues todo el catalogo.
