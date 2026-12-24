@@ -1290,3 +1290,11 @@ Grupos por firma (pendientes):
 - **Causa:** la ventana grafica que crece es un efecto del juego, pero debe salir centrada: no se recortaban los triangulos al viewport, y pintaban fuera de el sobre el blanco.
 - **Arreglo (`rcp_hle.cpp`, `clipToViewport`):** recorte al viewport ensanchado por la razon de recorte (`G_MW_CLIP`; 2 en F3DEX2, 1 en los demas). Los rectangulos no se recortan.
 - Verificado: la ventana crece desde el centro; NSME 30, NGEE 60, NFXE 30, NKTE 30 y Kirby 64 (F3DEX2) 30 fps con imagen correcta; sintaxis arm64 de `rcp_hle.cpp` sin errores.
+
+## 2026-12-24 — (112) Cajas blancas (Wave Race 64, Duke Nukem 64, Quake 64) y Cruis'n Exotica
+
+- **NWRE, NDNE:** los rectangulos del RDP se dibujaban con SHADE = 1; en consola es 0. Un relleno translucido con G_CC_SHADE (invisible en consola) tapaba los rotulos.
+- **NQKE:** escribe el texto en una tarea que no pone combinador ni othermode, y el motor los reiniciaba en cada tarea. Ahora se conservan (registros del RDP). La copia de othermode del RSP si empieza de cero en cada tarea (`rspL` / `rspH`): `G_SETOTHERMODE_L/H` cambia un campo de ella, como en la consola.
+- **NXOE:** su F3DEX2 2.08 retocado (suma C6121CAA) usa `0xD5` = ejecutar N ordenes (`w0`) desde `w1` (fisica) y volver; ahi van las cargas de textura.
+- Verificado: NWRE, NDNE, NQKE y NXOE (carrera) correctos; NSME, NGEE, NFXE, NKTE, NQ8E, NREE, NSWE y NZLE sin cambios; sintaxis arm64 sin errores.
+- Visto igual antes y despues (pendiente): texto de la intro de Zelda emborronado en las capturas reducidas; Quake 64 en partida llena la pantalla con una pared (puede ser el autoplay pegado).

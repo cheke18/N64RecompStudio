@@ -1045,6 +1045,9 @@ static void pushRect(FrameBuild& f, const DrawState& st, float x0, float y0, flo
 static GlVertex screenVertex(float x, float y, float r, float g, float b, float u, float v) {
     return { x / (g_screenW * 0.5f) - 1.f, 1.f - y / (g_screenH * 0.5f), 0.f, 1.f, r, g, b, 1.f, u, v, u, v };
 }
+// Los rectangulos del RDP no llevan sombreado: en 1 y 2 ciclos SHADE vale 0 (color y alfa). Con 1, un rectangulo
+// translucido con G_CC_SHADE salia como un bloque blanco que tapaba los rotulos (Wave Race 64, Duke Nukem 64, Quake 64)
+static void noShade(GlVertex& q) { q.r = q.g = q.b = q.a = 0.f; }
 
 // ---- Imagenes fuera de pantalla ---------------------------------------------------------------
 // El juego compone imagenes con rectangulos en un framebuffer que no es la pantalla y luego las usa como textura (los
@@ -1212,6 +1215,7 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
             v1 = ((t0 + dtdy * across) * ts1 - t1.ult / 4.f + offT) / tex1H;
         }
         GlVertex q = screenVertex(x, y, 1.f, 1.f, 1.f, u, v);
+        noShade(q);
         q.u1 = u1; q.v1 = v1;
         return q;
     });
@@ -1547,7 +1551,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     else if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
     const uint32_t streamBytes = stream ? (uint32_t)g_stream.size() * 4u : 0u;
     // El estado del RDP sigue de una tarea a otra: el microcodigo no lo repite
-    struct { uint32_t cc0, cc1, l, h, color, depth; bool wide; Scissor scissor; } kept = { g_cc0, g_cc1, g_otherL, g_otherH, g_colorImg, g_depthImg, g_color32, g_scissor };
+    struct { uint32_t color, depth; bool wide; Scissor scissor; } kept = { g_colorImg, g_depthImg, g_color32, g_scissor };
     PerfScope perfSubmit(g_perfSubmitNs); if (!rdpList) ++g_perfTasks;
     if (!rdpList) g_taskFullSync = true;
     const Ucode ucode = rdpList || stream ? g_lastUcode : detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
@@ -1557,13 +1561,19 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     g_pdVtx = g_dkr == 3;
     if (g_pdVtx) g_dkr = 0;
     g_dkrMtxBase = g_dkrVtxBase = g_dkrNext = 0; g_dkrBillboard = false;
+    // F3DEX2 2.08 retocado de Cruis'n Exotica: G_SPECIAL_1 (0xD5) ejecuta N ordenes de otra direccion y vuelve, sin
+    // G_ENDDL. Ahi van todas sus cargas de textura: sin ella, todo salia con la misma textura
+    const bool countCalls = f2 && !rdpList && !stream && microcodeCrc(rdram, rcp_hle_read_dmem(0xFD0u)) == 0xC6121CAAu;
     // Fast3D preliminar de Wave Race 64 y Shadows of the Empire: G_VTX lleva (n << 9 | 16n - 1) y los indices van x5.
     // Se reconoce por esa longitud: en el Fast3D normal es multiplo de 16
     bool beta = false;
+    // La copia de los otros modos que guarda el RSP si empieza de cero en cada tarea (el microcodigo se vuelve a cargar):
+    // G_SETOTHERMODE_L/H cambia un campo de ella y la manda entera al RDP
+    uint32_t rspL = 0, rspH = OTHERH_DEFAULT;
     setIdentity(g_projMtx); setIdentity(g_mvStack[0]); g_mvTop = 0; updateMvp();
-    // Los colores primitivo y de entorno son registros del RDP: se conservan entre tareas (Quake II pone el de entorno a negro
-    // una sola vez al arrancar; devolverlo a blanco en cada tarea dejaba a sus enemigos como siluetas blancas)
-    g_cc0 = CC_SHADE0; g_cc1 = CC_SHADE1; g_otherL = 0; g_otherH = OTHERH_DEFAULT;
+    // El combinador, los otros modos y los colores primitivo y de entorno son registros del RDP: se conservan entre tareas
+    // (Quake II pone el de entorno a negro una sola vez al arrancar; devolverlo a blanco en cada tarea dejaba a sus enemigos
+    // como siluetas blancas. Quake 64 escribe texto en una tarea que no pone ni combinador ni modos: salia como cajas lisas)
     g_texTile = 0; g_texDirty = true; g_curTex = 0;
     ++g_parseFrame;
     trimTextureCache();
@@ -1573,7 +1583,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
     g_clipRatio = f2 ? 2.f : 1.f;  // la de fabrica: F3DEX2 trae 2, los anteriores 1
     if (stream) {
-        g_cc0 = kept.cc0; g_cc1 = kept.cc1; g_otherL = kept.l; g_otherH = kept.h; g_colorImg = kept.color; g_depthImg = kept.depth;
+        g_colorImg = kept.color; g_depthImg = kept.depth;
         g_color32 = kept.wide; g_scissor = kept.scissor;
     }
     auto command = [&](uint32_t at) { return stream ? (at / 4u < g_stream.size() ? g_stream[at / 4u] : 0u) : rdBE32(rdram, at); };
@@ -1625,6 +1635,14 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         } else if (f2) {
             if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } cleanEnd = true; break; }
             else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) { stkLimit[sp] = limit; limit = -1; stk[sp++]=pc; } pc=t; }
+            else if (op == 0xD5u && countCalls) {  // la direccion es fisica, sin segmentos
+                const uint32_t t = w1 & 0x00FFFFFFu, count = w0 & 0x00FFFFFFu;
+                if (t != 0 && count != 0 && count <= 0x1000u && t + count * 8u <= 0x00800000u && sp < 18) {
+                    // Dentro de otra lista por longitud no se apila: el microcodigo solo guarda una vuelta
+                    if (limit < 0) { stkLimit[sp] = limit; stk[sp++] = pc; }
+                    pc = t; limit = (int)count;
+                }
+            }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==6) { uint32_t s=(w0&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
             else if (op == 0xDAu) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)(w0&0xFFu), true);
             else if (op == 0xD8u) { g_mvTop = std::max(0, g_mvTop - (int)(w1/64u)); updateMvp(); }
@@ -1641,9 +1659,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xD9u) g_geomMode = (g_geomMode & (w0 & 0x00FFFFFFu)) | w1;
             else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }
             else if (op == 0xE2u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_L
-                if (sft >= 0 && len <= 32u) { uint32_t m = len == 32u ? 0xFFFFFFFFu : ((1u<<len)-1u) << sft; g_otherL = (g_otherL & ~m) | (w1 & m); } }
+                if (sft >= 0 && len <= 32u) { uint32_t m = len == 32u ? 0xFFFFFFFFu : ((1u<<len)-1u) << sft; g_otherL = rspL = (rspL & ~m) | (w1 & m); } }
             else if (op == 0xE3u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_H
-                if (sft >= 0 && len <= 32u) { uint32_t m = len == 32u ? 0xFFFFFFFFu : ((1u<<len)-1u) << sft; g_otherH = (g_otherH & ~m) | (w1 & m); g_texDirty = true; } }
+                if (sft >= 0 && len <= 32u) { uint32_t m = len == 32u ? 0xFFFFFFFFu : ((1u<<len)-1u) << sft; g_otherH = rspH = (rspH & ~m) | (w1 & m); g_texDirty = true; } }
             else if (op == 0xDCu && (w0&0xFFu)==10u) { int idx = (int)(((w0>>8)&0xFFu)*8u) / 24;  // G_MV_LIGHT: 0,1 = ejes de reflejo
                 if (idx >= 2) loadLight(rdram, resolveAddr(w1), idx - 2); else loadVector(rdram, resolveAddr(w1), g_lookat[idx]); }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==10u) setLightColor((w0&0xFFFFu), 24u, w1);  // G_MW_LIGHTCOL
@@ -1723,12 +1741,12 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xB6u) g_geomMode &= ~w1;   // G_CLEARGEOMETRYMODE
             else if (op == 0xBBu) { g_texOn = (w0&0xFFu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }  // G_TEXTURE
             else if (op == 0xB9u) { uint32_t sft = (w0>>8)&0xFFu, len = w0&0xFFu;  // G_SETOTHERMODE_L (render mode)
-                if (sft < 32u && len > 0u && !(len > 32u)) { uint32_t m = (len >= 32u ? 0xFFFFFFFFu : ((1u<<len)-1u)) << sft; g_otherL = (g_otherL & ~m) | (w1 & m); } }
+                if (sft < 32u && len > 0u && !(len > 32u)) { uint32_t m = (len >= 32u ? 0xFFFFFFFFu : ((1u<<len)-1u)) << sft; g_otherL = rspL = (rspL & ~m) | (w1 & m); } }
             else if (op == 0x03u) { uint32_t idx = (w0>>16)&0xFFu;  // G_MOVEMEM: G_MV_LOOKATY/X y G_MV_Ln
                 if (idx>=0x86u && !(idx>0x94u)) loadLight(rdram, resolveAddr(w1), (int)(idx-0x86u)/2);
                 else if (idx == 0x84u || idx == 0x82u) loadVector(rdram, resolveAddr(w1), g_lookat[idx == 0x84u ? 0 : 1]); }
             else if (op == 0xBAu) { uint32_t sft = (w0>>8)&0xFFu, len = w0&0xFFu;  // G_SETOTHERMODE_H
-                if (sft < 32u && len > 0u && !(len > 32u)) { uint32_t m = (len >= 32u ? 0xFFFFFFFFu : ((1u<<len)-1u)) << sft; g_otherH = (g_otherH & ~m) | (w1 & m); g_texDirty = true; } }
+                if (sft < 32u && len > 0u && !(len > 32u)) { uint32_t m = (len >= 32u ? 0xFFFFFFFFu : ((1u<<len)-1u)) << sft; g_otherH = rspH = (rspH & ~m) | (w1 & m); g_texDirty = true; } }
             else if (op == 0xBCu && (w0&0xFFu)==4u && ((w0>>8)&0xFFFFu)==4u) g_clipRatio = (float)std::max(1u, std::min(w1, 6u));  // G_MW_CLIP
             else if (op == 0xBCu && (w0&0xFFu)==10u) setLightColor((w0>>8)&0xFFFFu, 32u, w1);  // G_MW_LIGHTCOL
             else if (op == 0xBCu && (w0&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
@@ -1740,7 +1758,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xF8u) g_fogColor = w1;                    // G_SETFOGCOLOR
         else if (op == 0xFBu) g_envColor = w1;                    // G_SETENVCOLOR
         else if (op == 0xFCu) { g_cc0 = w0 & 0x00FFFFFFu; g_cc1 = w1; g_texDirty = true; }  // G_SETCOMBINE
-        else if (op == 0xEFu) { g_otherH = w0 & 0x00FFFFFFu; g_otherL = w1; g_texDirty = true; }  // G_RDPSETOTHERMODE
+        else if (op == 0xEFu) { g_otherH = rspH = w0 & 0x00FFFFFFu; g_otherL = rspL = w1; g_texDirty = true; }  // G_RDPSETOTHERMODE
         else if (op == 0xE4u || op == 0xE5u) {                    // G_TEXRECT / G_TEXRECTFLIP
             g_isRect = true;                                        // rastreador para rectangulos 2D con textura (textos/dialogos)
             // S,T y DsDx,DtDy llegan en los dos comandos siguientes (G_RDPHALF_*: su codigo cambia segun el microcodigo)
@@ -1795,7 +1813,12 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 if (nextImage != g_colorImg) { nextImage = g_colorImg; nextFrom = frame.verts.size(); nextTop = y0; nextBottom = y1; }
                 nextTop = std::min(nextTop, y0); nextBottom = std::max(nextBottom, y1); nextEnd = frame.verts.size() + 6u;
             }
-            pushRect(frame, st, x0, y0, x1, y1, [&](float x, float y) { return screenVertex(x, y, r, g, b, 0.f, 0.f); });
+            const bool combined = cycleType() < 2u;
+            pushRect(frame, st, x0, y0, x1, y1, [&](float x, float y) {
+                GlVertex q = screenVertex(x, y, r, g, b, 0.f, 0.f);
+                if (combined) noShade(q);
+                return q;
+            });
             if (cycleType() >= 2u) g_paintImage = painted;  // un relleno liso no cuenta como dibujo
         }
     }
