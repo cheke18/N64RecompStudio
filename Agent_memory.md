@@ -1232,3 +1232,12 @@ Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque 
 - **Pendiente (cosmetico):** rectangulos negros sobre parte del menu en NVGE y bloque de ruido tras "PRESS START" en NV8E.
 - **Barrido de comprobacion (tras (103)):** los 292 ROM compilan, arrancan y dan imagen. Las variaciones de fps repetidas a solas (NG5E, N9BE, NB4E, N8ME, NFDE) son de escena; NG5E igual con la version anterior.
 - Sigue pendiente: musica/efectos por muestras de Conker; DK64 en negro una vez (no repetido); silencios cortos al arrancar (NWAE unos 5 s, NTME, NBUE, NHGE, NFWE, NF2P).
+
+## 2026-12-24 — (105) Conker: la musica y los efectos ya suenan; aclaracion sobre los silencios
+
+- **Causa:** `n64_os_pi_start_dma` copiaba los datos y avisaba, pero no rellenaba el `OSIoMesg` (`retQueue`, `dramAddr`, `devAddr`, `size`). La cache de instrumentos de Conker (`80009CBC` / `8000A03C`) busca por `dramAddr` que carga termino: ninguna coincidia, los instrumentos quedaban pendientes y el secuenciador (`func_8001415c`) aplazaba las notas para siempre.
+- **Arreglo (generico):** se anotan esos cuatro campos como hace libultra. Conker llega a 27 voces, 30 fps, silencio 0.
+- Verificado: NFUE, NSME, NGEE, NFXE, NKTE, NDOE, NPDE, NBKE.
+- **Metodo que sirvio:** volcar `n_syn` en `func_80019498` (cabeza de reproductores y voces) y contar los pc ejecutados del secuenciador en el interprete.
+- **Silencios de NHGE/NFWE/NF2P/NBUE: no son un retroceso.** El 2-dic esos juegos no tenian ningun audio (NHGE, NFWE y NF2P ni arrancaban): "silencio 0" alli no media nada. Comprobar siempre `entrada`/`salida` antes de dar por bueno un silencio 0.
+- El recuadro blanco arriba a la izquierda en Conker ya salia con `97e9559`.

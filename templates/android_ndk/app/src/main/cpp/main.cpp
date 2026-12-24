@@ -1022,6 +1022,14 @@ extern "C" void n64_os_pi_start_dma(uint8_t* rdram, recomp_context* ctx) {
         }
     }
 
+    // libultra deja anotada la transferencia en el OSIoMesg antes de devolverlo como aviso: la cache de instrumentos de
+    // Conker busca por dramAddr a cual de sus cargas corresponde (sin ella la musica y los efectos no sonaban nunca)
+    if (mb >= 0x80000400u && mb + 0x14u <= 0x80800000u) {
+        n64_mem_write32(rdram, (uint64_t)(mb + 0x04u), (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x18u)));  // retQueue
+        n64_mem_write32(rdram, (uint64_t)(mb + 0x08u), (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10u)));  // dramAddr
+        n64_mem_write32(rdram, (uint64_t)(mb + 0x0Cu), devAddr);
+        n64_mem_write32(rdram, (uint64_t)(mb + 0x10u), nbytes);
+    }
     if (mq >= 0x80000400u && mq < 0x80800000u) {
         recomp_context tmp{};
         tmp.r4 = (int32_t)mq;
