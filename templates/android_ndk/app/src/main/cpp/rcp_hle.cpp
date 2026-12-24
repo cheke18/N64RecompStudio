@@ -37,7 +37,8 @@ struct DrawState {
     Scissor scissor;
     int32_t tex1;           // indice+1 de la textura TEXEL1 (0 = la misma que TEXEL0)
     uint32_t fogColor;
-    uint8_t fog;            // 0 = sin niebla, 1 = factor en el alfa del vertice, 2 = alfa del color de niebla
+    uint8_t fog;            // 0 = sin niebla, 1 = factor en el alfa del vertice, 2 = alfa del color de niebla,
+                            // 3 = sin niebla: el alfa del color de niebla es el factor de la mezcla con la memoria
     uint8_t primLod;        // PRIM_LOD_FRAC de G_SETPRIMCOLOR
     bool operator==(const DrawState&) const = default;
 };
@@ -942,6 +943,13 @@ static DrawState rdpState() {
     // Niebla del mezclador (primer ciclo): P = color de niebla, factor = alfa del vertice o de la propia niebla
     const uint32_t p = (g_otherL >> 30) & 3u, a = (g_otherL >> 26) & 3u;
     if (p == 3u && (a == 1u || a == 2u)) { st.fog = a == 2u ? 1 : 2; st.fogColor = g_fogColor; }
+    // Mezcla "entrada x alfa de niebla + memoria x (1 - eso)": manda el alfa del color de niebla, no el del combinador.
+    // Bomberman 64 funde la pantalla asi (rectangulo opaco encima); con el alfa del combinador quedaba negra, blanca o azul
+    if (st.blend == 1 && !st.fog) {
+        const uint32_t k = st.cycle == 1 ? 0u : 2u;
+        if (((g_otherL >> (28u + k)) & 3u) == 0u && ((g_otherL >> (24u + k)) & 3u) == 1u &&
+            ((g_otherL >> (20u + k)) & 3u) == 1u && ((g_otherL >> (16u + k)) & 3u) == 0u) { st.fog = 3; st.fogColor = g_fogColor; }
+    }
     const CombinerInputs first = combinerInputs(g_cc0, g_cc1, 0), second = combinerInputs(g_cc0, g_cc1, 1);
     if (first.c == 14u || first.ac == 6u || (cycles == 2 && (second.c == 14u || second.ac == 6u))) st.primLod = g_primLod;
     return st;
@@ -1989,7 +1997,7 @@ void main(){
   vec4 col = t;
   if(uCycle!=2){ col = combine(uCc, uAc); if(uCycle==1){ comb = col; vec4 first = t; t = t1; t1 = first; col = combine(uCc2, uAc2); } }  // 2o ciclo: texeles cambiados
   if(uAlphaTest==1 && col.a<0.5) discard;
-  if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a);
+  if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a); else if(uFog==3) col.a = uFogColor.a;
   fC = col;
 }
 )";

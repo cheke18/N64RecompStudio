@@ -1305,3 +1305,10 @@ Grupos por firma (pendientes):
 - Parche preventivo (dos fallos hallados leyendo el codigo, ninguno demostrado como causa): `guest_coro.cpp` dejaba entradas `$sp` viejas en `g_tasks` (posible doble `DeleteFiber`, `forgetTask`); `dualsense_hid.cpp` podia salir con una escritura OVERLAPPED pendiente sobre su pila (`finishWrite`). DualSense sin probar con mando.
 - Verificado: NSME 30, NGEE 60, NFXE 30, NKTE 30, NR6E 58 fps sin silencios.
 - Para cazarlo: `build/tmp/trabajo/ag_heap/dbg/guard_new.cpp` + `mkguard.sh` (instrumentacion reutilizable).
+
+## 2026-12-24 — (114) Bomberman 64 (NBME): pantalla negra tras el texto legal
+
+- **Causa:** sus fundidos mezclan `entrada x alfa de niebla + memoria x (1 - eso)` (`IN*A_FOG + MEM*1MA`); el motor usaba el alfa del combinador y un rectangulo opaco tapaba titulo, demo y escenas en negro, blanco o azul.
+- **Arreglo (`rcp_hle.cpp`, `fog == 3`):** en esa mezcla manda el alfa del color de niebla.
+- Verificado: NBME intro, titulo, escenarios, mision y mapa a 60 fps; NSME 30, NGEE 60, NFXE 30, NKTE 30 sin silencios; arm64 sin errores.
+- Sin comprobar: en el titulo de NBME el audio queda casi mudo unos 40 s (pico 10); no se sabe si la consola hace igual.
