@@ -207,3 +207,11 @@
   2. Giroscopio del DualSense PS5 (HID USB  x01 / Bluetooth  x31) configurable en el menú lateral.
   3. Opciones de calidad gráfica en cp_hle.cpp / menu_overlay.cpp: resolución interna (1x, 2x, 3x, 4x), suavizado de bordes (MSAA 2x/4x) y caché/precarga de shaders (shaders_<GameID>.bin).
   4. Continuar barrido alfabético G–Z en Windows (.exe) cuando se renueve Claude el sábado al mediodía.
+
+---
+
+## Compilacion desde una copia limpia de GitHub (24 Dic 2026)
+- `third_party/` se rehace con `python scripts/preparar_dependencias.py --compilar`: Dear ImGui `77fe458` (1.93.1 WIP) y N64Recomp `598ce20` (submodulos fijados por ese commit).
+- Los cambios locales de N64Recomp (analysis.cpp, main.cpp, recompilation.cpp) quedan en `scripts/parches/n64recomp.patch`, copiados tal cual de `E:` (solo lectura). `build/Release` lleva el parche; `build_dbg/Debug` va sin el, como el ejecutable local. Si se vuelve a tocar N64Recomp, regenerar el parche.
+- `.github/workflows/windows.yml` compila N64RecompStudio y N64RecompCli (MSVC, Release) en cada pull request y en cada push a main.
+- Sin cambios en `src/` ni en `templates/`; la regresion de los 4 juegos base no se ejecuto. GitHub no tiene `templates/windows/win_entry.cpp` (DualSense): parece estar solo en local.
