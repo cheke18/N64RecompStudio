@@ -1217,3 +1217,9 @@ Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque 
 - **Causa:** el video lo pinta la CPU en la RDRAM (32 bits). El camino de imagen de la CPU si se activaba, pero despues `rcp_hle_render_gl` repintaba encima el ultimo cuadro del RCP (un negro de fundido).
 - **Arreglo (`main.cpp`, renderFrame):** si el juego deja de enviar cuadros del RCP y cambia la imagen de un mismo framebuffer, manda la CPU (`s_cpuOwns`) y no se repinta el RCP. Una pantalla fija del RCP no cambia la RDRAM y sigue igual.
 - Verificado: Angel Studios, Umbrella y la intro completa; NSME, NGEE, NFXE, NKTE, NSWE, NZLE bien.
+
+## 2026-12-23 — (103) Pokemon Stadium: las imagenes de los menus salian como ruido
+
+- **Causa:** el juego compone esas imagenes con rectangulos (IA8 y RGBA16) en framebuffers fuera de pantalla (anchos 128, 172 y 538) y luego las usa como textura. El motor solo dibujaba en la ventana, asi que la textura leia restos.
+- **Arreglo (`rcp_hle.cpp`, `offscreenTexRect`):** en imagenes de 16 bits que no son de pantalla, los rectangulos con textura (y el relleno que los precede) se escriben tambien en la RDRAM, con su combinador y mezcla por alfa. El dibujo en GL no cambia. Marca en el registro: "RCP: imagen compuesta fuera de pantalla"; `probar_windows.py` la anota como `fuera_pantalla`.
+- Verificado: "Game Pak Check" y "Please Select" completos; NSME, NGEE, NFXE, NKTE, NZLE y NREE bien.
