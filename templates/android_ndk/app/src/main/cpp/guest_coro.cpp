@@ -54,6 +54,15 @@ thread_local Start t_start{};
 thread_local bool t_restoring = false;
 thread_local bool t_justRestored = false;  // el longjmp del juego se esta ejecutando para restaurar registros (ver n64_longjmp_tail)
 
+// Una fibra tiene una sola pila de host, asi que como mucho un contexto guardado vivo: las entradas con $sp anteriores sobran.
+// Dejarlas permitia borrar dos veces la misma fibra (monton corrupto) o saltar a una ya borrada. Con g_mutex tomado
+void forgetTask(void* fiber) {
+    for (auto it = g_tasks.begin(); it != g_tasks.end();) {
+        if (it->second == fiber) it = g_tasks.erase(it);
+        else ++it;
+    }
+}
+
 void* currentFiber() {
     if (!IsThreadAFiber()) ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
     return GetCurrentFiber();
@@ -191,13 +200,14 @@ extern "C" void n64_switch_leave(uint8_t* rdram, recomp_context* ctx, uint32_t t
     void* next = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
-        if (from) g_tasks[from] = here;
+        if (from) { forgetTask(here); g_tasks[from] = here; }
         const auto found = g_tasks.find(to);
         if (found != g_tasks.end()) {
             if (resumes) next = found->second;
             else {  // tarea nueva sobre la pila de otra que ya no existe
-                if (found->second != here) DeleteFiber(found->second);
-                g_tasks.erase(found);
+                void* const old = found->second;
+                forgetTask(old);
+                if (old != here) DeleteFiber(old);
             }
         }
     }

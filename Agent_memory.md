@@ -1298,3 +1298,10 @@ Grupos por firma (pendientes):
 - **NXOE:** su F3DEX2 2.08 retocado (suma C6121CAA) usa `0xD5` = ejecutar N ordenes (`w0`) desde `w1` (fisica) y volver; ahi van las cargas de textura.
 - Verificado: NWRE, NDNE, NQKE y NXOE (carrera) correctos; NSME, NGEE, NFXE, NKTE, NQ8E, NREE, NSWE y NZLE sin cambios; sintaxis arm64 sin errores.
 - Visto igual antes y despues (pendiente): texto de la intro de Zelda emborronado en las capturas reducidas; Quake 64 en partida llena la pantalla con una pared (puede ser el autoplay pegado).
+
+## 2026-12-24 — (113) Cierre intermitente por memoria corrupta (c0000374): NO resuelto, parche preventivo
+
+- Volcados de NM4E, NWQE y NKTE (a los 22-25 s de proceso). No se reprodujo con cada `new` en paginas protegidas y HeapValidate cada 20 ms (NKTE, NM4E, NWQE).
+- Parche preventivo (dos fallos hallados leyendo el codigo, ninguno demostrado como causa): `guest_coro.cpp` dejaba entradas `$sp` viejas en `g_tasks` (posible doble `DeleteFiber`, `forgetTask`); `dualsense_hid.cpp` podia salir con una escritura OVERLAPPED pendiente sobre su pila (`finishWrite`). DualSense sin probar con mando.
+- Verificado: NSME 30, NGEE 60, NFXE 30, NKTE 30, NR6E 58 fps sin silencios.
+- Para cazarlo: `build/tmp/trabajo/ag_heap/dbg/guard_new.cpp` + `mkguard.sh` (instrumentacion reutilizable).

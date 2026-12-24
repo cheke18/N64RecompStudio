@@ -47,6 +47,13 @@ int16_t read_le_i16(const uint8_t* p) {
     return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
 }
 
+// El OVERLAPPED y el paquete viven en la pila de quien escribe: si el mando tarda, se cancela y se espera a que termine. Salir
+// con la escritura pendiente dejaba que el sistema escribiera despues en esa pila
+BOOL finishWrite(HANDLE device, HANDLE done, OVERLAPPED& ov, DWORD& written) {
+    if (WaitForSingleObject(done, 5) != WAIT_OBJECT_0) CancelIoEx(device, &ov);
+    return GetOverlappedResult(device, &ov, &written, TRUE);
+}
+
 bool is_dualsense_pid(USHORT pid) {
     return pid == kDualSensePid || pid == kDualSenseEdgePid;
 }
@@ -274,8 +281,7 @@ bool DualSenseHid::setFeedback(uint8_t motor_left, uint8_t motor_right, uint8_t 
         pkt[0] = 0x02; pkt[1] = 0xFF; pkt[2] = 0xFF; pkt[3] = motor_right; pkt[4] = motor_left;
         pkt[44] = led_r; pkt[45] = led_g; pkt[46] = led_b;
         ok = WriteFile(impl_->handle, pkt.data(), static_cast<DWORD>(pkt.size()), &written, &ov);
-        if (!ok && GetLastError() == ERROR_IO_PENDING)
-            ok = (WaitForSingleObject(ev, 5) == WAIT_OBJECT_0) && GetOverlappedResult(impl_->handle, &ov, &written, FALSE);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = finishWrite(impl_->handle, ev, ov, written);
     } else {
         std::array<uint8_t, 547> pkt{}; const size_t outBytes = (impl_->output_len >= 78 && impl_->output_len <= 547) ? impl_->output_len : 78;
         pkt[0] = 0x31; pkt[1] = 0x02; pkt[2] = 0x03; pkt[3] = 0x04; pkt[4] = motor_right; pkt[5] = motor_left;
@@ -285,8 +291,7 @@ bool DualSenseHid::setFeedback(uint8_t motor_left, uint8_t motor_right, uint8_t 
         uint32_t crc = crc32_ieee(crc_buf.data(), crc_buf.size());
         pkt[74] = crc & 0xFFu; pkt[75] = (crc >> 8) & 0xFFu; pkt[76] = (crc >> 16) & 0xFFu; pkt[77] = (crc >> 24) & 0xFFu;
         ok = WriteFile(impl_->handle, pkt.data(), static_cast<DWORD>(outBytes), &written, &ov);
-        if (!ok && GetLastError() == ERROR_IO_PENDING)
-            ok = (WaitForSingleObject(ev, 5) == WAIT_OBJECT_0) && GetOverlappedResult(impl_->handle, &ov, &written, FALSE);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = finishWrite(impl_->handle, ev, ov, written);
     }
     if (ev) CloseHandle(ev);
     return ok != FALSE;
