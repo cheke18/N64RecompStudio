@@ -143,6 +143,7 @@ static std::atomic<uint32_t> g_drawCalls{ 0 };
 // Resident Evil 2 son varias tareas y acaba borrando un bufer que no se muestra; presentando cada una salia lisa
 struct MemoryFrame { uint32_t image = 0, pixels = 0, order = 0, tasks = 0; bool pending = false; std::vector<GlVertex> verts; std::vector<DrawBatch> batches; };
 static MemoryFrame g_memFrames[3];  // protegidos por g_parseMutex
+static std::atomic<uint32_t> g_shownOrigins[8];  // ultimas imagenes que ha mostrado el VI
 // Hay alguno sin presentar. El VI se escribe en cada retrazo: sin esto esperaria a la tarea que se esta dibujando
 static std::atomic<bool> g_memPending{ false };
 static bool g_memBackgrounds = false;  // el juego ha usado alguna vez un fondo en la RDRAM
@@ -1032,7 +1033,16 @@ static GlVertex screenVertex(float x, float y, float r, float g, float b, float 
 static bool g_color16 = false;
 static struct { uint32_t image, word; int x0, y0, x1, y1; bool pending; } g_offFill{};
 
+// Bufer de 320 en una pantalla de 640 que el VI nunca ha mostrado: Vigilante 8 compone ahi "PRESS START" y despues lo
+// copia. Tratado como pantalla, la copia leia basura y el titulo dibujado en la misma tarea no se presentaba nunca
+static bool sideBuffer() {
+    if (!g_color16 || g_colorWidth != 320u || g_screenWidth.load() != 640u || !g_colorImg
+        || g_colorImg == g_depthImg || g_colorImg == g_lastDepthImg) return false;
+    for (const auto& origin : g_shownOrigins) { const uint32_t at = origin.load(); if (at >= g_colorImg && at - g_colorImg < 0x1000u) return false; }
+    return true;
+}
 static bool offscreenImage() {
+    if (sideBuffer()) return true;
     const uint32_t screen = g_screenWidth.load();
     return g_color16 && g_colorImg && g_colorImg != g_depthImg && g_colorImg != g_lastDepthImg && g_colorWidth
         && g_colorWidth != screen && g_colorWidth * 2u != screen && g_colorWidth != 320u && g_colorWidth != 640u;
@@ -1712,7 +1722,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             // S,T y DsDx,DtDy llegan en los dos comandos siguientes (G_RDPHALF_*: su codigo cambia segun el microcodigo)
             auto isHalf = [](uint32_t c) { return c == 0xB4u || c == 0xB3u || c == 0xB2u || c == 0xE1u || c == 0xF1u; };
             if (pc + 16 <= 0x00800000u && isHalf(command(pc) >> 24) && isHalf(command(pc + 8) >> 24)) {
-                texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
+                if (!sideBuffer()) texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 if (offscreenImage()) offscreenTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 g_isRect = false;                                  // reset del rastreador despues de dibujar el rectangulo
                 pc += 16;
@@ -1751,6 +1761,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             g_stats.rects++;
             float x1=((w0>>12)&0xFFFu)/4.f, y1=(w0&0xFFFu)/4.f; const float x0=((w1>>12)&0xFFFu)/4.f, y0=(w1&0xFFFu)/4.f;
             if (cycleType() == 3u && offscreenImage()) g_offFill = { g_colorImg, g_fillWord, (int)x0, (int)y0, (int)x1, std::min((int)y1, 1023), true };
+            if (sideBuffer()) continue;
             DrawState st{}; float r = g_fillR, g = g_fillG, b = g_fillB;
             if (g_color32) { r = (g_fillWord >> 24) / 255.f; g = ((g_fillWord >> 16) & 0xFFu) / 255.f; b = ((g_fillWord >> 8) & 0xFFu) / 255.f; }  // Quake II: sin esto, el negro salia azul
             if (cycleType() >= 2u) { x1 += 1.f; y1 += 1.f; st.cc0 = CC_SHADE0; st.cc1 = CC_SHADE1; }  // relleno: borde incluido
@@ -1822,7 +1833,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
 // El VI empieza a leer de `origin`: si es el framebuffer con el cuadro pendiente, se entrega con el fondo debajo
 extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
     static std::atomic<uint32_t> s_origin{ 0 };
-    if (s_origin.exchange(origin) != origin) ++g_viSwaps;
+    if (s_origin.exchange(origin) != origin) {
+        ++g_viSwaps;
+        static std::atomic<uint32_t> s_at{ 0 };
+        g_shownOrigins[s_at++ % 8u] = origin;
+    }
     if (!g_memPending.load()) return;
     std::lock_guard<std::mutex> parseLock(g_parseMutex);
     MemoryFrame* shown = nullptr;

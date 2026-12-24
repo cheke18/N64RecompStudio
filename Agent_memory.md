@@ -1241,3 +1241,11 @@ Su comprobacion (`func_80010d58` = bucle fatal) exige que `AI_STATUS` no marque 
 - **Metodo que sirvio:** volcar `n_syn` en `func_80019498` (cabeza de reproductores y voces) y contar los pc ejecutados del secuenciador en el interprete.
 - **Silencios de NHGE/NFWE/NF2P/NBUE: no son un retroceso.** El 2-dic esos juegos no tenian ningun audio (NHGE, NFWE y NF2P ni arrancaban): "silencio 0" alli no media nada. Comprobar siempre `entrada`/`salida` antes de dar por bueno un silencio 0.
 - El recuadro blanco arriba a la izquierda en Conker ya salia con `97e9559`.
+
+## 2026-12-24 — (106) Vigilante 8 (NV8E/NVGE): la pantalla de titulo ya se ve y "PRESS START" sale limpio
+
+- **Causa:** el juego, con pantalla de 640, compone "PRESS START" en un bufer aparte de 320 (`0x332880`) y luego lo copia a franjas. `offscreenImage()` excluia todo bufer de 320, asi que se trataba como pantalla: la copia leia basura de la RDRAM (franja de ruido) y, como la ultima primitiva de la tarea caia en ese bufer, `g_drawImage` apuntaba a el y el titulo YUV dibujado en la misma tarea (1200 rectangulos, una sola vez) no se presentaba nunca.
+- **Arreglo:** `sideBuffer()` en `rcp_hle.cpp` = 16 bits, ancho 320, VI de 640 y el VI nunca lo ha mostrado (`g_shownOrigins`). Se compone solo en la RDRAM (sin dibujarlo en la pantalla).
+- Verificado (imagen): NSME, NGEE, NFXE, NKTE, NBOE, NDTE, NG5E, NGBE, NM8E, NP3E, NPOE, NQ8E, NV8E, NVGE, NWKX, NDOE, NFUE, NIJE, NAIE. Sintaxis arm64 correcta.
+- **Metodo que sirvio:** volcar la imagen YUV de origen y reconstruirla por macrobloques (estaba perfecta en memoria: el fallo era de presentacion), y anotar por tarea `g_drawImage`/`g_colorImg` junto con los cambios del VI.
+- Los triangulos azules y el recuadro gris arriba a la izquierda de NM8E son su transicion de entrada (`sideBuffer` no se activa alli).
