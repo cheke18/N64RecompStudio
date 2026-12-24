@@ -160,6 +160,41 @@ namespace
         }
     }
 
+    // La ROM se recorre entera buscando `jal`, y un dato con esa forma puede apuntar al medio de una funcion: cortada ahi
+    // no llegaba a su retorno, no se recompilaba y quedaba vacia (el dibujo 3D de Wayne Gretzky's 3D Hockey). Solo se unen
+    // los trozos si un salto cruza el corte y el conjunto es una funcion completa
+    template <typename Word> void joinSplitFunctions(std::set<uint32_t>& entries, Word word)
+    {
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+        {
+            const uint32_t start = *it;
+            auto next = std::next(it);
+            if (next == entries.end() || !isPrologue(word(start))) continue;
+            uint32_t end = 0;
+            for (uint32_t at = start; at < start + 0x8000u; at += 4u)
+            {
+                const uint32_t insn = word(at);
+                if (insn == kJrRaWord) { end = at + 8u; break; }
+                if (!isValidInstruction(insn) || (at > start && isPrologue(insn))) break;
+            }
+            if (!end || *next + 8u > end) continue;
+            bool crosses = false, leaves = false;
+            for (uint32_t at = start; at < end && !leaves; at += 4u)
+            {
+                const uint32_t insn = word(at), op = insn >> 26;
+                uint32_t target = 0;
+                if (op == 2u) target = jumpTarget(at, insn);
+                else if (op == 1u || (op >= 4u && op <= 7u) || (op >= 20u && op <= 23u) || (op == 17u && ((insn >> 21) & 31u) == 8u))
+                    target = at + 4u + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(insn & 0xFFFFu))) * 4u;
+                else continue;
+                leaves = target < start || target >= end;
+                for (auto cut = next; cut != entries.end() && *cut < end; ++cut) crosses = crosses || (at < *cut) != (target < *cut);
+            }
+            if (!crosses || leaves) continue;
+            while (next != entries.end() && *next < end) next = entries.erase(next);
+        }
+    }
+
     struct Cluster { size_t start = 0, firstPrologue = 0, textEnd = 0; };
 
     // Grupos de retornos separados solo por instrucciones validas
@@ -1591,6 +1626,7 @@ bool RomAnalyzer::scanFunctions(const uint8_t* data, size_t size)
     }
 
     dropLatePrologues(entries, calledTargets, [&](uint32_t a) { return a >= baseVram && a + 4 <= maxVram ? readInstr(0x1000 + static_cast<size_t>(a - baseVram)) : 0u; });
+    joinSplitFunctions(entries, [&](uint32_t a) { return a >= baseVram && a + 4 <= maxVram ? readInstr(0x1000 + static_cast<size_t>(a - baseVram)) : 0u; });
 
     std::vector<uint32_t> sorted(entries.begin(), entries.end());
     for (size_t i = 0; i < sorted.size(); ++i)

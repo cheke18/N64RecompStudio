@@ -1304,7 +1304,9 @@ namespace
         auto isHardware = [](uint32_t insn) {
             const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u, rd = (insn >> 11) & 31u, high = insn & 0xFFFFu;
             if (op == 16u || (op == 47u && rt != 13u)) return true;                       // COP0, cache (0x0D no cuenta)
-            if (op == 15u && ((high >= 0xA300u && high <= 0xA8FFu) || (high >= 0xBF00u && high <= 0xBFFFu))) return true;  // MMIO
+            // En 0xBF.. solo el PIF (0xBFC0) es un periferico: `lui 0xBF00` es la orden G_TRI1 que escribe el codigo de
+            // dibujo (la rutina 3D de Wayne Gretzky quedaba vacia)
+            if (op == 15u && ((high >= 0xA300u && high <= 0xA8FFu) || high == 0xBFC0u)) return true;  // MMIO
             if (op == 2u || op == 3u || op == 17u) return false;
             // En las cargas y guardados del FPU, rt es un registro de coma flotante: $f26 no es $k0
             if (op == 49u || op == 53u || op == 57u || op == 61u) return rs == 26u || rs == 27u;

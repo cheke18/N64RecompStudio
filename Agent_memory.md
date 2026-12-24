@@ -1312,3 +1312,11 @@ Grupos por firma (pendientes):
 - **Arreglo (`rcp_hle.cpp`, `fog == 3`):** en esa mezcla manda el alfa del color de niebla.
 - Verificado: NBME intro, titulo, escenarios, mision y mapa a 60 fps; NSME 30, NGEE 60, NFXE 30, NKTE 30 sin silencios; arm64 sin errores.
 - Sin comprobar: en el titulo de NBME el audio queda casi mudo unos 40 s (pico 10); no se sabe si la consola hace igual.
+
+## 2026-12-24 — (115) Wayne Gretzky's 3D Hockey (NW8E): la rutina 3D no se ejecutaba
+
+- **Causa 1 (`RomAnalyzer.cpp`):** datos de la ROM con forma de `jal` partian la funcion `800AEEA8`; cortada, no llegaba a su retorno y no se recompilaba. `joinSplitFunctions` une los trozos si un salto cruza el corte y el conjunto es una funcion completa.
+- **Causa 2 (`AndroidExporter.cpp`, `classifyStatic`):** `lui 0xBF00` (orden G_TRI1) se tomaba por acceso a hardware y la funcion quedaba vacia. En `0xBF..` solo cuenta el PIF (`0xBFC0`).
+- Verificado: titulo, demo, menus y partida en 3D a 60 fps; interpretadas 91 -> 45; NSME, NGEE, NFXE, NKTE y NZLE bien.
+- **El cambio 1 altera la lista de funciones de 277 de 292 ROM:** pendiente el barrido completo de compilacion y arranque. Hubo 1 cierre 0xC0000005 en partida de NW8E (DLL del sistema) no repetido en 5 intentos.
+- Visto en NZLE (ya antes): franja de ruido bajo el texto de la intro hacia los 30 s.
