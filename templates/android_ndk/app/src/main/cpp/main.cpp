@@ -585,13 +585,27 @@ static void completeRspTask(uint8_t* rdram, uint32_t type, bool emulated) {
         const uint32_t origin = g_viOrigin.load() & 0x00FFFFFFu;
         if (origin && std::find(std::begin(s_shown), std::end(s_shown), origin) == std::end(s_shown)) s_shown[s_shownNext++ & 3u] = origin;
         const bool shown = image && std::any_of(std::begin(s_shown), std::end(s_shown), [image](uint32_t o) { return o && o - image + 0x4000u < 0x8000u; });
-        if (gsched::active() && g_nativeEvents.load() && image != s_image && shown) {
+        // Un framebuffer recien estrenado (arranque, despues de una carga) aun no ha llegado al VI: hasta entonces volver al
+        // que ya se veia no contaba como otro cuadro y no habia freno. Donkey Kong 64 hacia hasta 23 cuadros en un retrazo,
+        // relanzaba su musica en cada uno, llenaba la cola de eventos del secuenciador y el audio acababa en un bucle
+        struct Drawn { uint32_t first, last; };
+        static std::map<uint32_t, Drawn> s_drawn;  // protegido por g_mqMutex
+        bool fresh = false;
+        if (gsched::active() && g_nativeEvents.load() && image && !shown && !emulated) {
+            std::lock_guard<std::mutex> lk(g_mqMutex);
+            const uint32_t tick = g_vblankTick;
+            Drawn& drawn = s_drawn.try_emplace(image, Drawn{ tick, tick }).first->second;
+            if (tick - drawn.last > 60u) drawn.first = tick;
+            drawn.last = tick;
+            fresh = tick - drawn.first < 30u;  // pasado ese plazo sin verse, es un dibujo fuera de pantalla
+        }
+        if (gsched::active() && g_nativeEvents.load() && image != s_image && (shown || fresh)) {
             std::lock_guard<std::mutex> lk(g_mqMutex);
             const int32_t early = s_frameTick == ~0u ? 0 : (int32_t)(s_frameTick + g_frameRetraces.load() - g_vblankTick);
             wait = early > 0 ? (uint32_t)early : 0u;
             s_frameTick = g_vblankTick + wait;
         }
-        if (shown) s_image = image;
+        if (shown || fresh) s_image = image;
         // Sin G_RDPFULLSYNC en la lista no hay interrupcion DP (Knife Edge: su planificador se detiene si llega una de mas)
         if (!emulated && !rcp_hle_task_full_sync()) {}
         else if (wait) { ++g_dpPending; g_dpCountdown = wait; }
@@ -1079,6 +1093,14 @@ static int enqueueMesgLocked(uint8_t* rdram, uint32_t mq, uint32_t msg, bool fro
     return 0;
 }
 
+// Aviso de un temporizador del juego que ha despertado a un hilo y este aun no ha atendido (su siguiente llamada a una
+// cola). En la consola lo atiende al momento, mucho antes del retrazo siguiente; aqui ese hilo puede quedarse sin CPU
+// (otro retiene el turno, PC ocupado) y el retrazo se le adelantaba. Protegido por g_mqMutex
+static struct { uint32_t mq = 0, thread = 0; } g_timerWake;
+static void timerWakeHandledLocked() {
+    if (g_timerWake.thread && g_timerWake.thread == gsched::currentKey()) g_timerWake = {};
+}
+
 static void sendMesg(uint8_t* rdram, recomp_context* ctx, bool front) {
     uint32_t mq = tlbRam((uint32_t)ctx->r4);
     uint32_t msg = (uint32_t)ctx->r5;
@@ -1087,6 +1109,7 @@ static void sendMesg(uint8_t* rdram, recomp_context* ctx, bool front) {
     const bool block = (int32_t)ctx->r6 == 1 && gsched::isGuest();
     {
         std::unique_lock<std::mutex> lk(g_mqMutex);
+        timerWakeHandledLocked();
         bool waited = false;
         for (;;) {
             if (!waited || gsched::holds()) {
@@ -1234,6 +1257,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
     std::unique_lock<std::mutex> lk(g_mqMutex);  // se libera antes de que se destruya waitScope
     struct WaitMark { bool on = false; ~WaitMark() { if (on) savestate::waitLeave(); } } waitMark;  // con el mutex aun tomado
     const uint32_t epoch = g_queueEpoch.count(mq) ? g_queueEpoch[mq] : 0u;
+    timerWakeHandledLocked();
     bool siPaced = false;
     for (;;) {
         if (flag == 1 && gsched::isGuest() && epoch != (g_queueEpoch.count(mq) ? g_queueEpoch[mq] : 0u)) gsched::orphan(lk);
@@ -1278,6 +1302,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)((first + 1) % msgCount));
             n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount - 1));
             if (flag == 1) { QueueHistory& h = g_queueHistory[mq]; h.tick = g_vblankTick; h.periodic = h.pulsed; }
+            if (mq == g_timerWake.mq && !g_timerWake.thread) g_timerWake.thread = gsched::currentKey();
             deliverDeferredLocked(rdram);  // acaba de quedar un hueco
             if (gsched::active()) { gsched::signal(); if (scheduled) gsched::checkpoint(lk); }
             else if (waitMark.on) yieldToHigherPriority(rdram, lk);
@@ -1360,18 +1385,26 @@ static uint64_t g_gameTimeNs = 0;
 static std::atomic<int> g_aiSlot{ -1 };  // bufer de audio en espera: 1 = lo hay, 0 = ya se dio el aviso, -1 = el juego no usa avisos
 static uint64_t cyclesToNs(uint64_t cycles) { return cycles > (1ull << 50) ? (1ull << 55) : cycles * 64u / 3u; }  // 46,875 MHz
 
+// Pone al dia el reloj del juego (con g_timerMutex tomado). Tambien antes de armar un temporizador: su plazo se contaba
+// desde la ultima vuelta del hilo, que sin temporizadores duerme sin limite, y el primero nacia ya vencido (hasta 20 ms
+// antes). En Donkey Kong 64 el aviso de audio de 6 ms llegaba al momento, el retrazo siguiente lo volvia a armar y el
+// segundo mensaje dejaba al hilo de audio esperando para siempre una tarea que nadie habia lanzado
+static std::chrono::steady_clock::time_point g_timerClock = std::chrono::steady_clock::now();
+static void advanceGameTimeLocked() {
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t elapsed = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now - g_timerClock).count();
+    g_timerClock = now;
+    if (!g_emuPaused.load()) g_gameTimeNs += std::min<uint64_t>(elapsed, 20000000ull);
+}
+
 static void timerThreadMain() {
-    auto last = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lk(g_timerMutex);
     for (;;) {
         if (g_timers.empty()) g_timerCv.wait(lk, [] { return !g_timers.empty(); });
         else g_timerCv.wait_for(lk, std::chrono::milliseconds(2));
-        if (g_background.load()) { lk.unlock(); waitWhileBackground(); lk.lock(); last = std::chrono::steady_clock::now(); }
-        const auto now = std::chrono::steady_clock::now();
-        const uint64_t elapsed = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count();
-        last = now;
+        if (g_background.load()) { lk.unlock(); waitWhileBackground(); lk.lock(); g_timerClock = std::chrono::steady_clock::now(); }
+        advanceGameTimeLocked();
         if (g_emuPaused.load()) continue;
-        g_gameTimeNs += std::min<uint64_t>(elapsed, 20000000ull);
         bool sent = false;
         for (size_t i = 0; i < g_timers.size();) {
             GuestTimer& t = g_timers[i];
@@ -1383,7 +1416,8 @@ static void timerThreadMain() {
             if (armed && t.event) { g_miIntr.fetch_or(0x20u); postOsEvent(g_rdram, (int)t.event); }  // dibujo terminado
             else if (armed) {
                 std::lock_guard<std::mutex> queues(g_mqMutex);
-                sent = postEventLocked(g_rdram, { t.mq, t.msg }) || sent;
+                const bool wakes = t.addr && gsched::active() && g_waitingQueues.count(t.mq);
+                if (postEventLocked(g_rdram, { t.mq, t.msg })) { sent = true; if (wakes) g_timerWake = { t.mq, 0 }; }
             }
             if (armed && t.interval) { t.due = std::max(t.due + t.interval, g_gameTimeNs); ++i; continue; }
             if (armed && t.addr) { n64_mem_write32(g_rdram, t.addr, 0); n64_mem_write32(g_rdram, t.addr + 4u, 0); }
@@ -1411,6 +1445,7 @@ extern "C" void n64_os_set_timer(uint8_t* rdram, recomp_context* ctx) {  // (OST
         n64_mem_write32(rdram, timer + 8u, (uint32_t)(interval >> 32)); n64_mem_write32(rdram, timer + 12u, (uint32_t)interval);
         n64_mem_write32(rdram, timer + 16u, (uint32_t)(countdown >> 32)); n64_mem_write32(rdram, timer + 20u, (uint32_t)countdown);
         n64_mem_write32(rdram, timer + 24u, mq); n64_mem_write32(rdram, timer + 28u, msg);
+        advanceGameTimeLocked();
         if (g_timers.size() < 64)
             g_timers.push_back({ timer, mq, msg, 0, g_gameTimeNs + cyclesToNs(countdown ? countdown : interval), cyclesToNs(interval) });
     }
@@ -1478,6 +1513,31 @@ static void scheduleDpInterrupt(uint8_t* rdram) {
     g_miIntr.fetch_or(0x20u); postOsEvent(rdram, OS_EVENT_DP);
 }
 
+// Un temporizador del juego ya vencido y sin entregar, o su aviso sin atender (como mucho 100 ms de espera)
+static bool timerPending() {
+    {
+        std::lock_guard<std::mutex> lk(g_timerMutex);
+        advanceGameTimeLocked();
+        for (const GuestTimer& t : g_timers)
+            if (t.addr && t.due <= g_gameTimeNs && (uint32_t)n64_mem_read32(g_rdram, t.addr) == t.addr) return true;
+    }
+    std::lock_guard<std::mutex> lk(g_mqMutex);
+    return g_timerWake.mq != 0;
+}
+
+// El gestor de video espera en su cola y aun no ha recogido el retrazo anterior. En la consola la interrupcion lo atiende
+// al momento; aqui, sin CPU, se le juntaban varios y el juego los procesaba seguidos. Con el mutex de las colas tomado
+static bool retraceUntakenLocked(uint8_t* rdram, const OsEvent& vi) {
+    if (!gsched::active() || !g_waitingQueues.count(vi.mq)) return false;
+    const int32_t valid = n64_mem_read32(rdram, (uint64_t)(vi.mq + 0x08u)), first = n64_mem_read32(rdram, (uint64_t)(vi.mq + 0x0Cu)),
+                  count = n64_mem_read32(rdram, (uint64_t)(vi.mq + 0x10u));
+    const uint32_t messages = tlbRam((uint32_t)n64_mem_read32(rdram, (uint64_t)(vi.mq + 0x14u)));
+    if (count <= 0 || valid > count || messages < 0x80000400u || messages >= 0x80800000u) return false;
+    for (int32_t i = 0; i < valid; ++i)
+        if ((uint32_t)n64_mem_read32(rdram, (uint64_t)(messages + (uint32_t)((first + i) % count) * 4u)) == vi.msg) return true;
+    return false;
+}
+
 // Reloj de VBlank independiente del dibujado: 60 Hz sobre un calendario fijo
 static void vblankThreadMain() {
     const std::chrono::nanoseconds period(16666667);
@@ -1492,6 +1552,11 @@ static void vblankThreadMain() {
         const auto now = std::chrono::steady_clock::now();
         if (next + period * 4 < now) next = now;  // tras una pausa larga no soltar una rafaga
         std::this_thread::sleep_until(next);
+        // El retrazo va detras de los avisos de temporizador que ya debian haber llegado (ver timerPending)
+        for (int ms = 0; timerPending(); ++ms) {
+            if (ms >= 100) { std::lock_guard<std::mutex> lk(g_mqMutex); g_timerWake = {}; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         bool tick = !g_emuPaused.load();
         if (!tick && g_stepVblanks.load() > 0) {
             std::lock_guard<std::mutex> lk(g_mqMutex);
@@ -1511,7 +1576,9 @@ static void vblankThreadMain() {
                 // Con el planificador, el VBlank llega como en la consola a la cola del gestor de video de libultra:
                 // el cambia de framebuffer (algunos juegos esperan a verlo) y avisa al juego. Sin gestor, o en
                 // los proyectos antiguos, el aviso va directo a la cola de osViSetEvent
-                if ((gsched::active() || n64_libultra_by_sig) && g_osEvents[OS_EVENT_VI].mq != 0) postEventLocked(g_rdram, g_osEvents[OS_EVENT_VI]);
+                if ((gsched::active() || n64_libultra_by_sig) && g_osEvents[OS_EVENT_VI].mq != 0) {
+                    if (!retraceUntakenLocked(g_rdram, g_osEvents[OS_EVENT_VI])) postEventLocked(g_rdram, g_osEvents[OS_EVENT_VI]);
+                }
                 else if (++s_retrace >= g_viRetrace) { s_retrace = 0; postEventLocked(g_rdram, g_viEvent); }
             }
             pulseOsEventQueues(g_rdram, true);  // avisa tambien a quien espera (colas sin remitente, p. ej. temporizadores)

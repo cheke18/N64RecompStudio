@@ -1320,3 +1320,11 @@ Grupos por firma (pendientes):
 - Verificado: titulo, demo, menus y partida en 3D a 60 fps; interpretadas 91 -> 45; NSME, NGEE, NFXE, NKTE y NZLE bien.
 - **El cambio 1 altera la lista de funciones de 277 de 292 ROM:** pendiente el barrido completo de compilacion y arranque. Hubo 1 cierre 0xC0000005 en partida de NW8E (DLL del sistema) no repetido en 5 intentos.
 - Visto en NZLE (ya antes): franja de ruido bajo el texto de la intro hacia los 30 s.
+
+## 2026-12-24 — (116) Donkey Kong 64: cuelgue tras el logo y audio que enmudece
+
+- **Cuelgue (`MMIO CALIENTE 0x0430000C`):** un framebuffer recien estrenado aun no habia llegado al VI, asi que no habia freno; 6-23 cuadros en ~17 ms relanzaban la musica, se llenaba la cola de 64 eventos del secuenciador y se perdia `AL_SEQP_API_EVT`.
+- **Silencio:** el reloj de `osSetTimer` iba atrasado (el primer temporizador nacia vencido) y los retrazos se adelantaban al aviso del temporizador; un segundo mensaje 5 dejaba el hilo de audio esperando una tarea no lanzada.
+- **Arreglo (`main.cpp`):** los framebuffers nuevos cuentan para el freno durante 30 retrazos; `advanceGameTimeLocked` antes de armar un temporizador; el retrazo espera (max. 100 ms) a los temporizadores vencidos; no se apilan retrazos sin recoger.
+- Verificado: NDOE 34/34 pasadas; NSME, NGEE, NFXE, NKTE, NFUE, NZLE, N9BE, NLGE sin cambios; arm64 sin errores.
+- **Aparte, ya antes del arreglo:** Dark Rift (NDKE) se para al cargar el primer combate (`lastFn=0x80040C40`, esperando al VI). Conker: el fondo del menu de pausa sale como ruido. NDOE tuvo un cierre 0xC0000005 sin el parche (no investigado).
