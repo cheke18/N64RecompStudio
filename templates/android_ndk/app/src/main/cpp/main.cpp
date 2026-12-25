@@ -380,6 +380,7 @@ static uint32_t g_vblankTick = 0;       // protegido por g_mqMutex
 static uint32_t g_siDmaTick = 0;        // retrazo del ultimo acceso directo al SI (protegido por g_mqMutex)
 static thread_local bool t_siUser = false;  // este hilo hace accesos al SI por si mismo
 static thread_local bool t_siPending = false;  // este hilo inicio un acceso al SI y aun no ha recogido su aviso
+static thread_local uint32_t t_siCount = 0;    // esperas del SI en el retrazo actual sin haberse quedado bloqueado
 // Una cola atendida por pulsos periodicos guarda, como en la consola, el evento que llego mientras nadie
 // esperaba: la siguiente espera lo recibe sin aguardar otro VBlank. Protegido por g_mqMutex.
 struct QueueHistory { uint32_t tick = 0; bool periodic = false, pulsed = false; uint64_t sentNs = 0; };  // sentNs: ultimo mensaje real
@@ -1293,7 +1294,9 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
         // Cada acceso al SI tarda en la consola (unos 0,3 ms) y mientras corren los hilos menos prioritarios. Aqui es
         // instantaneo: un hilo de mandos que sondea sin esperar a ningun retrazo (Nightmare Creatures, prioridad 15) no
         // soltaba nunca el turno y el hilo principal (prioridad 10) no llegaba a correr. Tras 24 esperas del SI en un
-        // mismo retrazo, cada una cede 1 ms
+        // mismo retrazo, cada una cede 1 ms. La cuenta vuelve a cero cuando el hilo se queda de verdad bloqueado (cola
+        // vacia): quien atiende pedidos de otro hilo (Triple Play 2000, vibracion) no deja sin turno a nadie, y
+        // frenarlo tenia el candado del SI tomado en cada retrazo, sin que el juego volviera a leer el mando
         // Varios hilos usan el SI con la misma cola de aviso, pero otro hilo registro despues la suya (Aidyn Chronicles: un
         // trabajo del hilo de pila 0x800E3A20 queda como destino del evento y el aviso nunca llegaba a la cola que esperan
         // el hilo de los mandos y el principal). Quien inicio un acceso al SI y espera en una cola que fue de SI recibe
@@ -1309,7 +1312,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             }
         }
         if (!siPaced && flag == 1 && t_siUser && gsched::isGuest() && mq == g_osEvents[OS_EVENT_SI].mq) {
-            static thread_local uint32_t t_siTick = ~0u, t_siCount = 0;
+            static thread_local uint32_t t_siTick = ~0u;
             if (t_siTick != g_vblankTick) { t_siTick = g_vblankTick; t_siCount = 0; }
             if (++t_siCount > 24u && gsched::holds()) { siPaced = true; gsched::sleep(lk, 1); continue; }
         }
@@ -1372,6 +1375,7 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
             if (s_logs < 8) { ++s_logs; LOGI("Espera del SI sin accesos en curso (cola 0x%08X): se entrega el aviso", mq); }
             if (postEventLocked(rdram, g_osEvents[OS_EVENT_SI])) continue;
         }
+        if (n64_mem_read32(rdram, (uint64_t)(mq + 0x08u)) <= 0) t_siCount = 0;  // bloqueo de verdad: ver las esperas del SI
         const bool firstWait = !waitMark.on;
         savestate::waitEnter(mq, msgOutPtr, paused); waitMark.on = true;
         if (firstWait) g_mqCv.notify_all();
