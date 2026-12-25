@@ -639,10 +639,13 @@ void pollControllers() {
 
 // Pruebas largas sin nadie delante (N64_AUTOPLAY=1): el propio runtime pulsa botones, sin depender del foco de la
 // ventana. Va por g_xrPad, que en Windows no usa ningun mando real. Primero Start / A para pasar menus y despues
-// juega: avanza, gira y pulsa A, B y Z; un Start suelto cada minuto por si quedo en un menu
+// juega: avanza, gira y pulsa A, B y Z; un Start suelto cada minuto por si quedo en un menu.
+// Ojo: en partida Start PAUSA (imagen quieta y sin sonido, parece un cuelgue). Para medir una partida seguida,
+// N64_AUTOPLAY=<segundos> deja de pulsar Start a partir de ese segundo
 static void autoplayTick() {
-    static const bool s_on = std::getenv("N64_AUTOPLAY") != nullptr;
-    if (!s_on) return;
+    static const char* s_env = std::getenv("N64_AUTOPLAY");
+    if (!s_env) return;
+    static const uint64_t s_startLimit = std::atoi(s_env) > 1 ? (uint64_t)std::atoi(s_env) * 1000ull : ~0ull;
     static const uint64_t s_start = perfNowNs();
     static uint16_t s_last = 0;
     const uint64_t ms = (perfNowNs() - s_start) / 1000000ull;
@@ -659,7 +662,10 @@ static void autoplayTick() {
         if (ms % 5000 < 150) buttons |= B;
         if (ms % 7000 < 300) buttons |= Z;
         if (ms % 60000 < 150) buttons = START;
+        // Muchos menus de pausa no responden hasta ver el stick en reposo (WCW Backstage Assault)
+        if (ms % 60000 < 6000) { x = 0; y = 0; }
     }
+    if (ms >= s_startLimit) buttons &= (uint16_t)~START;
     g_xrPad.latched.fetch_or((uint16_t)(buttons & ~s_last));
     s_last = buttons; g_xrPad.buttons = buttons; g_xrPad.stickX = (int8_t)x; g_xrPad.stickY = (int8_t)y;
 }

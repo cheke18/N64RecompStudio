@@ -1342,3 +1342,9 @@ Grupos por firma (pendientes):
 - **Arreglo (`rcp_hle.cpp`):** la suma entra en `kOwn` de `rcp_hle_needs_rsp` (RSP emulado, como Factor 5). Identifica el microcodigo, no el juego.
 - Verificado: NDKE combate a 60 fps; NSME, NGEE, NFXE, NKTE igual; arm64 sin errores.
 - Pendiente: traducir ese microcodigo (~300 ms de CPU por segundo en combate); franja de basura abajo en un escenario.
+
+## 2026-12-24 — (119) Pruebas automaticas: War Gods y WCW Backstage no se colgaban
+
+- El autoplay (`templates/windows/win_main.inc`) ponia la partida en pausa con Start: imagen quieta y sin sonido. Ademas dejaba el stick inclinado y algunos menus de pausa esperan el mando en reposo.
+- Ahora suelta el stick 6 s despues de cada Start, y `N64_AUTOPLAY=<segundos>` deja de pulsar Start desde ese segundo (`=1` como antes).
+- `win_main.inc` mezcla finales CRLF y LF: `git apply` lo reescribe entero; editarlo conservando cada linea.
