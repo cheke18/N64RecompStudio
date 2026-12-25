@@ -1335,3 +1335,10 @@ Grupos por firma (pendientes):
 - **Arreglo (`RomAnalyzer.cpp`):** formato `ZLIB` (cabecera valida y Adler-32 al final). Si el bloque lleva delante el microcodigo del RSP, la seccion empieza en el primer codigo de la CPU.
 - Solo 4 de 291 ROM tienen codigo en zlib (la cuarta, Castlevania LoD, genera los mismos simbolos). NREE 2261 -> 3894 funciones y 0,1 M/s; NGME ~2 M/s; N3HE ~0,3 M/s.
 - Verificado: NREE, NGME, N3HE, NGEE y NSME con imagen y sonido. NGME tiene silencios cortos (pendiente de medir a solas).
+
+## 2026-12-24 — (118) Dark Rift: se paraba al cargar el primer combate
+
+- **Causa:** el microcodigo grafico propio de Kronos (suma `2BDCFC8A`, sin nombre) se leia como Fast3D; una tarea acababa sin `G_RDPFULLSYNC`, no llegaba el aviso DP y el juego quedaba bloqueado.
+- **Arreglo (`rcp_hle.cpp`):** la suma entra en `kOwn` de `rcp_hle_needs_rsp` (RSP emulado, como Factor 5). Identifica el microcodigo, no el juego.
+- Verificado: NDKE combate a 60 fps; NSME, NGEE, NFXE, NKTE igual; arm64 sin errores.
+- Pendiente: traducir ese microcodigo (~300 ms de CPU por segundo en combate); franja de basura abajo en un escenario.

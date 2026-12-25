@@ -1461,7 +1461,11 @@ extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
 #endif
     static const uint32_t kOwn[] = { 0x23FEF05Fu, 0x6859BF8Eu, 0xDA51CCDBu,   // Factor 5: Battle for Naboo, Indiana Jones, Rogue Squadron
                                        0x553538CCu,                              // Boss Game: World Driver Championship
-                                       0xFD73A805u };                            // ZSortp: Michael Owen's WLS 2000
+                                       0xFD73A805u,                              // ZSortp: Michael Owen's WLS 2000
+                                       // Kronos (Dark Rift): sin nombre en sus datos, se leia como Fast3D y el lector seguia
+                                       // por la memoria hasta otra lista; al cargar el combate acababa en una sin
+                                       // G_RDPFULLSYNC, el aviso DP no llegaba y el juego se paraba
+                                       0x2BDCFC8Au };
     if (crc == 0xFD73A805u) g_keepSurface = true;
     for (uint32_t known : kOwn) if (known == crc) return 1;
     return 0;
