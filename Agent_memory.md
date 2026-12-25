@@ -1362,3 +1362,9 @@ Grupos por firma (pendientes):
 - **Arreglo:** `RomAnalyzer` descomprime RefPack; `AndroidExporter` sustituye tambien el cambio de tarea con cuerpo por `n64_task_switch`; `guest_coro.cpp` (rama no Windows) lo interpreta para no llamarse a si mismo.
 - Verificado: NWME 54 fps y NWVE 60 en combate; NGEE, NSME, NBME, CFZE, CLBE, N8IE, N7IE, N9HE, NSXE llegan a la partida. arm64 solo sintaxis.
 - NBA Live 2000 (NNLE) queda en negro tras la intro, igual que antes.
+
+## 2026-12-24 — (122) F-Zero X: coches como siluetas del color de la niebla
+
+- **Causa:** el microcodigo de los vehiculos (`F3DFLX.Rej`, solo en F-Zero X) usa `G_TEXTURE_GEN` para dar el alfa del vertice desde una tabla de 256 bytes cargada con `G_DMA_IO`; el motor dejaba alfa 255 y la mezcla con la niebla los pintaba enteros.
+- **Arreglo (`rcp_hle.cpp`):** `flxDma` / `flxVertexAlpha`, activo solo con ese microcodigo. No era una regresion del dia.
+- Verificado: CFZE con color y textura; NSME, NGEE, NFXE, NKTE y NTUE normales en capturas; arm64 sintaxis.

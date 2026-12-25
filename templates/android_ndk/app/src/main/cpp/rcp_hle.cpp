@@ -326,6 +326,27 @@ static uint32_t g_pdColorBase = 0;
 // campo `flag` del vertice y el color del vertice sigue siendo un color. Sus luces son puntuales y aun no se calculan
 static bool g_cbfd = false;
 static uint32_t g_cbfdNormals = 0;
+// F3DFLX (los vehiculos de F-Zero X): G_TEXTURE_GEN no genera coordenadas de textura, da el alfa del vertice. Sale de una
+// tabla de 256 bytes que el juego carga en la DMEM con G_DMA_IO (el brillo del reflejo), indexada por el producto de la
+// normal y el eje Y de reflejo. Con el alfa del vertice (255) la mezcla con la niebla los dejaba del color de la pista
+static bool g_flx = false;
+static uint8_t g_flxAlpha[256] = {};
+
+// G_DMA_IO: solo interesa la lectura de esa tabla, que el microcodigo consulta en la DMEM 0x8B0
+static void flxDma(const uint8_t* r, uint32_t w0, uint32_t a) {
+    if ((w0 & 0x00800000u) || ((w0 >> 13) & 0x3FFu) * 8u != 0x8B0u || (w0 & 0xFFFu) + 1u < 256u || a == 0 || a + 256u > 0x00800000u) return;
+    for (uint32_t i = 0; i < 256u; ++i) g_flxAlpha[i] = rdByte(r, a + i);
+}
+
+// Como el microcodigo: el eje pasa a coordenadas del modelo, unitario, y la normal entra sin normalizar (-128..127)
+static float flxVertexAlpha(float nx, float ny, float nz) {
+    const float* m = g_mvStack[g_mvTop];
+    const RspLight& l = g_lookat[1];
+    const float x = m[0]*l.x + m[1]*l.y + m[2]*l.z, y = m[4]*l.x + m[5]*l.y + m[6]*l.z, z = m[8]*l.x + m[9]*l.y + m[10]*l.z;
+    const float len = std::sqrt(x*x + y*y + z*z);
+    const float d = len > 0.0001f ? (nx*x + ny*y + nz*z) / len : 0.f;
+    return g_flxAlpha[128 + (int)std::floor(std::max(-128.f, std::min(127.f, d)))] / 255.f;
+}
 
 static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n) {
     const uint32_t stride = g_pdVtx ? 12u : 16u;
@@ -341,13 +362,16 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
         // vp+8 / vp+10: s,t en S10.5, escalados por G_TEXTURE
         float tu = (float)rdBE16S(r, vp+8) * g_texScaleS / 32.f, tv = (float)rdBE16S(r, vp+10) * g_texScaleT / 32.f;
         float cr = rdByte(r,col)/255.f, cg = rdByte(r,col+1)/255.f, cb = rdByte(r,col+2)/255.f;
+        float reflected = -1.f;  // alfa que sustituye al del vertice (F3DFLX)
         if (g_geomMode & GEO_LIGHTING) {  // bytes 12..14 son la normal, no el color
             float tx, ty, tz;
             const uint32_t normal = g_cbfd ? ((g_cbfdNormals + (v0 + i) * 2u) & 0x007FFFFFu) : col;
             transformNormal((float)(int8_t)rdByte(r,normal), (float)(int8_t)rdByte(r,normal+1), (float)(int8_t)rdByte(r, g_cbfd ? vp+7u : col+2u), tx, ty, tz);
             if (!g_cbfd) shadeVertex(tx, ty, tz, cr, cg, cb);
             g_stats.litVtx++;
-            if (g_geomMode & GEO_TEXTURE_GEN) {  // coordenadas de reflejo a partir de la normal (brillos, metal)
+            if (g_flx && (g_geomMode & GEO_TEXTURE_GEN))
+                reflected = flxVertexAlpha((float)(int8_t)rdByte(r,normal), (float)(int8_t)rdByte(r,normal+1), (float)(int8_t)rdByte(r,col+2u));
+            else if (g_geomMode & GEO_TEXTURE_GEN) {  // coordenadas de reflejo a partir de la normal (brillos, metal)
                 float uv[2];
                 for (int k = 0; k < 2; ++k) {
                     const float d = std::max(-1.f, std::min(1.f, lightDot(g_lookat[k], tx, ty, tz)));
@@ -357,7 +381,7 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
             }
         }
         g_stats.vtx++;
-        float ca = rdByte(r,col+3)/255.f;
+        float ca = reflected >= 0.f ? reflected : rdByte(r,col+3)/255.f;
         if (g_geomMode & GEO_FOG) {  // el RSP sustituye el alfa por el factor de niebla segun la profundidad
             const float depth = cw > 0.0001f ? std::max(-1.f, std::min(1.f, cz / cw)) : -1.f;
             ca = std::max(0.f, std::min(255.f, depth * g_fogMul + g_fogOffset)) / 255.f;
@@ -1474,7 +1498,7 @@ extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
 // La seccion de datos del microcodigo lleva su nombre: "RSP SW Version: 2.0..." (Fast3D),
 // "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2)
 static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
-    g_s2dex = g_lineUcode = g_cbfd = false;
+    g_s2dex = g_lineUcode = g_cbfd = g_flx = false;
     if (data == 0) return UCODE_FAST3D;
     size = std::min(size ? size : 0x800u, 0x1000u);
     if (data + size > 0x00800000u) return UCODE_FAST3D;
@@ -1490,6 +1514,7 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     static bool s_conker = false;
     s_conker = s_conker || name.find("F3DEXBG") != std::string::npos;
     g_cbfd = s_conker && name.find("F3DEX") != std::string::npos;
+    g_flx = name.find("F3DFLX") != std::string::npos;
     g_lineUcode = name.find("L3DEX") != std::string::npos;  // en el de lineas, 0xB5 dibuja lineas y no cuadrilateros
     const bool v2 = name.find("fifo 2") != std::string::npos || name.find("xbus 2") != std::string::npos ||
                     name.find("F3DEX2") != std::string::npos || name.find("F3DZEX") != std::string::npos;
@@ -1656,6 +1681,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 }
             }
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==6) { uint32_t s=(w0&0xFFFFu)/4u; if (!(s>=16)) g_segments[s]=w1&0x00FFFFFFu; }
+            else if (op == 0xD6u && g_flx) flxDma(rdram, w0, resolveAddr(w1));  // G_DMA_IO
             else if (op == 0xDAu) applyMatrixCmd(rdram, resolveAddr(w1), (uint8_t)(w0&0xFFu), true);
             else if (op == 0xD8u) { g_mvTop = std::max(0, g_mvTop - (int)(w1/64u)); updateMvp(); }
             else if (op == 0x01u) { uint32_t n=(w0>>12)&0xFFu; loadVertices(rdram, resolveAddr(w1), ((w0&0xFFu)/2u)-n, n); }
