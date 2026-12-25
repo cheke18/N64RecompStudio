@@ -1440,3 +1440,9 @@ Grupos por firma (pendientes):
 - A solas, bien y a su ritmo: California Speed 30, A Bug's Life 60, Cruis'n Exotica 30, World Cup 98 60, Ocarina of Time 20, Sim City 2000 15, Duke Nukem 64 14.4 (estable y sin cortes; falta confirmar el ritmo de consola).
 - Mal: Mace 3 fps, Knife Edge 4 fps (75 M/s de interprete), NBA Courtside acaba en 0 fps.
 - Interprete leve a velocidad completa: World Cup 98 ~4.5 M/s, California Speed ~3.5 M/s.
+
+## 2026-12-25 — (134) Mace - The Dark Age: 3 fps y sin sonido
+
+- **Causa:** su temporizador periodico de 1 ms siempre estaba vencido y la espera de (116, DK64) retenia cada retrazo los 100 ms del tope.
+- **Arreglo (`main.cpp`, `fastPeriodic`):** los periodicos de menos de 16 ms no retienen el retrazo.
+- Verificado: NMEE 30 fps con audio; NSME, NGEE, NFXE, NKTE y NDOE bien; arm64 sintaxis. Era una regresion de (116).

@@ -1420,6 +1420,9 @@ static std::mutex g_timerMutex;
 static std::condition_variable g_timerCv;
 static std::vector<GuestTimer> g_timers;
 static uint64_t g_gameTimeNs = 0;
+// Un temporizador periodico de menos de un cuadro (Mace: 1 ms) vence varias veces entre retrazos y no guarda orden con
+// ellos: no los retiene. Como siempre habia uno vencido, cada retrazo se retrasaba los 100 ms (3 fps y audio cortado)
+static bool fastPeriodic(const GuestTimer& t) { return t.interval && t.interval < 16000000ull; }
 static std::atomic<int> g_aiSlot{ -1 };  // bufer de audio en espera: 1 = lo hay, 0 = ya se dio el aviso, -1 = el juego no usa avisos
 static uint64_t cyclesToNs(uint64_t cycles) { return cycles > (1ull << 50) ? (1ull << 55) : cycles * 64u / 3u; }  // 46,875 MHz
 
@@ -1454,7 +1457,7 @@ static void timerThreadMain() {
             if (armed && t.event) { g_miIntr.fetch_or(0x20u); postOsEvent(g_rdram, (int)t.event); }  // dibujo terminado
             else if (armed) {
                 std::lock_guard<std::mutex> queues(g_mqMutex);
-                const bool wakes = t.addr && gsched::active() && g_waitingQueues.count(t.mq);
+                const bool wakes = t.addr && !fastPeriodic(t) && gsched::active() && g_waitingQueues.count(t.mq);
                 if (postEventLocked(g_rdram, { t.mq, t.msg })) { sent = true; if (wakes) g_timerWake = { t.mq, 0 }; }
             }
             if (armed && t.interval) { t.due = std::max(t.due + t.interval, g_gameTimeNs); ++i; continue; }
@@ -1557,7 +1560,7 @@ static bool timerPending() {
         std::lock_guard<std::mutex> lk(g_timerMutex);
         advanceGameTimeLocked();
         for (const GuestTimer& t : g_timers)
-            if (t.addr && t.due <= g_gameTimeNs && (uint32_t)n64_mem_read32(g_rdram, t.addr) == t.addr) return true;
+            if (t.addr && !fastPeriodic(t) && t.due <= g_gameTimeNs && (uint32_t)n64_mem_read32(g_rdram, t.addr) == t.addr) return true;
     }
     std::lock_guard<std::mutex> lk(g_mqMutex);
     return g_timerWake.mq != 0;
