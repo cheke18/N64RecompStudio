@@ -1388,3 +1388,9 @@ Grupos por firma (pendientes):
 - **Sin jugadores ni red (`AndroidExporter.cpp`):** la comprobacion de entrada de los overlays miraba 8 palabras y aceptaba otra variante del modulo; ahora mira todas las muestras (hasta 64) y el codigo distinto va al interprete.
 - Verificado: partido de NM8E jugable y visible; NSME, NGEE, NFXE, NKTE bien; arm64 sintaxis.
 - Pendiente en NM8E: tramos a 6-11 fps con cortes de audio (el muestreo apunta a `riceCrc32Raw`) y destellos junto a jugadores y pelota.
+
+## 2026-12-25 — (126) NBA Live 2000: negro tras la intro
+
+- **Causa:** un `ddiv` con divisor 0 cerraba el hilo principal del juego en el PC (C0000094); en la consola la CPU sigue. Los `div` de 32 bits ya estaban protegidos, los de 64 no.
+- **Arreglo (`recomp.h`, `DDIV` / `DDIVU`):** con divisor 0 dan lo mismo que la consola (LO = -1 o 1, HI = dividendo).
+- Verificado: NNLE llega a la partida con audio a 60 fps; N9BE, NSME, NGEE, NFXE, NKTE normales; arm64 sintaxis. No era una regresion del dia.

@@ -71,13 +71,17 @@ static inline void DMULTU(uint64_t a, uint64_t b, uint64_t* lo64, uint64_t* hi64
 #error "128-bit integer type not found"
 #endif
 
+// Dividir entre 0 no detiene la CPU de la consola (LO = -1 o 1, HI = dividendo); en el PC cerraba el hilo del juego
+// (NBA Live 2000). Los `div` / `divu` de 32 bits ya los protege el exportador
 static inline void DDIV(int64_t a, int64_t b, int64_t* quot, int64_t* rem) {
+    if (b == 0) { *quot = a < 0 ? 1 : -1; *rem = a; return; }
     int overflow = ((uint64_t)a == 0x8000000000000000ull) && (b == -1ll);
     *quot = overflow ? a : (a / b);
     *rem = overflow ? 0 : (a % b);
 }
 
 static inline void DDIVU(uint64_t a, uint64_t b, uint64_t* quot, uint64_t* rem) {
+    if (b == 0) { *quot = ~0ull; *rem = a; return; }
     *quot = a / b;
     *rem = a % b;
 }
