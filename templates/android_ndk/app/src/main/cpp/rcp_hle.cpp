@@ -994,12 +994,20 @@ static bool combinerUsesTexel1(uint32_t c0, uint32_t c1, int cycles) {
 
 static float shiftScale(int s) { return s == 0 ? 1.f : (s <= 10 ? 1.f / (float)(1 << s) : (float)(1 << (16 - s))); }
 
+static bool shownImage(uint32_t image) {  // una direccion desde la que el VI ha leido hace poco
+    for (const auto& origin : g_shownOrigins) { const uint32_t at = origin.load(); if (at >= image && at - image < 0x1000u) return true; }
+    return false;
+}
+
+// El juego guarda lo que hay en pantalla en la RDRAM y luego lo repone o lo tine (Vigilante 8 2nd Offense en sus menus). La
+// GPU no lo deja alli, asi que desde la primera vez los rectangulos de las pantallas sin triangulos se escriben ademas en la RDRAM
+static bool g_mirrorScreen = false, g_screenTris = false, g_lastScreenTris = false;
+
 // Imagen diminuta que el VI nunca muestra (una textura que el juego prepara: Conker usa 64x64): aqui solo hay una
 // superficie y lo dibujado alli salia como un recuadro en la esquina de la pantalla
 static bool scratchImage() {
     if (!g_colorImg || !g_colorWidth || g_colorWidth > 128u || g_colorWidth >= g_screenWidth.load()) return false;
-    for (const auto& origin : g_shownOrigins) { const uint32_t at = origin.load(); if (at >= g_colorImg && at - g_colorImg < 0x1000u) return false; }
-    return true;
+    return !shownImage(g_colorImg);
 }
 
 static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n, const Scissor& scissor) {
@@ -1030,6 +1038,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     // Mortal Kombat 4 (Midway) deja G_CULL_BOTH puesto al dibujar todo su 2D (menus, retratos, fondos): en su consola
     // esos triangulos se ven, asi que con las dos caras marcadas no se descarta nada (antes solo salia el texto)
     if (cull == 3) cull = 0;
+    if (!scratchImage()) g_screenTris = true;
     const bool geoZ = (g_geomMode & GEO_ZBUFFER) != 0;
     DrawState st = rdpState();
     st.cull = cull;
@@ -1095,8 +1104,7 @@ static struct { uint32_t image, word; int x0, y0, x1, y1; bool pending; } g_offF
 static bool sideBuffer() {
     if (!g_color16 || g_colorWidth != 320u || g_screenWidth.load() != 640u || !g_colorImg
         || g_colorImg == g_depthImg || g_colorImg == g_lastDepthImg) return false;
-    for (const auto& origin : g_shownOrigins) { const uint32_t at = origin.load(); if (at >= g_colorImg && at - g_colorImg < 0x1000u) return false; }
-    return true;
+    return !shownImage(g_colorImg);
 }
 static bool offscreenImage() {
     if (sideBuffer()) return true;
@@ -1105,9 +1113,68 @@ static bool offscreenImage() {
         && g_colorWidth != screen && g_colorWidth * 2u != screen && g_colorWidth != 320u && g_colorWidth != 640u;
 }
 
+// Copia de una region de un framebuffer visible a una imagen que nunca se muestra: es para releerla, no para verla
+static bool screenReadback() {
+    if (!g_color16 || !g_colorImg || g_colorImg == g_depthImg || g_colorImg == g_lastDepthImg || shownImage(g_colorImg)) return false;
+    return g_timgSiz == 2u && (g_timgWidth == g_screenWidth.load() || g_timgWidth == 320u || g_timgWidth == 640u) && g_timgAddr && shownImage(g_timgAddr);
+}
+static bool mirrorScreen() {
+    return g_mirrorScreen && !g_screenTris && g_color16 && g_colorImg && g_colorImg != g_depthImg && g_colorImg != g_lastDepthImg;
+}
+
 static void writePixel16(uint8_t* ram, uint32_t x, uint32_t y, uint16_t value) {
     const uint64_t at = g_colorImg + ((uint64_t)y * g_colorWidth + x) * 2u;
     if (at + 2u <= 0x00800000u) *reinterpret_cast<uint16_t*>(ram + ((uint32_t)at ^ 2u)) = value;
+}
+
+// Un pixel del RDP escrito en la RDRAM: los dos ciclos del combinador, las pruebas de alfa y la mezcla
+static void writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[4]) {
+    const uint32_t cyc = cycleType();
+    const float prim[4] = { (g_primColor >> 24) / 255.f, ((g_primColor >> 16) & 255u) / 255.f, ((g_primColor >> 8) & 255u) / 255.f, (g_primColor & 255u) / 255.f };
+    const float env[4] = { (g_envColor >> 24) / 255.f, ((g_envColor >> 16) & 255u) / 255.f, ((g_envColor >> 8) & 255u) / 255.f, (g_envColor & 255u) / 255.f };
+    const float lod = g_primLod / 255.f;
+    // Los dos ciclos del combinador: (A - B) * C + D de color y de alfa
+    const uint32_t cc[2][4] = { { (g_cc0 >> 20) & 15u, (g_cc1 >> 28) & 15u, (g_cc0 >> 15) & 31u, (g_cc1 >> 15) & 7u },
+                                { (g_cc0 >> 5) & 15u, (g_cc1 >> 24) & 15u, g_cc0 & 31u, (g_cc1 >> 6) & 7u } };
+    const uint32_t ac[2][4] = { { (g_cc0 >> 12) & 7u, (g_cc1 >> 12) & 7u, (g_cc0 >> 9) & 7u, (g_cc1 >> 9) & 7u },
+                                { (g_cc1 >> 21) & 7u, (g_cc1 >> 3) & 7u, (g_cc1 >> 18) & 7u, g_cc1 & 7u } };
+    float out[4] = { tex[0], tex[1], tex[2], tex[3] };
+    if (cyc != 2u) {
+        float comb[4] = { 0.f, 0.f, 0.f, 0.f };
+        for (uint32_t pass = 0; pass <= (cyc == 1u ? 1u : 0u); ++pass) {
+            auto color = [&](uint32_t i, int ch) {
+                switch (i) { case 0: return comb[ch]; case 1: case 2: return tex[ch]; case 3: return prim[ch]; case 4: return 1.f; case 5: return env[ch]; default: return 0.f; }
+            };
+            auto alpha = [&](uint32_t i) {
+                switch (i) { case 0: return comb[3]; case 1: case 2: return tex[3]; case 3: return prim[3]; case 4: return 1.f; case 5: return env[3]; case 6: return 1.f; default: return 0.f; }
+            };
+            auto factor = [&](uint32_t i, int ch) {
+                if (i < 6u) return color(i, ch);
+                switch (i) { case 7: return comb[3]; case 8: case 9: return tex[3]; case 10: return prim[3]; case 11: return 1.f; case 12: return env[3]; case 14: return lod; default: return 0.f; }
+            };
+            float next[4];
+            for (int ch = 0; ch < 3; ++ch) {
+                const float a = cc[pass][0] == 6u ? 1.f : color(cc[pass][0], ch), b = cc[pass][1] == 6u ? 0.f : color(cc[pass][1], ch);
+                const float d = cc[pass][3] == 6u ? 1.f : color(cc[pass][3], ch);
+                next[ch] = std::min(1.f, std::max(0.f, (a - b) * factor(cc[pass][2], ch) + d));
+            }
+            const float m = ac[pass][2] == 0u ? 0.f : (ac[pass][2] == 6u ? lod : alpha(ac[pass][2]));
+            next[3] = std::min(1.f, std::max(0.f, (alpha(ac[pass][0]) - alpha(ac[pass][1])) * m + alpha(ac[pass][3])));
+            std::copy(next, next + 4, comb);
+        }
+        std::copy(comb, comb + 4, out);
+        if ((g_otherL & 0x1000u) && out[3] < 0.5f) return;                          // CVG_X_ALPHA
+        if ((g_otherL & 3u) == 1u && out[3] * 255.f < (float)(g_blendColor & 255u)) return;
+        if (g_otherL & 0x4000u) {                                                      // FORCE_BL: mezcla por alfa
+            const uint64_t at = g_colorImg + ((uint64_t)y * g_colorWidth + x) * 2u;
+            if (at + 2u > 0x00800000u) return;
+            const uint32_t old = from5551(*reinterpret_cast<const uint16_t*>(ram + ((uint32_t)at ^ 2u)));
+            for (int ch = 0; ch < 3; ++ch) out[ch] = out[ch] * out[3] + ((old >> (8 * ch)) & 255u) / 255.f * (1.f - out[3]);
+        }
+        out[3] = 1.f;
+    } else if ((g_otherL & 3u) == 1u && out[3] < 0.5f) return;
+    writePixel16(ram, (uint32_t)x, (uint32_t)y, (uint16_t)(((uint32_t)(out[0] * 31.f + 0.5f) << 11) | ((uint32_t)(out[1] * 31.f + 0.5f) << 6)
+                                                       | ((uint32_t)(out[2] * 31.f + 0.5f) << 1) | (out[3] >= 0.5f ? 1u : 0u)));
 }
 
 static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_t st0, uint32_t step, bool flip) {
@@ -1147,14 +1214,6 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
         if (mode == 1) { const int m = ((c % (2 * n)) + 2 * n) % (2 * n); return m < n ? m : 2 * n - 1 - m; }
         return ((c % n) + n) % n;
     };
-    const float prim[4] = { (g_primColor >> 24) / 255.f, ((g_primColor >> 16) & 255u) / 255.f, ((g_primColor >> 8) & 255u) / 255.f, (g_primColor & 255u) / 255.f };
-    const float env[4] = { (g_envColor >> 24) / 255.f, ((g_envColor >> 16) & 255u) / 255.f, ((g_envColor >> 8) & 255u) / 255.f, (g_envColor & 255u) / 255.f };
-    const float lod = g_primLod / 255.f;
-    // Los dos ciclos del combinador: (A - B) * C + D de color y de alfa
-    const uint32_t cc[2][4] = { { (g_cc0 >> 20) & 15u, (g_cc1 >> 28) & 15u, (g_cc0 >> 15) & 31u, (g_cc1 >> 15) & 7u },
-                                { (g_cc0 >> 5) & 15u, (g_cc1 >> 24) & 15u, g_cc0 & 31u, (g_cc1 >> 6) & 7u } };
-    const uint32_t ac[2][4] = { { (g_cc0 >> 12) & 7u, (g_cc1 >> 12) & 7u, (g_cc0 >> 9) & 7u, (g_cc1 >> 9) & 7u },
-                                { (g_cc1 >> 21) & 7u, (g_cc1 >> 3) & 7u, (g_cc1 >> 18) & 7u, g_cc1 & 7u } };
     for (int y = top; y < bottom; ++y)
         for (int x = left; x < right; ++x) {
             const float along = flip ? y - y0 : x - x0, across = flip ? x - x0 : y - y0;
@@ -1162,43 +1221,22 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
             const int v = wrapAt((int)std::floor((t0 + dtdy * across) * ts - t.ult / 4.f), im.h, im.wrapT);
             const uint32_t texel = im.rgba[(size_t)v * im.w + u];
             const float tex[4] = { (texel & 255u) / 255.f, ((texel >> 8) & 255u) / 255.f, ((texel >> 16) & 255u) / 255.f, (texel >> 24) / 255.f };
-            float out[4] = { tex[0], tex[1], tex[2], tex[3] };
-            if (cyc != 2u) {
-                float comb[4] = { 0.f, 0.f, 0.f, 0.f };
-                for (uint32_t pass = 0; pass <= (cyc == 1u ? 1u : 0u); ++pass) {
-                    auto color = [&](uint32_t i, int ch) {
-                        switch (i) { case 0: return comb[ch]; case 1: case 2: return tex[ch]; case 3: return prim[ch]; case 4: return 1.f; case 5: return env[ch]; default: return 0.f; }
-                    };
-                    auto alpha = [&](uint32_t i) {
-                        switch (i) { case 0: return comb[3]; case 1: case 2: return tex[3]; case 3: return prim[3]; case 4: return 1.f; case 5: return env[3]; case 6: return 1.f; default: return 0.f; }
-                    };
-                    auto factor = [&](uint32_t i, int ch) {
-                        if (i < 6u) return color(i, ch);
-                        switch (i) { case 7: return comb[3]; case 8: case 9: return tex[3]; case 10: return prim[3]; case 11: return 1.f; case 12: return env[3]; case 14: return lod; default: return 0.f; }
-                    };
-                    float next[4];
-                    for (int ch = 0; ch < 3; ++ch) {
-                        const float a = cc[pass][0] == 6u ? 1.f : color(cc[pass][0], ch), b = cc[pass][1] == 6u ? 0.f : color(cc[pass][1], ch);
-                        const float d = cc[pass][3] == 6u ? 1.f : color(cc[pass][3], ch);
-                        next[ch] = std::min(1.f, std::max(0.f, (a - b) * factor(cc[pass][2], ch) + d));
-                    }
-                    const float m = ac[pass][2] == 0u ? 0.f : (ac[pass][2] == 6u ? lod : alpha(ac[pass][2]));
-                    next[3] = std::min(1.f, std::max(0.f, (alpha(ac[pass][0]) - alpha(ac[pass][1])) * m + alpha(ac[pass][3])));
-                    std::copy(next, next + 4, comb);
-                }
-                std::copy(comb, comb + 4, out);
-                if ((g_otherL & 0x1000u) && out[3] < 0.5f) continue;                          // CVG_X_ALPHA
-                if ((g_otherL & 3u) == 1u && out[3] * 255.f < (float)(g_blendColor & 255u)) continue;
-                if (g_otherL & 0x4000u) {                                                      // FORCE_BL: mezcla por alfa
-                    const uint64_t at = g_colorImg + ((uint64_t)y * g_colorWidth + x) * 2u;
-                    if (at + 2u > 0x00800000u) continue;
-                    const uint32_t old = from5551(*reinterpret_cast<const uint16_t*>(ram + ((uint32_t)at ^ 2u)));
-                    for (int ch = 0; ch < 3; ++ch) out[ch] = out[ch] * out[3] + ((old >> (8 * ch)) & 255u) / 255.f * (1.f - out[3]);
-                }
-                out[3] = 1.f;
-            } else if ((g_otherL & 3u) == 1u && out[3] < 0.5f) continue;
-            writePixel16(ram, (uint32_t)x, (uint32_t)y, (uint16_t)(((uint32_t)(out[0] * 31.f + 0.5f) << 11) | ((uint32_t)(out[1] * 31.f + 0.5f) << 6)
-                                                               | ((uint32_t)(out[2] * 31.f + 0.5f) << 1) | (out[3] >= 0.5f ? 1u : 0u)));
+            writeCombined(ram, (uint32_t)x, (uint32_t)y, tex);
+        }
+}
+
+// G_FILLRECT sobre la pantalla reflejada en la RDRAM: el color de relleno, o el combinador (sin textura) en 1 y 2 ciclos
+static void mirrorFill(const uint8_t* r, float x0, float y0, float x1, float y1) {
+    uint8_t* ram = const_cast<uint8_t*>(r);
+    const bool fill = cycleType() >= 2u;
+    if (fill) { x1 += 1.f; y1 += 1.f; }
+    const int left = std::max((int)x0, g_scissorPx.x0), right = std::min({ (int)std::ceil(x1), (int)g_colorWidth, g_scissorPx.x1 });
+    const int top = std::max((int)y0, g_scissorPx.y0), bottom = std::min({ (int)std::ceil(y1), 1024, g_scissorPx.y1 });
+    const float none[4] = { 0.f, 0.f, 0.f, 0.f };
+    for (int y = top; y < bottom; ++y)
+        for (int x = left; x < right; ++x) {
+            if (fill) writePixel16(ram, (uint32_t)x, (uint32_t)y, (uint16_t)((x & 1) ? g_fillWord : g_fillWord >> 16));
+            else writeCombined(ram, (uint32_t)x, (uint32_t)y, none);
         }
 }
 
@@ -1623,6 +1661,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_color32 = g_color16 = false; g_offFill.pending = false; g_stats = {};
     g_drawImage = g_paintImage = 0;
+    if (!rdpList) { g_lastScreenTris = g_screenTris; g_screenTris = false; }
     g_scissor = SCISSOR_FULL; g_scissorPx = {}; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
     g_clipRatio = f2 ? 2.f : 1.f;  // la de fabrica: F3DEX2 trae 2, los anteriores 1
     if (stream) {
@@ -1808,8 +1847,10 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             // S,T y DsDx,DtDy llegan en los dos comandos siguientes (G_RDPHALF_*: su codigo cambia segun el microcodigo)
             auto isHalf = [](uint32_t c) { return c == 0xB4u || c == 0xB3u || c == 0xB2u || c == 0xE1u || c == 0xF1u; };
             if (pc + 16 <= 0x00800000u && isHalf(command(pc) >> 24) && isHalf(command(pc + 8) >> 24)) {
-                if (!sideBuffer()) texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
-                if (offscreenImage()) offscreenTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
+                const bool readback = screenReadback();
+                if (readback && !g_screenTris && !g_lastScreenTris) g_mirrorScreen = true;
+                if (!sideBuffer() && !readback) texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
+                if (offscreenImage() || readback || mirrorScreen()) offscreenTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 g_isRect = false;                                  // reset del rastreador despues de dibujar el rectangulo
                 pc += 16;
             }
@@ -1850,6 +1891,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 std::max((int)x0, g_scissorPx.x0), std::max((int)y0, g_scissorPx.y0),
                 std::min((int)x1, g_scissorPx.x1 - 1), std::min({ (int)y1, 1023, g_scissorPx.y1 - 1 }), true };
             if (sideBuffer()) continue;
+            if (mirrorScreen()) mirrorFill(rdram, x0, y0, x1, y1);
             DrawState st{}; float r = g_fillR, g = g_fillG, b = g_fillB;
             if (g_color32) { r = (g_fillWord >> 24) / 255.f; g = ((g_fillWord >> 16) & 0xFFu) / 255.f; b = ((g_fillWord >> 8) & 0xFFu) / 255.f; }  // Quake II: sin esto, el negro salia azul
             if (cycleType() >= 2u) { x1 += 1.f; y1 += 1.f; st.cc0 = CC_SHADE0; st.cc1 = CC_SHADE1; }  // relleno: borde incluido

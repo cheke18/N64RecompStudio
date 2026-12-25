@@ -1407,3 +1407,10 @@ Grupos por firma (pendientes):
 - **Causa:** N64Recomp no admite `cache`; las copias y el dibujo por CPU que usan `Create_Dirty_Exclusive` caian enteros al interprete.
 - **Arreglo (`RecompilerEngine.cpp`, `createDirtyPatches`):** esa instruccion va como `[[patches.instruction]]` a `nop` (es solo una pista de cache). Los demas `cache` siguen como hardware.
 - Verificado: NNME recompila sus rutinas de dibujo (interprete 0.00 M/s, antes hasta ~4) y llega a la partida; NGEE y NSME igual.
+
+## 2026-12-25 — (129) Vigilante 8 2nd Offense: rectangulos negros en los menus
+
+- **Causa:** los menus guardan trozos de pantalla en la RDRAM para reponerlos o tenirlos; la GPU no deja nada alli (salia negro) y esas copias ademas se pintaban en pantalla.
+- **Arreglo (`rcp_hle.cpp`):** las copias de un framebuffer visible a una imagen que nunca se muestra no se pintan; desde la primera, los rectangulos de las pantallas sin triangulos se escriben tambien en la RDRAM (`g_mirrorScreen`).
+- Verificado: menus y transiciones de NVGE; NSME, NGEE, NFXE, NKTE y CZLE igual; arm64 sintaxis. Falta ver las pausas que copian la pantalla (Zelda) en las partidas.
+- Pendiente en NVGE: cuadros negros en algunos efectos de la partida y los iconos 3D del menu.
