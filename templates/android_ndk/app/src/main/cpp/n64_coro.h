@@ -18,6 +18,12 @@ jmp_buf* n64_setjmp_mark(uint8_t* rdram, recomp_context* ctx, uint32_t raOffset)
 // Al entrar en longjmp. 1 = hecho aqui (no seguir); 0 = ejecutar la rutina del juego
 int n64_longjmp(uint8_t* rdram, recomp_context* ctx, recomp_func_t* self, uint32_t raOffset);
 void n64_longjmp_tail(uint8_t* rdram, recomp_context* ctx, uint32_t vram);  // longjmp sin traducir (interpretado)
+// Corrutina que corre en la misma pila del juego que quien la reanuda (Worms Armageddon): la rutina de arranque hace setjmp y
+// llama al cuerpo, que cede con setjmp(propio) + longjmp(al de quien lo reanuda). En la consola el cuerpo sigue entero debajo de
+// quien reanuda (le deja un hueco en la pila); aqui ese longjmp deshacia la pila del PC y reanudar saltaba a un marco muerto
+// (STATUS_BAD_STACK). Tras el setjmp, `self` se repite desde el principio (`entry`: registros al entrar) en una fibra propia.
+// 1 = la rutina ya se ha ejecutado alli entera (salir); con un longjmp a su punto no vuelve: sigue por el setjmp
+int n64_coro_branch(uint8_t* rdram, recomp_context* ctx, const recomp_context* entry, recomp_func_t* self, recomp_func_t* longjmpFn);
 // Cambio de tarea propio de un juego (guarda todo, cambia $sp y salta a la direccion guardada en la pila nueva):
 // al entrar en la rutina, tras `sw $sp`, tras `lw $sp` y en lugar de su salto final
 void n64_switch_enter(recomp_context* ctx);
@@ -51,6 +57,9 @@ int n64_green_leave(uint8_t* rdram, recomp_context* ctx);
 
 #define N64_SETJMP_POINT(raOffset) \
     do { jmp_buf* jb_ = n64_setjmp_mark(rdram, ctx, (raOffset)); if (jb_) (void)setjmp(*jb_); } while (0)
+
+#define N64_SETJMP_CORO(raOffset, self, jump) \
+    do { jmp_buf* jb_ = n64_setjmp_mark(rdram, ctx, (raOffset)); if (jb_) { if (!setjmp(*jb_)) { if (n64_coro_branch(rdram, ctx, &n64_entry_, self, jump)) return; } } } while (0)
 
 #define N64_ESC_MARK(fn) \
     do { n64_esc_mark m_; n64_esc_enter(&m_, ctx); if (!setjmp(m_.jb)) { fn(rdram, ctx); n64_esc_leave(&m_); } } while (0)

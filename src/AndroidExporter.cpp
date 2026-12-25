@@ -1034,6 +1034,64 @@ namespace
         // Un cambio sin el longjmp de su misma estructura (Off Road Challenge, Rugrats) se restaura ejecutando su propio cuerpo
     }
 
+    // Arranque de una corrutina en la misma pila (Worms Armageddon, ver n64_coro_branch): solo prologo, `jal setjmp`, `bne v0, zero`
+    // y, sin mas saltos, el `jalr` al cuerpo
+    std::set<std::string> findCoroStarts(const std::filesystem::path& dir, const std::map<std::string, int>& setjmps)
+    {
+        std::set<std::string> found, targets;
+        for (const auto& setjmp : setjmps)
+        {
+            std::string hex = setjmp.first.substr(5, 8);
+            for (char& c : hex) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            targets.insert("0x" + hex);
+        }
+        const std::regex instruction(R"(// 0x([0-9A-F]{8}): (\S+)\s*([^\r\n]*))");
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            const std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string start = "RECOMP_FUNC void ";
+            for (size_t at = code.find(start); at != std::string::npos;)
+            {
+                const size_t next = code.find(start, at + start.size());
+                const std::string body = code.substr(at, next == std::string::npos ? std::string::npos : next - at);
+                at = next;
+                if (body.size() > 40000 || body.find(": jalr") == std::string::npos) continue;
+                std::map<std::string, std::pair<std::string, std::string>> code_;  // por direccion: el hueco de retardo sale repetido
+                for (std::sregex_iterator it(body.begin(), body.end(), instruction), end; it != end; ++it)
+                    code_.emplace((*it)[1].str(), std::make_pair((*it)[2].str(), (*it)[3].str()));
+                int step = 0;  // 0 prologo, 1 hueco del jal, 2 hasta el bne, 3 hueco del bne, 4 hasta el jalr
+                for (const auto& line : code_)
+                {
+                    const std::string& op = line.second.first;
+                    const std::string& args = line.second.second;
+                    const bool control = op[0] == 'j' || op[0] == 'b';
+                    if (step == 0)
+                    {
+                        if (op == "jal" && targets.count(args.substr(0, 10)) != 0) { step = 1; continue; }
+                        const bool store = op == "sw" || op == "sd" || op == "swc1" || op == "sdc1";
+                        if (store ? args.find("($sp)") == std::string::npos
+                                  : op != "addiu" && op != "addu" && op != "or" && op != "daddu" && op != "lui" && op != "nop") break;
+                    }
+                    else if (step == 1 || step == 3) ++step;
+                    else if (step == 2)
+                    {
+                        if (op == "bne" && args.rfind("$v0, $zero", 0) == 0) step = 3;
+                        else if (control) break;
+                    }
+                    else if (control)
+                    {
+                        if (op == "jalr") found.insert(body.substr(start.size(), body.find('(') - start.size()));
+                        break;
+                    }
+                }
+            }
+        }
+        return found;
+    }
+
     // Arranque de un proceso en pila nueva (NBA Hangtime, motor de Midway): hoja de tres instrucciones `$sp = $a0; jr $a1; $a0 = $a2`.
     // Recompilada, el proceso corria anidado en la pila del que lo lanza y su longjmp saltaba despues a un marco ya liberado
     std::set<std::string> findStackSpawns(const std::filesystem::path& dir)
@@ -2161,6 +2219,8 @@ for (const auto& found : stack.switches) logs.push_back("Cambio de tarea del jue
 for (const auto& found : stack.raSwaps) logs.push_back("Cambio de proceso del juego (vuelve con jr $ra): " + found);
 const std::regex stackStore(R"(// 0x[0-9A-F]+: sw\s+\$sp, \S+\(\$(?!sp)\w+\))"), stackLoad(R"(// 0x[0-9A-F]+: lw\s+\$sp, \S+\(\$(?!sp)\w+\))"),
     stackJump(R"(// 0x[0-9A-F]+: jr\s+\$(?!ra)\w+)");
+const std::set<std::string> coroStarts = (!setjmps.empty() && !longjmps.empty()) ? findCoroStarts(recompOutputDir, setjmps) : std::set<std::string>();
+for (const auto& name : coroStarts) logs.push_back("Arranque de corrutina en la misma pila: " + name);
 for (const auto& found : setjmps) logs.push_back("setjmp del juego: " + found.first);
 for (const auto& found : longjmps) logs.push_back("longjmp del juego: " + found.first);
 for (const auto& found : restarts) logs.push_back("Reinicio de proceso del juego: " + found.first);
@@ -2207,6 +2267,7 @@ return false;
                 bool inSwitch = false, inSaver = false, switchJump = false, inRaSwap = false, raJump = false;
                 std::string switchHook, afterLine;  // afterLine: linea aparte, para no estorbar a las conversiones de abajo
                 std::string greenIn;  // funcion actual, para los ganchos de las tareas cooperativas
+                std::string coroIn;   // funcion actual si arranca una corrutina (coroStarts)
                 bool needsCoro = !green.runner.empty() || !setjmps.empty() || !swaps.empty() || !spawns.empty() || !stack.switches.empty() || !stack.raSwaps.empty() || !escapeInfo.escapes.empty() || (!staticCoro.switches.empty() && !staticCoro.recompiled.empty());
                 uint32_t lastJal = 0;
                 // `div` / `divu` con divisor 0: la CPU no se detiene (LO = -1 o 1, HI = dividendo) y el compilador del juego comprueba
@@ -2281,6 +2342,8 @@ return false;
                         switchJump = false;
                         switchHook.clear();
                         if (inSaver) lineC += " n64_switch_enter(ctx);";
+                        coroIn = coroStarts.count(name) != 0 ? name : std::string();
+                        if (!coroIn.empty()) lineC += " const recomp_context n64_entry_ = *ctx;";
                     }
                     // En el primer include del archivo: los trozos funcs_large*.c solo incluyen recomp.h
                     if (needsCoro && lineC.rfind("#include \"", 0) == 0) { lineC += "\n#include \"n64_coro.h\""; needsCoro = false; }
@@ -2356,7 +2419,13 @@ return false;
                         if (call != std::string::npos && paren != std::string::npos && paren > call)
                         {
                             const auto point = setjmps.find(lineC.substr(call, paren - call));
-                            if (point != setjmps.end()) lineC += " N64_SETJMP_POINT(" + std::to_string(point->second) + "u);";
+                            if (point != setjmps.end() && !coroIn.empty())
+                            {
+                                std::string jump = longjmps.begin()->first;
+                                for (const auto& lj : longjmps) if (lj.second == point->second) { jump = lj.first; break; }
+                                lineC += " N64_SETJMP_CORO(" + std::to_string(point->second) + "u, " + coroIn + ", " + jump + ");";
+                            }
+                            else if (point != setjmps.end()) lineC += " N64_SETJMP_POINT(" + std::to_string(point->second) + "u);";
                         }
                     }
                     // Una carga hacia $zero (solo para tocar la memoria) se genera como `0 = ...`, que no compila

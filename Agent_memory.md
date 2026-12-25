@@ -1414,3 +1414,9 @@ Grupos por firma (pendientes):
 - **Arreglo (`rcp_hle.cpp`):** las copias de un framebuffer visible a una imagen que nunca se muestra no se pintan; desde la primera, los rectangulos de las pantallas sin triangulos se escriben tambien en la RDRAM (`g_mirrorScreen`).
 - Verificado: menus y transiciones de NVGE; NSME, NGEE, NFXE, NKTE y CZLE igual; arm64 sintaxis. Falta ver las pausas que copian la pantalla (Zelda) en las partidas.
 - Pendiente en NVGE: cuadros negros en algunos efectos de la partida y los iconos 3D del menu.
+
+## 2026-12-25 — (130) Worms Armageddon: se cerraba hacia el minuto y medio
+
+- **Causa:** la IA es una corrutina que corre en la misma pila del juego que quien la reanuda; al ceder, el `longjmp` deshacia la pila del PC y al reanudar saltaba a un marco muerto (`0xC0000028`).
+- **Arreglo (`AndroidExporter.cpp` `findCoroStarts`, `guest_coro.cpp` `n64_coro_branch`, `N64_SETJMP_CORO`):** la rutina de arranque (`setjmp`, `bne v0,zero`, `jalr`) se ejecuta en una fibra propia.
+- Verificado: NADE 300 s a 60 fps; NSME, NGEE, NFXE, NKTE, NBME bien; arm64 sintaxis.

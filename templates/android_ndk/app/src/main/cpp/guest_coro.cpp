@@ -54,6 +54,13 @@ thread_local Start t_start{};
 thread_local bool t_restoring = false;
 thread_local bool t_justRestored = false;  // el longjmp del juego se esta ejecutando para restaurar registros (ver n64_longjmp_tail)
 
+// Corrutinas en la pila de quien las reanuda (n64_coro_branch)
+struct Branch { uint8_t* rdram; recomp_context* ctx; const recomp_context* entry; recomp_func_t* self; uint32_t buffer; };
+std::map<uint32_t, void*> g_branches;       // jmp_buf del que la lanzo -> su fibra
+std::map<void*, void*> g_branchWaiting;     // fibra de la corrutina -> la que espera en su arranque (hasta que ceda)
+thread_local Branch t_branch{};
+thread_local uint32_t t_branchMark = 0;     // jmp_buf cuyo setjmp no se vuelve a marcar (lo repite la fibra nueva)
+
 // Una fibra tiene una sola pila de host, asi que como mucho un contexto guardado vivo: las entradas con $sp anteriores sobran.
 // Dejarlas permitia borrar dos veces la misma fibra (monton corrupto) o saltar a una ya borrada. Con g_mutex tomado
 void forgetTask(void* fiber) {
@@ -125,6 +132,27 @@ void CALLBACK taskMain(void*) {
         }
         if (!other) { Sleep(1000); continue; }
         SwitchToFiber(other);
+    }
+}
+
+// Repite la rutina de arranque desde su principio: su setjmp sigue apuntando a la pila de quien la lanzo, asi que el cuerpo
+// queda en esta fibra. Solo se llega a volver si el cuerpo no cedio nunca y no acaba con un longjmp
+void CALLBACK branchMain(void*) {
+    const Branch branch = t_branch;
+    *branch.ctx = *branch.entry;
+    t_branchMark = branch.buffer;
+    branch.self(branch.rdram, branch.ctx);
+    for (;;) {
+        void* caller = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_mutex);
+            const auto found = g_branchWaiting.find(GetCurrentFiber());
+            if (found != g_branchWaiting.end()) { caller = found->second; g_branchWaiting.erase(found); }
+        }
+        t_pending = {};
+        if (caller) { SwitchToFiber(caller); continue; }
+        __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", "Corrutina: la de 0x%08X ha vuelto sin nadie esperando", branch.buffer);
+        Sleep(1000);
     }
 }
 
@@ -229,9 +257,48 @@ extern "C" jmp_buf* n64_setjmp_mark(uint8_t* rdram, recomp_context* ctx, uint32_
     std::lock_guard<std::mutex> lk(g_mutex);
     Point*& point = g_points[buffer];
     if (!point) { point = new Point(); point->token = kToken | (++g_nextToken & 0xFFFFFu); }
+    if (t_branchMark == buffer) {  // fibra nueva de n64_coro_branch: el punto sigue siendo el de quien la lanzo
+        t_branchMark = 0;
+        n64_mem_write32(rdram, (uint64_t)(int32_t)(buffer + raOffset), point->token);
+        return nullptr;
+    }
     point->fiber = fiber;
     n64_mem_write32(rdram, (uint64_t)(int32_t)(buffer + raOffset), point->token);
     return &point->host;
+}
+
+extern "C" int n64_coro_branch(uint8_t* rdram, recomp_context* ctx, const recomp_context* entry, recomp_func_t* self, recomp_func_t* longjmpFn) {
+    const uint32_t buffer = (uint32_t)ctx->r4;
+    void* here = currentFiber();
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        const auto old = g_branches.find(buffer);
+        if (old != g_branches.end() && old->second != here) {  // la corrutina anterior de este objeto ya no se usa
+            for (auto it = g_points.begin(); it != g_points.end();) {
+                if (it->second->fiber == old->second) { delete it->second; it = g_points.erase(it); }
+                else ++it;
+            }
+            g_branchWaiting.erase(old->second);
+            DeleteFiber(old->second);
+            g_branches.erase(old);
+        }
+    }
+    t_branch = { rdram, ctx, entry, self, buffer };
+    void* fiber = CreateFiberEx(64 * 1024, 4 * 1024 * 1024, FIBER_FLAG_FLOAT_SWITCH, branchMain, nullptr);
+    if (!fiber) return 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_branches[buffer] = fiber;
+        g_branchWaiting[fiber] = here;
+    }
+    t_pending = {};
+    SwitchToFiber(fiber);
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_branchWaiting.erase(fiber);
+    }
+    arrive(rdram, ctx, longjmpFn);  // ha cedido (longjmp a nuestro punto): no vuelve
+    return 1;                       // ha terminado sin ceder: el resto de la rutina ya se ejecuto en la fibra
 }
 
 extern "C" int n64_longjmp(uint8_t* rdram, recomp_context* ctx, recomp_func_t* self, uint32_t raOffset) {
@@ -366,6 +433,7 @@ extern "C" int n64_swap_context(uint8_t*, recomp_context*, uint32_t, recomp_func
 extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t, recomp_func_t*, uint32_t) { n64_interp_call(rdram, ctx, entry); }
 extern "C" jmp_buf* n64_setjmp_mark(uint8_t*, recomp_context*, uint32_t) { return nullptr; }
 extern "C" int n64_longjmp(uint8_t*, recomp_context*, recomp_func_t*, uint32_t) { return 0; }
+extern "C" int n64_coro_branch(uint8_t*, recomp_context*, const recomp_context*, recomp_func_t*, recomp_func_t*) { return 0; }
 extern "C" void n64_longjmp_tail(uint8_t* rdram, recomp_context* ctx, uint32_t vram) { n64_interp_call(rdram, ctx, vram); }
 extern "C" void n64_green_run(uint8_t* rdram, recomp_context* ctx, uint32_t target, uint32_t) { n64_run_guest(rdram, ctx, target); }
 extern "C" int n64_green_leave(uint8_t*, recomp_context*) { return 0; }
