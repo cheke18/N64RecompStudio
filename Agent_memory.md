@@ -1470,3 +1470,7 @@ Grupos por firma (pendientes):
 - **Causa (`rcp_hle.cpp`):** se ignoraban `G_LOAD_UCODE` desde F3DEX 1.x y las ordenes de S2DEX 1.x (fondos, sprites, matrices, texturas); el juego compone cada capa en una imagen CI8 de 336x256 que no se escribia en la RDRAM; `G_BG_1CYC` no repetia la imagen al llegar al borde.
 - **Arreglo:** objetos 2D de S2DEX 1.x y 2.x, `indexedTexRect` / `indexedFill` para imagenes de 8 bits y fondo repetido en los dos ejes.
 - Verificado: NYSE con fondo y decorado a 60 fps, silencio 0 a solas; CZLE, NSME, NGEE, NFXE, NKTE, NREE y NK4E normales; sintaxis arm64.
+
+## 2026-12-25 - (139) Guion de botones para probar partidas en menus (solo Windows, pruebas)
+- `N64_AUTOPLAY=1 N64_GUION=<ruta ABSOLUTA>`: lineas `segundo duracion botones [x y]` (A B Z S L R CU CD CL CR DU DD DL DR, `+` para juntar, `-` ninguno). Manda sobre la pulsacion automatica (`win_main.inc`).
+- Smash (NALE): `9 S`, `11/13/15 A`, `22 0.45 - 0 80`, `27 A`, `30 S` llega al combate; combate y fase de dianas bien, 60 fps, silencio 0.

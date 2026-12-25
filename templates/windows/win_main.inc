@@ -642,6 +642,31 @@ void pollControllers() {
 // juega: avanza, gira y pulsa A, B y Z; un Start suelto cada minuto por si quedo en un menu.
 // Ojo: en partida Start PAUSA (imagen quieta y sin sonido, parece un cuelgue). Para medir una partida seguida,
 // N64_AUTOPLAY=<segundos> deja de pulsar Start a partir de ese segundo
+// Guion de pruebas (N64_GUION=<fichero>): para menus que la pulsacion automatica no sabe cruzar (elegir personaje
+// o equipo). Cada linea: segundo duracion botones [x y]; botones unidos con + (A B Z S L R CU CD CL CR DU DD DL
+// DR) o - si ninguno. Mientras haya guion manda el, tambien el silencio entre lineas
+struct PasoGuion { uint64_t desde, hasta; uint16_t botones; int x, y; };
+static std::vector<PasoGuion> cargarGuion() {
+    std::vector<PasoGuion> pasos;
+    const char* ruta = std::getenv("N64_GUION");
+    FILE* f = ruta ? std::fopen(ruta, "r") : nullptr;
+    if (!f) return pasos;
+    static const struct { const char* nombre; uint16_t bit; } kBot[] = {
+        {"A", 0x8000}, {"B", 0x4000}, {"Z", 0x2000}, {"S", 0x1000}, {"DU", 0x800}, {"DD", 0x400}, {"DL", 0x200},
+        {"DR", 0x100}, {"L", 0x20}, {"R", 0x10}, {"CU", 8}, {"CD", 4}, {"CL", 2}, {"CR", 1} };
+    char linea[160], botones[96];
+    while (std::fgets(linea, sizeof(linea), f)) {
+        double seg = 0, dur = 0; int x = 0, y = 0;
+        if (std::sscanf(linea, "%lf %lf %95s %d %d", &seg, &dur, botones, &x, &y) < 3) continue;
+        uint16_t bits = 0;
+        for (char* t = std::strtok(botones, "+"); t; t = std::strtok(nullptr, "+"))
+            for (const auto& k : kBot) if (!std::strcmp(t, k.nombre)) bits |= k.bit;
+        pasos.push_back({ (uint64_t)(seg * 1000), (uint64_t)((seg + dur) * 1000), bits, x, y });
+    }
+    std::fclose(f);
+    return pasos;
+}
+
 static void autoplayTick() {
     static const char* s_env = std::getenv("N64_AUTOPLAY");
     if (!s_env) return;
@@ -651,7 +676,11 @@ static void autoplayTick() {
     const uint64_t ms = (perfNowNs() - s_start) / 1000000ull;
     const uint16_t A = 0x8000, B = 0x4000, Z = 0x2000, START = 0x1000;
     uint16_t buttons = 0; int x = 0, y = 0;
-    if (ms < 8000) {}                                        // logotipos: sin tocar nada
+    static const std::vector<PasoGuion> s_guion = cargarGuion();
+    if (!s_guion.empty()) {
+        for (const auto& p : s_guion) if (ms >= p.desde && ms < p.hasta) { buttons = p.botones; x = p.x; y = p.y; }
+    }
+    else if (ms < 8000) {}                                   // logotipos: sin tocar nada
     else if (ms < 60000) {                                   // menus: Start, A, A
         const uint64_t t = ms % 4500;
         if (t < 150) buttons = START; else if ((t >= 1500 && t < 1650) || (t >= 3000 && t < 3150)) buttons = A;
