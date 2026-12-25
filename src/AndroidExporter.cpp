@@ -413,7 +413,8 @@ namespace
     // Varios bloques de codigo pueden cargarse en la misma direccion y el analisis ver solo uno (Cruis'n USA carga en
     // 0x80025C80 bloques distintos): cada funcion de una seccion aparte comprueba al entrar que en memoria esta su
     // codigo y, si no, el interprete ejecuta lo que haya. Devuelve la comprobacion que se anade a cada funcion.
-    // Las muestras son un subconjunto de las de readSignatures: asi n64_function_matches nunca dice lo contrario
+    // Las muestras son las de readSignatures: asi n64_function_matches nunca dice lo contrario. Todas, no unas pocas:
+    // dos variantes de un modulo solo se distinguen en algunas direcciones (pistas de Mario Tennis) y con 8 se ejecutaba la otra
     // `loadAddress`: donde IPL3 deja el codigo principal; si este se enlazo mas arriba (vramShift) no se comprueba nada
     std::map<std::string, std::string> overlayGuards(const std::filesystem::path& symbols, const std::vector<uint8_t>& rom,
                                                      uint32_t loadAddress)
@@ -445,9 +446,8 @@ namespace
             const uint32_t samples = (std::min)(words, 64u);
             std::string condition;
             uint32_t previous = 0xFFFFFFFFu;
-            for (uint32_t k = 0; k < 8u; ++k)
+            for (uint32_t pick = 0; pick < samples; ++pick)
             {
-                const uint32_t pick = (samples - 1u) * k / 7u;
                 const uint32_t at = static_cast<uint32_t>(static_cast<uint64_t>(words) * pick / samples);
                 if (at == previous) continue;
                 previous = at;
@@ -464,6 +464,14 @@ namespace
             out[m[1].str()] = " if (" + condition + call;
         }
         return out;
+    }
+
+    // `j` fuera de los `window` bytes que se miran desde el principio: salto de cola, ahi acaba la funcion. Seguir
+    // leyendo daba a la anterior lo que hace la siguiente (Mario Tennis: una rutina de 4 instrucciones delante de osMapTLB
+    // se sustituia por ella y sus argumentos quedaban como entradas de la TLB)
+    static bool isTailJump(uint32_t insn, uint32_t vram, uint32_t window)
+    {
+        return (insn >> 26) == 2u && (((insn << 2) - vram) & 0x0FFFFFFFu) >= window;
     }
 
     // Nombre de la funcion del runtime que sustituye a `fname` (func_XXXXXXXX / static_N_XXXXXXXX), o nullptr
@@ -524,7 +532,7 @@ namespace
                 if (distance > 0) farthest = (std::max)(farthest, off + 4 + static_cast<size_t>(distance) * 4);
             }
             // osAiSetFrequency vuelve antes (frecuencia no valida) y escribe el registro despues
-            if (insn == 0x03E00008u && off >= farthest) break;
+            if ((insn == 0x03E00008u || isTailJump(insn, vram, 128u * 4u)) && off >= farthest) break;
         }
         if (dacRate) return "n64_os_ai_set_frequency";
         if (aiDram && aiLen) return "n64_os_ai_set_next_buffer";
@@ -565,7 +573,7 @@ namespace
                 paging = paging || reg == 4 || reg == 6;
             }
             if ((insn >> 26) == 3u) calls = true;
-            if (insn == 0x03E00008u) break;
+            if (insn == 0x03E00008u || isTailJump(insn, vram, 64u * 4u)) break;
         }
         return (write && entryHi && pageMask) || (paging && calls);
     }

@@ -113,6 +113,7 @@ static float g_tex1W = 1.f, g_tex1H = 1.f;
 static uint32_t g_geomMode = 0;
 static bool g_f3dex2 = false, g_texOn = false;
 static Scissor g_scissor = SCISSOR_FULL;
+static struct PixelScissor { int x0 = 0, y0 = 0, x1 = 1024, y1 = 1024; } g_scissorPx;  // para lo que se escribe en la RDRAM
 static Viewport g_viewport = VIEWPORT_FULL;
 static float g_clipRatio = 1.f;                         // G_MW_CLIP: hasta donde recorta el RSP, en ventanas graficas
 static uint32_t g_rdpHalf1 = 0;                          // destino de G_BRANCH_Z
@@ -514,6 +515,7 @@ static void setScissor(uint32_t w0, uint32_t w1) {
     };
     g_scissor = { fraction((w0>>12)&0xFFFu, g_screenW), fraction(w0&0xFFFu, g_screenH),
                   fraction((w1>>12)&0xFFFu, g_screenW), fraction(w1&0xFFFu, g_screenH) };
+    g_scissorPx = { (int)((w0>>12)&0xFFFu) / 4, (int)(w0&0xFFFu) / 4, (int)(((w1>>12)&0xFFFu) + 3u) / 4, (int)((w1&0xFFFu) + 3u) / 4 };
 }
 
 // Solo la direccion de una estructura Light (ejes de reflejo)
@@ -1116,6 +1118,10 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
     const float x0 = ((w1 >> 12) & 0xFFFu) / 4.f, y0 = (w1 & 0xFFFu) / 4.f;
     if (cyc == 2u) { x1 += 1.f; y1 += 1.f; }
     if (!(x1 > x0) || !(y1 > y0)) return;
+    // El recorte del RDP vale tambien aqui. En copia el borde inferior es inclusivo y sin recortarlo se escribia una linea
+    // de mas tras la imagen (Mario Tennis: borraba la cabecera del bloque siguiente de su monticulo y el juego se colgaba)
+    const int left = std::max((int)x0, g_scissorPx.x0), right = std::min({ (int)std::ceil(x1), (int)g_colorWidth, g_scissorPx.x1 });
+    const int top = std::max((int)y0, g_scissorPx.y0), bottom = std::min({ (int)std::ceil(y1), 1024, g_scissorPx.y1 });
     if (g_offFill.pending && g_offFill.image == g_colorImg) {  // el fondo, solo en imagenes que se componen asi
         for (int y = g_offFill.y0; y <= g_offFill.y1; ++y)
             for (int x = g_offFill.x0; x <= g_offFill.x1 && x < (int)g_colorWidth; ++x)
@@ -1149,8 +1155,8 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
                                 { (g_cc0 >> 5) & 15u, (g_cc1 >> 24) & 15u, g_cc0 & 31u, (g_cc1 >> 6) & 7u } };
     const uint32_t ac[2][4] = { { (g_cc0 >> 12) & 7u, (g_cc1 >> 12) & 7u, (g_cc0 >> 9) & 7u, (g_cc1 >> 9) & 7u },
                                 { (g_cc1 >> 21) & 7u, (g_cc1 >> 3) & 7u, (g_cc1 >> 18) & 7u, g_cc1 & 7u } };
-    for (int y = (int)y0; y < (int)std::ceil(y1) && y < 1024; ++y)
-        for (int x = (int)x0; x < (int)std::ceil(x1) && x < (int)g_colorWidth; ++x) {
+    for (int y = top; y < bottom; ++y)
+        for (int x = left; x < right; ++x) {
             const float along = flip ? y - y0 : x - x0, across = flip ? x - x0 : y - y0;
             const int u = wrapAt((int)std::floor((s0 + dsdx * along) * ss - t.uls / 4.f), im.w, im.wrapS);
             const int v = wrapAt((int)std::floor((t0 + dtdy * across) * ts - t.ult / 4.f), im.h, im.wrapT);
@@ -1588,7 +1594,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     else if (dlAddr == 0 || dlAddr + 8 >= 0x00800000u) return;
     const uint32_t streamBytes = stream ? (uint32_t)g_stream.size() * 4u : 0u;
     // El estado del RDP sigue de una tarea a otra: el microcodigo no lo repite
-    struct { uint32_t color, depth; bool wide; Scissor scissor; } kept = { g_colorImg, g_depthImg, g_color32, g_scissor };
+    struct { uint32_t color, depth; bool wide; Scissor scissor; PixelScissor pixels; } kept = { g_colorImg, g_depthImg, g_color32, g_scissor, g_scissorPx };
     PerfScope perfSubmit(g_perfSubmitNs); if (!rdpList) ++g_perfTasks;
     if (!rdpList) g_taskFullSync = true;
     const Ucode ucode = rdpList || stream ? g_lastUcode : detectUcode(rdram, resolveAddr(rcp_hle_read_dmem(0xFD8u)), rcp_hle_read_dmem(0xFDCu));
@@ -1617,11 +1623,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
     g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_color32 = g_color16 = false; g_offFill.pending = false; g_stats = {};
     g_drawImage = g_paintImage = 0;
-    g_scissor = SCISSOR_FULL; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
+    g_scissor = SCISSOR_FULL; g_scissorPx = {}; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
     g_clipRatio = f2 ? 2.f : 1.f;  // la de fabrica: F3DEX2 trae 2, los anteriores 1
     if (stream) {
         g_colorImg = kept.color; g_depthImg = kept.depth;
-        g_color32 = kept.wide; g_scissor = kept.scissor;
+        g_color32 = kept.wide; g_scissor = kept.scissor; g_scissorPx = kept.pixels;
     }
     auto command = [&](uint32_t at) { return stream ? (at / 4u < g_stream.size() ? g_stream[at / 4u] : 0u) : rdBE32(rdram, at); };
     FrameBuild frame; frame.verts.reserve(8192);
@@ -1840,7 +1846,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (g_depthImg != 0 && g_colorImg == g_depthImg) { g_stats.zClears++; continue; }
             g_stats.rects++;
             float x1=((w0>>12)&0xFFFu)/4.f, y1=(w0&0xFFFu)/4.f; const float x0=((w1>>12)&0xFFFu)/4.f, y0=(w1&0xFFFu)/4.f;
-            if (cycleType() == 3u && offscreenImage()) g_offFill = { g_colorImg, g_fillWord, (int)x0, (int)y0, (int)x1, std::min((int)y1, 1023), true };
+            if (cycleType() == 3u && offscreenImage()) g_offFill = { g_colorImg, g_fillWord,
+                std::max((int)x0, g_scissorPx.x0), std::max((int)y0, g_scissorPx.y0),
+                std::min((int)x1, g_scissorPx.x1 - 1), std::min({ (int)y1, 1023, g_scissorPx.y1 - 1 }), true };
             if (sideBuffer()) continue;
             DrawState st{}; float r = g_fillR, g = g_fillG, b = g_fillB;
             if (g_color32) { r = (g_fillWord >> 24) / 255.f; g = ((g_fillWord >> 16) & 0xFFu) / 255.f; b = ((g_fillWord >> 8) & 0xFFu) / 255.f; }  // Quake II: sin esto, el negro salia azul

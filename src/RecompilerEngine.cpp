@@ -257,7 +257,7 @@ namespace
         return list;
     }
 
-    // Escribe symbols.toml/config.toml para compilar solo `target`. Los destinos de sus JAL se
+    // Escribe symbols.toml/config.toml para compilar solo `target`. Los destinos de sus JAL (y el de su `j` final) se
     // declaran como stubs: asi las llamadas se resuelven por nombre, tambien entre secciones.
     void writeSubset(const TomlEntry& target, const std::vector<TomlEntry>& all, const SectionList& list,
                      const std::vector<uint8_t>& rom, const std::filesystem::path& romFile, const std::filesystem::path& dir)
@@ -277,8 +277,9 @@ namespace
         {
             const uint32_t insn = (static_cast<uint32_t>(rom[off]) << 24) | (static_cast<uint32_t>(rom[off + 1]) << 16) |
                                   (static_cast<uint32_t>(rom[off + 2]) << 8) | static_cast<uint32_t>(rom[off + 3]);
-            if ((insn >> 26) != 0x03) continue;
             const uint32_t vram = (target.vram & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+            const bool tail = (insn >> 26) == 0x02 && off + 8 == start + target.size && vram - target.vram >= target.size;
+            if ((insn >> 26) != 0x03 && !tail) continue;
             // El destino de la propia seccion; si no, todos los candidatos de otras (con dos o mas N64Recomp
             // resuelve la llamada en ejecucion)
             std::vector<const TomlEntry*> callees;
@@ -491,6 +492,35 @@ namespace
         return true;
     }
 
+    // Funcion que acaba en un salto de cola (`j` fuera de ella, sin ramas ni tablas pendientes) pero cuyo tamano deducido
+    // se trago la rutina siguiente: si no compilo por esa cola, se recorta a lo suyo (Mario Tennis: 4 instrucciones
+    // delante de osMapTLB). false si no es ese caso
+    bool cutAtTailJump(TomlEntry& e, const std::vector<uint8_t>& rom)
+    {
+        static const std::regex romAt("rom = 0x([0-9a-fA-F]+)"), vramAt("vram = 0x([0-9a-fA-F]+)"), sizeAt("size = 0x[0-9a-fA-F]+");
+        std::smatch r, v;
+        if (!std::regex_search(e.sectionHeader, r, romAt) || !std::regex_search(e.sectionHeader, v, vramAt)) return false;
+        const uint64_t start = std::stoull(r[1].str(), nullptr, 16) + (e.vram - static_cast<uint32_t>(std::stoul(v[1].str(), nullptr, 16)));
+        if (start + e.size > rom.size()) return false;
+        for (uint32_t i = 0, farthest = 0; i + 2 < e.size / 4; ++i)
+        {
+            const uint8_t* b = rom.data() + start + i * 4ull;
+            const uint32_t insn = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | b[3], op = insn >> 26;
+            if (op == 0 && (insn & 63u) == 8u) return false;  // `jr`: retorno o tabla de saltos
+            const bool branch = op == 1 || (op >= 4 && op <= 7) || (op >= 20 && op <= 23) || (op == 17 && ((insn >> 21) & 31u) == 8);
+            const int32_t offset = static_cast<int16_t>(insn & 0xFFFFu);
+            if (branch && offset > 0) farthest = (std::max)(farthest, i + 1u + static_cast<uint32_t>(offset));
+            if (op != 2 || farthest > i + 1u) continue;
+            if ((((insn << 2) - e.vram) & 0x0FFFFFFFu) < e.size) return false;  // salto interno
+            e.size = (i + 2u) * 4u;
+            char text[24];
+            std::snprintf(text, sizeof(text), "size = 0x%x", e.size);
+            e.line = std::regex_replace(e.line, sizeAt, text);
+            return true;
+        }
+        return false;
+    }
+
     // Salto condicional a una etiqueta que la funcion no define (N64Recomp lo emite sin avisar cuando el destino queda
     // fuera del final deducido: South Park). Devuelve el destino mas lejano, o 0 si todas estan definidas
     uint32_t undefinedLabelTarget(const std::string& body)
@@ -537,10 +567,14 @@ namespace
             static const std::regex unhandled(R"(Unhandled branch in (\w+) at )");
             for (std::sregex_iterator it(log.begin(), log.end(), unhandled), end; it != end; ++it) cut.insert((*it)[1].str());
         }
-        for (const TomlEntry& e : symbols)
+        std::ifstream tailIn(recompRomPath(analyzer, outDir), std::ios::binary);
+        const std::vector<uint8_t> tailImage((std::istreambuf_iterator<char>(tailIn)), std::istreambuf_iterator<char>());
+        for (TomlEntry e : symbols)
         {
             const bool aliased = pagedData && e.vram >= 0x70000000u && e.vram < 0x70800000u;
-            if ((e.size / 4 <= kMainRecompMaxInstructions && !aliased && !cut.count(e.name)) || defined.count(e.name) ||
+            if (defined.count(e.name)) continue;
+            const bool shortened = !aliased && !cut.count(e.name) && cutAtTailJump(e, tailImage);
+            if ((e.size / 4 <= kMainRecompMaxInstructions && !aliased && !shortened && !cut.count(e.name)) ||
                 !seen.insert(e.name).second) continue;
             bool inCode = ranges.empty();
             for (const auto& r : ranges) inCode = inCode || (e.vram >= r.first && e.vram < r.second);

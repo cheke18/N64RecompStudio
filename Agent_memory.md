@@ -1380,3 +1380,11 @@ Grupos por firma (pendientes):
 - **Causa:** si el hilo grafico se retrasaba (PC ocupado) el planificador del juego le repetia el aviso de cuadro nuevo en cada retrazo; luego enviaba mas tareas de las que caben y quedaba en interbloqueo (colas de tareas y de respuestas llenas).
 - **Arreglo (`main.cpp`):** un hilo cuyo ultimo mensaje es el retrazo no repite un aviso aun sin recoger en una cola que tambien recibe envios bloqueantes. No era una regresion del dia.
 - Verificado: con paradas forzadas de 700 ms aguanta y llega a la partida; NSME, NGEE, NFXE, NKTE y NDOE igual; arm64 sintaxis.
+
+## 2026-12-25 — (125) Mario Tennis: cuelgue al elegir jugador, pantalla negra y partido sin jugadores
+
+- **Cuelgue (`rcp_hle.cpp`):** los rectangulos de textura sobre imagenes fuera de pantalla ignoraban el recorte y escribian una linea de mas en la RDRAM, que borraba la cabecera del bloque siguiente del monticulo.
+- **Pantalla negra (`AndroidExporter.cpp`, `RecompilerEngine.cpp`):** una rutina corta acabada en `j` se leia junto con la siguiente y `cosf` quedaba sustituida por `osMapTLB`; ahora un `j` de cola cierra la funcion.
+- **Sin jugadores ni red (`AndroidExporter.cpp`):** la comprobacion de entrada de los overlays miraba 8 palabras y aceptaba otra variante del modulo; ahora mira todas las muestras (hasta 64) y el codigo distinto va al interprete.
+- Verificado: partido de NM8E jugable y visible; NSME, NGEE, NFXE, NKTE bien; arm64 sintaxis.
+- Pendiente en NM8E: tramos a 6-11 fps con cortes de audio (el muestreo apunta a `riceCrc32Raw`) y destellos junto a jugadores y pelota.
