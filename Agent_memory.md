@@ -1420,3 +1420,10 @@ Grupos por firma (pendientes):
 - **Causa:** la IA es una corrutina que corre en la misma pila del juego que quien la reanuda; al ceder, el `longjmp` deshacia la pila del PC y al reanudar saltaba a un marco muerto (`0xC0000028`).
 - **Arreglo (`AndroidExporter.cpp` `findCoroStarts`, `guest_coro.cpp` `n64_coro_branch`, `N64_SETJMP_CORO`):** la rutina de arranque (`setjmp`, `bne v0,zero`, `jalr`) se ejecuta en una fibra propia.
 - Verificado: NADE 300 s a 60 fps; NSME, NGEE, NFXE, NKTE, NBME bien; arm64 sintaxis.
+
+## 2026-12-25 — (131) Triple Play 2000: el estadio salia como rayas de basura
+
+- **Causa:** el juego dibuja el decorado una vez en una imagen que el VI nunca muestra y lo copia 1:1 bajo cada cuadro; la GPU no lo deja en la RDRAM y salian datos viejos.
+- **Arreglo (`rcp_hle.cpp`, `keepRenderedImage` / `restoreRenderedImage`):** se guardan sus triangulos y se repiten en lugar de la copia mientras la RDRAM de la imagen no cambie.
+- Verificado: gradas y marcador visibles; NSME, NGEE, NFXE, NKTE y NVGE normales con los cambios de (129) juntos; arm64 sintaxis.
+- Pendiente: N3PE se congela al pulsar "Next" en Single Game (ya pasaba antes); va a 20 fps (parece el ritmo del juego).
