@@ -1394,3 +1394,10 @@ Grupos por firma (pendientes):
 - **Causa:** un `ddiv` con divisor 0 cerraba el hilo principal del juego en el PC (C0000094); en la consola la CPU sigue. Los `div` de 32 bits ya estaban protegidos, los de 64 no.
 - **Arreglo (`recomp.h`, `DDIV` / `DDIVU`):** con divisor 0 dan lo mismo que la consola (LO = -1 o 1, HI = dividendo).
 - Verificado: NNLE llega a la partida con audio a 60 fps; N9BE, NSME, NGEE, NFXE, NKTE normales; arm64 sintaxis. No era una regresion del dia.
+
+## 2026-12-25 — (127) Namco Museum 64: el barrido lo daba como "nunca dibuja"
+
+- **Causa:** pinta con la CPU (cero tareas graficas) y `PERF juego` solo contaba tareas del RCP. El juego estaba bien: llega a una partida de Pac-Man con sonido.
+- **Arreglo (`main.cpp`):** sin tareas graficas, `juego` cuenta los cambios de framebuffer visible; NNME marca 50-60 fps.
+- Verificado: NSME, NGEE, NFXE, NKTE en partida; arm64 sintaxis. Los silencios de audio de esa prueba fueron con el barrido en paralelo.
+- Pendiente en NNME: paradas sueltas de 50-460 ms ("no entrega el turno") y rutinas de dibujo con `cache` en el interprete.

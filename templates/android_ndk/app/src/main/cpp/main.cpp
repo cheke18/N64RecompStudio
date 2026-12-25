@@ -418,7 +418,7 @@ static std::atomic<uint32_t> g_defaultRetraces{ 1 };  // el del juego
 static std::atomic<uint32_t> g_frameRetraces{ 1 };    // el que se aplica: el menu puede cambiarlo
 // El menu solo ofrece 60 / 30 FPS en los juegos que pueden ir a 60 sin acelerarse
 static std::atomic<bool> g_supports60{ false };
-static std::atomic<uint32_t> g_newFrames{ 0 };         // cambios de framebuffer visible desde la ultima medida
+static std::atomic<uint32_t> g_newFrames{ 0 };         // cambios de framebuffer visible; no se reinicia: cada medida resta la anterior
 
 extern "C" void n64_os_sp_task_load(uint8_t* rdram, recomp_context* ctx) {
     uint32_t taskVaddr = tlbRam((uint32_t)ctx->r4);
@@ -3169,8 +3169,13 @@ static void logPerf() {
     RcpPerf rcp{}; rcp_hle_take_perf(&rcp);
     const RenderPerf r = g_renderPerf; g_renderPerf = {};
     const double nr = std::max(1u, r.frames), nt = std::max(1u, rcp.tasks), ng = std::max(1u, rcp.renders);
+    // Un juego que pinta con la CPU (Namco Museum 64, videos) no lanza tareas graficas: sus cuadros son los cambios
+    // de framebuffer visible
+    static uint32_t s_frames = 0;
+    const uint32_t frames = g_newFrames.load(), flips = frames - s_frames;
+    s_frames = frames;
     LOGI("PERF juego=%.1f fps pantalla=%.1f fps | parser=%.2f ms/tarea | render(ms/cuadro): blit=%.2f rcp=%.2f (subida=%.2f) hud=%.2f swap=%.2f reposo=%.2f | glDraw=%.0f",
-         rcp.tasks / secs, r.frames / secs, rcp.submitNs / 1e6 / nt, r.blitNs / 1e6 / nr, r.rcpNs / 1e6 / nr, rcp.uploadNs / 1e6 / nr,
+         (rcp.tasks ? rcp.tasks : flips) / secs, r.frames / secs, rcp.submitNs / 1e6 / nt, r.blitNs / 1e6 / nr, r.rcpNs / 1e6 / nr, rcp.uploadNs / 1e6 / nr,
          r.hudNs / 1e6 / nr, r.swapNs / 1e6 / nr, r.idleNs / 1e6 / nr, rcp.glDraws / ng);
     AudioPerf audio{}; audio_hle_take_perf(&audio);
     LOGI("PERF audio: %.0f tareas/s %u comandos (desconocidos %u) | entrada %.0f muestras/s, salida %.0f/s, silencio %llu, descartadas %llu | pico %u recortadas %llu | %u Hz -> %u Hz",
@@ -3369,11 +3374,14 @@ static void loadFrameRateSupport() {
 static void detectFrameRate() {
     static uint64_t s_last = 0;
     static int s_streak = 0;
+    static uint32_t s_frames = 0;
     const uint64_t now = perfNowNs();
     if (now - s_last < 1000000000ull) return;
     const double seconds = (now - s_last) / 1e9;
     s_last = now;
-    const double fps = g_newFrames.exchange(0) / seconds;
+    const uint32_t frames = g_newFrames.load();
+    const double fps = (frames - s_frames) / seconds;
+    s_frames = frames;
     if (g_supports60.load() || g_emuPaused.load() || g_defaultRetraces.load() != 1u || !gsched::active() || seconds > 1.5) { s_streak = 0; return; }
     s_streak = (fps >= 50.0 && fps <= 66.0) ? s_streak + 1 : 0;
     if (s_streak < 10) return;
