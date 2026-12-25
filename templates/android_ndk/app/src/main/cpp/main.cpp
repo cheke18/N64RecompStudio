@@ -1106,6 +1106,24 @@ static void timerWakeHandledLocked() {
     if (g_timerWake.thread && g_timerWake.thread == gsched::currentKey()) g_timerWake = {};
 }
 
+// El mensaje sigue en la cola sin recoger. Con el mutex de las colas tomado
+static bool queueHoldsLocked(uint8_t* rdram, uint32_t mq, uint32_t msg) {
+    const int32_t valid = n64_mem_read32(rdram, (uint64_t)(mq + 0x08u)), first = n64_mem_read32(rdram, (uint64_t)(mq + 0x0Cu)),
+                  count = n64_mem_read32(rdram, (uint64_t)(mq + 0x10u));
+    const uint32_t messages = tlbRam((uint32_t)n64_mem_read32(rdram, (uint64_t)(mq + 0x14u)));
+    if (count <= 0 || valid > count || messages < 0x80000400u || messages >= 0x80800000u) return false;
+    for (int32_t i = 0; i < valid; ++i)
+        if ((uint32_t)n64_mem_read32(rdram, (uint64_t)(messages + (uint32_t)((first + i) % count) * 4u)) == msg) return true;
+    return false;
+}
+
+// "No se apilan retrazos sin recoger", tambien cuando los reparte el planificador del juego: a quien va atrasado no se le
+// repite el mismo aviso en una cola donde ademas otro hilo espera hueco para sus respuestas. Glover pide un cuadro nuevo
+// en cada retrazo mientras su hilo grafico no haya enviado el anterior; si ese hilo se retrasaba (PC ocupado) atendia
+// despues varias peticiones seguidas, llenaba la cola de tareas con la de respuestas llena y todo quedaba parado
+static std::set<uint32_t> g_retraceRelays;    // hilos cuyo ultimo mensaje es el retrazo del VI; con g_mqMutex
+static std::set<uint32_t> g_blockSendQueues;  // colas con envios OS_MESG_BLOCK; con g_mqMutex
+
 static void sendMesg(uint8_t* rdram, recomp_context* ctx, bool front) {
     uint32_t mq = tlbRam((uint32_t)ctx->r4);
     uint32_t msg = (uint32_t)ctx->r5;
@@ -1115,6 +1133,12 @@ static void sendMesg(uint8_t* rdram, recomp_context* ctx, bool front) {
     {
         std::unique_lock<std::mutex> lk(g_mqMutex);
         timerWakeHandledLocked();
+        if ((int32_t)ctx->r6 == 1) g_blockSendQueues.insert(mq);
+        else if (msg >= 0x80000400u && gsched::isGuest() && g_retraceRelays.count(gsched::currentKey()) &&  // un entero puede ser una cuenta
+                 g_blockSendQueues.count(mq) && queueHoldsLocked(rdram, mq, msg)) {
+            ctx->r2 = 0;
+            return;
+        }
         bool waited = false;
         for (;;) {
             if (!waited || gsched::holds()) {
@@ -1303,6 +1327,11 @@ extern "C" void n64_os_recv_mesg(uint8_t* rdram, recomp_context* ctx) {
                 : 0u;
             if (msgOutPtr >= 0x80000400u && msgOutPtr < 0x80800000u) {
                 n64_mem_write32(rdram, (uint64_t)msgOutPtr, val);
+            }
+            if (scheduled) {
+                if ((mq == g_viEvent.mq && val == g_viEvent.msg) || (mq == g_osEvents[OS_EVENT_VI].mq && val == g_osEvents[OS_EVENT_VI].msg))
+                    g_retraceRelays.insert(gsched::currentKey());
+                else g_retraceRelays.erase(gsched::currentKey());
             }
             n64_mem_write32(rdram, (uint64_t)(mq + 0x0Cu), (uint32_t)((first + 1) % msgCount));
             n64_mem_write32(rdram, (uint64_t)(mq + 0x08u), (uint32_t)(validCount - 1));
@@ -1533,14 +1562,7 @@ static bool timerPending() {
 // El gestor de video espera en su cola y aun no ha recogido el retrazo anterior. En la consola la interrupcion lo atiende
 // al momento; aqui, sin CPU, se le juntaban varios y el juego los procesaba seguidos. Con el mutex de las colas tomado
 static bool retraceUntakenLocked(uint8_t* rdram, const OsEvent& vi) {
-    if (!gsched::active() || !g_waitingQueues.count(vi.mq)) return false;
-    const int32_t valid = n64_mem_read32(rdram, (uint64_t)(vi.mq + 0x08u)), first = n64_mem_read32(rdram, (uint64_t)(vi.mq + 0x0Cu)),
-                  count = n64_mem_read32(rdram, (uint64_t)(vi.mq + 0x10u));
-    const uint32_t messages = tlbRam((uint32_t)n64_mem_read32(rdram, (uint64_t)(vi.mq + 0x14u)));
-    if (count <= 0 || valid > count || messages < 0x80000400u || messages >= 0x80800000u) return false;
-    for (int32_t i = 0; i < valid; ++i)
-        if ((uint32_t)n64_mem_read32(rdram, (uint64_t)(messages + (uint32_t)((first + i) % count) * 4u)) == vi.msg) return true;
-    return false;
+    return gsched::active() && g_waitingQueues.count(vi.mq) && queueHoldsLocked(rdram, vi.mq, vi.msg);
 }
 
 // Reloj de VBlank independiente del dibujado: 60 Hz sobre un calendario fijo

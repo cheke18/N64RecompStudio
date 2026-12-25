@@ -1374,3 +1374,9 @@ Grupos por firma (pendientes):
 - **Causa:** el juego pone `SR_FR` solo en su hilo principal y el runtime lo ponia en todos; en el hilo de audio `_getRate` de libultra entraba en un bucle sin fin.
 - **Arreglo:** `n64_fpu_fr1 = 2` cuando el exportador detecta `__osSetSR(__osGetSR() | SR_FR)`; cada hilo lleva su FR (`cop0_status_write` en `main.cpp`, usado tambien por `mips_interp.cpp`).
 - Verificado: NZOE en partida a 60 fps; NSME, NGEE, NFXE, NKTE y Shadow Man igual; arm64 sintaxis. No era una regresion del dia.
+
+## 2026-12-25 — (124) Glover: cuelgue intermitente al cargar o en el nombre
+
+- **Causa:** si el hilo grafico se retrasaba (PC ocupado) el planificador del juego le repetia el aviso de cuadro nuevo en cada retrazo; luego enviaba mas tareas de las que caben y quedaba en interbloqueo (colas de tareas y de respuestas llenas).
+- **Arreglo (`main.cpp`):** un hilo cuyo ultimo mensaje es el retrazo no repite un aviso aun sin recoger en una cola que tambien recibe envios bloqueantes. No era una regresion del dia.
+- Verificado: con paradas forzadas de 700 ms aguanta y llega a la partida; NSME, NGEE, NFXE, NKTE y NDOE igual; arm64 sintaxis.
