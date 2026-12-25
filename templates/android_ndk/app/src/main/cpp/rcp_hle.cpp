@@ -596,7 +596,12 @@ static void loadObjectTexture(const uint8_t* r, uint32_t at) {
         for (uint32_t i = 0; i <= size && i < 256u && image + i * 2u + 2u <= 0x00800000u; ++i)
             g_tlut[(base + i) & 255u] = rdBE16U(r, image + i * 2u);
     } else if (type == 0x00001033u) {  // bloque: tamano en palabras de 64 bits menos uno
+        g_tmemBigAt = ~0u;
         tmemCopy(r, image, (tmem & 511u) * 8u, std::min<uint32_t>((size + 1u) * 8u, 4096u));
+    } else if (type == 0x00FC1034u) {  // tesela: ancho en palabras y alto en filas, los dos (n << 2) - 1
+        const uint32_t height = (rdBE16U(r, at + 12) + 1u) >> 2;
+        g_tmemBigAt = ~0u;
+        tmemCopy(r, image, (tmem & 511u) * 8u, std::min<uint32_t>(((size + 1u) >> 2) * height * 8u, 4096u));
     }
     g_texDirty = true;
 }
@@ -1006,6 +1011,9 @@ static bool shownImage(uint32_t image) {  // una direccion desde la que el VI ha
 // GPU no lo deja alli, asi que desde la primera vez los rectangulos de las pantallas sin triangulos se escriben ademas en la RDRAM
 static bool g_mirrorScreen = false, g_screenTris = false, g_lastScreenTris = false;
 
+// Imagen de 8 bits (indices de paleta): el VI no la puede mostrar, solo se escribe en la RDRAM
+static bool g_color8 = false;
+
 // Imagen diminuta que el VI nunca muestra (una textura que el juego prepara: Conker usa 64x64): aqui solo hay una
 // superficie y lo dibujado alli salia como un recuadro en la esquina de la pantalla
 static bool scratchImage() {
@@ -1014,7 +1022,7 @@ static bool scratchImage() {
 }
 
 static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n, const Scissor& scissor) {
-    if (scratchImage()) return;
+    if (g_color8 || scratchImage()) return;
     st.scissor = scissor;
     g_drawImage = g_paintImage = g_colorImg ? g_colorImg : g_lastColorImg;
     if (f.batches.empty() || !(f.batches.back().st == st))
@@ -1308,6 +1316,61 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
         }
 }
 
+// G_TEXRECT sobre una imagen de 8 bits: Yoshi's Story compone asi cada capa de fondo (casillas CI8 en una imagen de
+// 336x256 que despues pinta con G_BG_1CYC). Se escriben los indices tal cual, sin pasar por la paleta
+static void indexedTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_t st0, uint32_t step, bool flip) {
+    uint8_t* ram = const_cast<uint8_t*>(r);
+    const uint32_t cyc = cycleType();
+    const TileDesc& t = g_tiles[(w1 >> 24) & 7u];
+    if (cyc == 3u || t.siz > 1u || !g_colorImg) return;
+    float x1 = ((w0 >> 12) & 0xFFFu) / 4.f, y1 = (w0 & 0xFFFu) / 4.f;
+    const float x0 = ((w1 >> 12) & 0xFFFu) / 4.f, y0 = (w1 & 0xFFFu) / 4.f;
+    if (cyc == 2u) { x1 += 1.f; y1 += 1.f; }
+    const int left = std::max((int)x0, g_scissorPx.x0), right = std::min({ (int)std::ceil(x1), (int)g_colorWidth, g_scissorPx.x1 });
+    const int top = std::max((int)y0, g_scissorPx.y0), bottom = std::min({ (int)std::ceil(y1), 1024, g_scissorPx.y1 });
+    const float s0 = (int16_t)(st0 >> 16) / 32.f, t0 = (int16_t)(st0 & 0xFFFFu) / 32.f;
+    const float dsdx = (int16_t)(step >> 16) / 1024.f / (cyc == 2u ? 4.f : 1.f), dtdy = (int16_t)(step & 0xFFFFu) / 1024.f;
+    const float ss = shiftScale(t.shifts), ts = shiftScale(t.shiftt);
+    // Mascara, espejo y recorte de cada eje
+    auto texel = [](float at, int size, int mask, int cm) {
+        int c = (int)std::floor(at);
+        if ((cm & 2) || mask == 0) c = std::min(std::max(c, 0), size - 1);
+        if (mask == 0 || mask > 10) return c;
+        const int m = 1 << mask, low = c & (m - 1);
+        return ((cm & 1) && (c & m)) ? m - 1 - low : low;
+    };
+    const int width = std::max(1, ((int)t.lrs - (int)t.uls) / 4 + 1), height = std::max(1, ((int)t.lrt - (int)t.ult) / 4 + 1);
+    const bool preSwapped = g_tmemRaw[t.tmem & 511u] != 0;
+    for (int y = top; y < bottom; ++y)
+        for (int x = left; x < right; ++x) {
+            const float along = flip ? y - y0 : x - x0, across = flip ? x - x0 : y - y0;
+            const int u = texel((s0 + dsdx * along) * ss - t.uls / 4.f, width, t.masks, t.cms);
+            const int v = texel((t0 + dtdy * across) * ts - t.ult / 4.f, height, t.maskt, t.cmt);
+            const uint32_t row = t.tmem * 8u + (uint32_t)v * t.line * 8u, swap = (preSwapped && (v & 1)) ? 4u : 0u;
+            uint32_t value = g_tmem[((row + (uint32_t)(t.siz ? u : u / 2)) ^ swap) & 4095u];
+            if (t.siz == 0) {
+                value = (u & 1) ? (value & 15u) : (value >> 4);
+                value = t.fmt == 2 ? (t.palette * 16u + value) : value * 17u;
+            }
+            if ((g_otherL & 3u) == 1u && value < (g_blendColor & 255u)) continue;
+            const uint64_t at = g_colorImg + (uint64_t)y * g_colorWidth + x;
+            if (at < 0x00800000u) ram[(uint32_t)at ^ 3u] = (uint8_t)value;
+        }
+}
+
+// G_FILLRECT en modo relleno sobre una imagen de 8 bits: los cuatro bytes del color se reparten por columnas
+static void indexedFill(const uint8_t* r, float x0, float y0, float x1, float y1) {
+    uint8_t* ram = const_cast<uint8_t*>(r);
+    if (cycleType() != 3u || !g_colorImg) return;
+    const int left = std::max((int)x0, g_scissorPx.x0), right = std::min({ (int)x1 + 1, (int)g_colorWidth, g_scissorPx.x1 });
+    const int top = std::max((int)y0, g_scissorPx.y0), bottom = std::min({ (int)y1 + 1, 1024, g_scissorPx.y1 });
+    for (int y = top; y < bottom; ++y)
+        for (int x = left; x < right; ++x) {
+            const uint64_t at = g_colorImg + (uint64_t)y * g_colorWidth + x;
+            if (at < 0x00800000u) ram[(uint32_t)at ^ 3u] = (uint8_t)(g_fillWord >> (24 - 8 * (int)(at & 3u)));
+        }
+}
+
 // G_FILLRECT sobre la pantalla reflejada en la RDRAM: el color de relleno, o el combinador (sin textura) en 1 y 2 ciclos
 static void mirrorFill(const uint8_t* r, float x0, float y0, float x1, float y1) {
     uint8_t* ram = const_cast<uint8_t*>(r);
@@ -1420,27 +1483,122 @@ static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool co
     }
     const int rows = (int)((fmt == 2 ? 2048u : 4096u) / stride);
     if (rows < 1 || image == 0 || image + (uint64_t)rowBytes * height > 0x00800000u) return;
+    const bool flip = (rdBE16U(r, bg + 26) & 1u) != 0;  // G_BG_FLAG_FLIPS
     const TileDesc saved = g_tiles[7];
     DrawState st = rdpState();
-    const int firstRow = (int)imageY;
-    const int lastRow = std::min(height, firstRow + (int)std::ceil(frameH * scaleY));
-    for (int top = firstRow; top < lastRow; top += rows) {
-        const int n = std::min(rows, lastRow - top);
-        for (int y = 0; y < n; ++y) tmemCopy(r, image + (uint32_t)(top + y) * rowBytes, (uint32_t)y * stride, rowBytes);
+    // El fondo se repite en los dos ejes: el desplazamiento de la camara empieza en cualquier punto de la imagen (Yoshi's
+    // Story, 336x256) y el marco sigue por el principio al llegar al borde. Las franjas se cuentan desde arriba de la
+    // imagen: asi son las mismas con cualquier desplazamiento y la cache de texturas las reutiliza
+    const float frameRight = frameX + frameW, frameBottom = frameY + frameH;
+    float y = frameY, v = std::fmod(imageY, (float)height);
+    for (int strips = 0; y < frameBottom - 0.01f && strips < 1024; ++strips) {
+        const int top = ((int)(v + 0.01f) / rows) * rows, n = std::min(rows, height - top);  // margen: v acumula en float
+        const float y1 = std::min(frameBottom, y + (top + n - v) / scaleY);
+        g_tmemBigAt = ~0u;
+        for (int line = 0; line < n; ++line) tmemCopy(r, image + (uint32_t)(top + line) * rowBytes, (uint32_t)line * stride, rowBytes);
         TileDesc& t = g_tiles[7];
         t = {};
         t.fmt = fmt; t.siz = siz; t.line = (uint16_t)(stride / 8u); t.palette = (uint8_t)(rdBE16U(r, bg + 24) & 15u);
         t.cms = t.cmt = 2; t.lrs = (uint16_t)((width - 1) * 4); t.lrt = (uint16_t)((n - 1) * 4);
         st.tex = resolveTexture(7, true);
-        const float y0 = frameY + (top - imageY) / scaleY, y1 = frameY + (top + n - imageY) / scaleY;
-        const float x1 = frameX + std::min(frameW, (width - imageX) / scaleX);
-        g_stats.rects++;
-        pushRect(f, st, frameX, std::max(y0, frameY), x1, std::min(y1, frameY + frameH), [&](float x, float y) {
-            return screenVertex(x, y, 1.f, 1.f, 1.f, (imageX + (x - frameX) * scaleX) / g_texW, (imageY + (y - frameY) * scaleY - top) / g_texH);
-        });
+        float x = frameX, u = std::fmod(imageX, (float)width);
+        for (int parts = 0; x < frameRight - 0.01f && parts < 64; ++parts) {
+            const float x1 = std::min(frameRight, x + (width - u) / scaleX);
+            const float left = flip ? frameX + frameRight - x1 : x, right = flip ? frameX + frameRight - x : x1;
+            g_stats.rects++;
+            pushRect(f, st, left, y, right, y1, [&](float px, float py) {
+                const float along = flip ? frameX + frameRight - px : px;
+                return screenVertex(px, py, 1.f, 1.f, 1.f, (u + (along - x) * scaleX) / g_texW, (v + (py - y) * scaleY - top) / g_texH);
+            });
+            x = x1; u = 0.f;
+        }
+        v += (y1 - y) * scaleY; y = y1;
+        if (v >= height - 0.01f) v = 0.f;
     }
     g_tiles[7] = saved;
     g_texDirty = true;
+}
+
+// ---- Objetos 2D de S2DEX --------------------------------------------------------------------------------------------
+struct ObjMatrix { float a = 1.f, b = 0.f, c = 0.f, d = 1.f, x = 0.f, y = 0.f, scaleX = 1.f, scaleY = 1.f; };
+static ObjMatrix g_objMtx;
+static uint32_t g_objStatus[4] = {};  // G_SELECT_DL: que texturas dice el juego que ya estan cargadas
+static uint32_t g_objHalf[2] = {};    // G_RDPHALF_0 que precede a G_SELECT_DL
+
+// gSPObjMatrix (A, B, C, D en 16.16, despues X, Y y las escalas base) o gSPObjSubMatrix (solo lo segundo)
+static void loadObjectMatrix(const uint8_t* r, uint32_t at, bool full) {
+    if (at == 0 || at + 24u > 0x00800000u) return;
+    if (full) {
+        g_objMtx.a = (int32_t)rdBE32(r, at) / 65536.f; g_objMtx.b = (int32_t)rdBE32(r, at + 4) / 65536.f;
+        g_objMtx.c = (int32_t)rdBE32(r, at + 8) / 65536.f; g_objMtx.d = (int32_t)rdBE32(r, at + 12) / 65536.f;
+        at += 16u;
+    }
+    g_objMtx.x = rdBE16S(r, at) / 4.f; g_objMtx.y = rdBE16S(r, at + 2) / 4.f;
+    g_objMtx.scaleX = std::max(1, (int)rdBE16U(r, at + 4)) / 1024.f; g_objMtx.scaleY = std::max(1, (int)rdBE16U(r, at + 6)) / 1024.f;
+}
+
+// uObjSprite: una imagen ya cargada en la TMEM. `mode`: 0 = rectangulo, 1 = rectangulo movido por la submatriz
+// (G_OBJ_RECTANGLE_R), 2 = sprite girado y escalado por la matriz entera
+static void drawObject(FrameBuild& f, const uint8_t* r, uint32_t at, int mode) {
+    if (at == 0 || at + 24u > 0x00800000u) return;
+    const float objX = rdBE16S(r, at) / 4.f, objY = rdBE16S(r, at + 8) / 4.f;
+    const float scaleW = rdBE16U(r, at + 2) / 1024.f, scaleH = rdBE16U(r, at + 10) / 1024.f;
+    const float imageW = rdBE16U(r, at + 4) / 32.f, imageH = rdBE16U(r, at + 12) / 32.f;
+    const uint8_t fmt = rdByte(r, at + 20), siz = rdByte(r, at + 21), flags = rdByte(r, at + 23);
+    const int width = (int)std::ceil(imageW), height = (int)std::ceil(imageH);
+    if (fmt > 4 || siz > 3 || width < 1 || width > 1024 || height < 1 || height > 1024 || !(scaleW > 0.f) || !(scaleH > 0.f)) return;
+    const TileDesc saved = g_tiles[7];
+    TileDesc& t = g_tiles[7];
+    t = {};
+    t.fmt = fmt; t.siz = siz; t.line = (uint16_t)(rdBE16U(r, at + 16) & 511u); t.tmem = (uint16_t)(rdBE16U(r, at + 18) & 511u);
+    t.palette = (uint8_t)(rdByte(r, at + 22) & 15u);
+    t.cms = t.cmt = 2; t.lrs = (uint16_t)((width - 1) * 4); t.lrt = (uint16_t)((height - 1) * 4);
+    g_tmemBigAt = ~0u;
+    DrawState st = rdpState();
+    st.tex = resolveTexture(7);
+    float x0 = objX, y0 = objY, x1 = objX + imageW / scaleW, y1 = objY + imageH / scaleH;
+    if (mode == 1) {
+        x0 = g_objMtx.x + objX / g_objMtx.scaleX; y0 = g_objMtx.y + objY / g_objMtx.scaleY;
+        x1 = x0 + imageW / scaleW / g_objMtx.scaleX; y1 = y0 + imageH / scaleH / g_objMtx.scaleY;
+    }
+    const float u0 = (flags & 0x01u) ? imageW : 0.f, u1 = imageW - u0;   // G_OBJ_FLAG_FLIPS
+    const float v0 = (flags & 0x10u) ? imageH : 0.f, v1 = imageH - v0;   // G_OBJ_FLAG_FLIPT
+    auto corner = [&](float x, float y, float u, float v) {
+        const float px = mode == 2 ? g_objMtx.a * x + g_objMtx.b * y + g_objMtx.x : x;
+        const float py = mode == 2 ? g_objMtx.c * x + g_objMtx.d * y + g_objMtx.y : y;
+        return screenVertex(px, py, 1.f, 1.f, 1.f, u / g_texW, v / g_texH);
+    };
+    const GlVertex q00 = corner(x0, y0, u0, v0), q10 = corner(x1, y0, u1, v0), q01 = corner(x0, y1, u0, v1), q11 = corner(x1, y1, u1, v1);
+    const GlVertex quad[6] = { q00, q10, q01, q10, q11, q01 };
+    g_stats.rects++;
+    appendVerts(f, st, quad, 6, g_scissor);
+    g_tiles[7] = saved;
+    g_texDirty = true;
+}
+
+// Numero que tiene en S2DEX2 (F3DEX_GBI_2) la orden de objetos `op`, o 0 si no lo es. El S2DEX 1.x usa otros codigos
+static uint32_t objectOpcode(bool f2, uint32_t w0) {
+    const uint32_t op = w0 >> 24;
+    // 0xDC es tambien G_MOVEMEM (la ventana grafica, indice 8): como matriz de objetos solo los indices 0 y 2
+    if (f2) return (op >= 0x01u && op <= 0x0Bu && op != 0x03u) || op == 0xDAu || (op == 0xDCu && ((w0 & 0xFFu) == 0u || (w0 & 0xFFu) == 2u)) ? op : 0u;
+    switch (op) {
+        case 0x01u: return 0x09u;  case 0x02u: return 0x0Au;  case 0x03u: return 0x01u;  case 0x04u: return 0x02u;
+        case 0x05u: return 0xDCu;  case 0xB0u: return 0x04u;  case 0xB1u: return 0x0Bu;  case 0xB2u: return 0xDAu;
+        case 0xC1u: return 0x05u;  case 0xC2u: return 0x06u;  case 0xC3u: return 0x07u;  case 0xC4u: return 0x08u;
+        default: return 0u;
+    }
+}
+
+static void objectCommand(FrameBuild& f, const uint8_t* r, uint32_t op, uint32_t w0, uint32_t at) {
+    if (op == 0x09u || op == 0x0Au) drawBackground(f, r, at, op == 0x0Au);
+    else if (op == 0x01u) drawObject(f, r, at, 0);
+    else if (op == 0xDAu) drawObject(f, r, at, 1);
+    else if (op == 0x02u) drawObject(f, r, at, 2);
+    else if (op == 0x05u) loadObjectTexture(r, at);
+    else if (op >= 0x06u && op <= 0x08u) {  // uObjTxSprite: la textura y el sprite que la usa
+        loadObjectTexture(r, at);
+        drawObject(f, r, at + 24u, op == 0x06u ? 2 : op == 0x07u ? 0 : 1);
+    } else if (op == 0xDCu) loadObjectMatrix(r, at, (w0 & 0xFFu) == 0u);  // indice 0 = matriz, 2 = submatriz
 }
 
 // G_SPRITE2D_* (Fast3D y F3DEX 1): una imagen (uSprite) en la RDRAM que se pinta entera en un rectangulo, a la escala y
@@ -1743,12 +1901,13 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     // (Quake II pone el de entorno a negro una sola vez al arrancar; devolverlo a blanco en cada tarea dejaba a sus enemigos
     // como siluetas blancas. Quake 64 escribe texto en una tarea que no pone ni combinador ni modos: salia como cajas lisas)
     g_texTile = 0; g_texDirty = true; g_curTex = 0;
+    g_objMtx = {}; std::memset(g_objStatus, 0, sizeof(g_objStatus));  // van en la DMEM, que se carga de nuevo
     ++g_parseFrame;
     g_taskRdram = rdram;
     touchRenderedTextures();
     trimTextureCache();
     g_f3dex2 = f2; g_geomMode = 0; g_texOn = false; g_texScaleS = g_texScaleT = 1.f;
-    g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_color32 = g_color16 = false; g_offFill.pending = false; g_stats = {};
+    g_numDirLights = 1; g_colorImg = g_depthImg = 0; g_color32 = g_color16 = g_color8 = false; g_offFill.pending = false; g_stats = {};
     g_drawImage = g_paintImage = 0;
     if (!rdpList) { g_lastScreenTris = g_screenTris; g_screenTris = false; }
     g_scissor = SCISSOR_FULL; g_scissorPx = {}; g_viewport = VIEWPORT_FULL; g_rdpHalf1 = 0;
@@ -1790,15 +1949,31 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (op == 0xE9u) sawFullSync = true;  // G_RDPFULLSYNC
         if (stream) {
             if (op >= 0x08u && op <= 0x0Fu) { rdpTriangle(frame, g_stream.data() + (pc - 8u) / 4u); pc += rdpTriangleWords(op) * 4u - 8u; continue; }
-        } else if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
+        } else if ((f2 && op == 0xDDu) || (ex && op == 0xAFu)) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX)
             Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
-            // Uno sin nombre conocido no puede dejar la lista como Fast3D: ya no se seguirian ni sus G_DL ni la vuelta a F3DEX2
-            if (next == UCODE_FAST3D) next = UCODE_F3DEX2;
+            // Uno sin nombre conocido no puede dejar la lista como Fast3D: ya no se seguirian ni sus G_DL ni la vuelta atras
+            if (next == UCODE_FAST3D) next = f2 ? UCODE_F3DEX2 : UCODE_F3DEX;
             f2 = next == UCODE_F3DEX2; ex = next == UCODE_F3DEX; g_f3dex2 = f2;
             g_clipRatio = f2 ? 2.f : 1.f;
-        } else if (f2 && g_s2dex && op >= 0x01u && op <= 0x0Bu) {  // objetos 2D: fondos y carga de paletas
-            if (op == 0x09u || op == 0x0Au) drawBackground(frame, rdram, resolveAddr(w1), op == 0x0Au);
-            else if (op == 0x05u) loadObjectTexture(rdram, resolveAddr(w1));
+        } else if (g_s2dex && !rdpList && (f2 || ex) && objectOpcode(f2, w0)) {  // objetos 2D de S2DEX
+            const uint32_t object = objectOpcode(f2, w0);
+            if (object != 0x04u) objectCommand(frame, rdram, object, w0, resolveAddr(w1));
+            else {  // G_SELECT_DL: llama a la lista (que carga una textura) solo si el estado no dice que ya esta
+                uint32_t& status = g_objStatus[(g_objHalf[0] >> 18) & 3u];
+                const uint32_t flag = g_objHalf[1], mask = w1;
+                if ((status & mask) != flag) {
+                    status = (status & ~mask) | (flag & mask);
+                    const uint32_t t = resolveAddr((w0 << 16) | (g_objHalf[0] & 0xFFFFu));
+                    if (t > 0 && t < 0x00800000u) {
+                        if (((w0 >> 16) & 0xFFu) == 0 && sp < 18) { stkLimit[sp] = limit; limit = -1; stk[sp++] = pc; }
+                        pc = t;
+                    }
+                }
+            }
+        } else if (g_s2dex && !rdpList && ex && op == 0xBCu && (w0 & 0xFFu) == 8u) {  // G_MW_GENSTAT (en F3DEX seria la niebla)
+            g_objStatus[(w0 >> 10) & 3u] = w1;
+        } else if (g_s2dex && f2 && op == 0xDBu && ((w0 >> 16) & 0xFFu) == 8u) {
+            g_objStatus[(w0 >> 2) & 3u] = w1;
         } else if (f2 && g_cbfd && op >= 0x10u && op <= 0x1Fu) {  // cuatro triangulos con indices de 5 bits
             pushTri(frame, (w0>>23)&31u, (w0>>18)&31u, (((w0>>15)&7u)<<2) | ((w1>>30)&3u));
             pushTri(frame, (w0>>10)&31u, (w0>>5)&31u, w0&31u);
@@ -1927,6 +2102,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xBCu && (w0&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
             else if (op == 0xBCu && (w0&0xFFu)==2u) g_numDirLights = std::max(0, std::min((int)((w1 - 0x80000000u)/32u) - 1, 7));  // G_MW_NUMLIGHT
         }
+        if (op == 0xE4u && g_s2dex) { g_objHalf[0] = w0; g_objHalf[1] = w1; }  // en S2DEX es tambien G_RDPHALF_0
         if (op == 0xEEu) g_primDepth = w1;   // G_SETPRIMDEPTH
         if (op == 0xF9u) g_blendColor = w1;  // G_SETBLENDCOLOR (Banjo-Kazooie: siempre 0,0,0 con alfa 0x80, el umbral del alfa)
         if (op == 0xFAu) { g_primColor = w1; g_primLod = (uint8_t)(w0 & 0xFFu); }  // G_SETPRIMCOLOR (RGBA, LOD)
@@ -1941,7 +2117,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (pc + 16 <= 0x00800000u && isHalf(command(pc) >> 24) && isHalf(command(pc + 8) >> 24)) {
                 const bool readback = screenReadback();
                 if (readback && !g_screenTris && !g_lastScreenTris) g_mirrorScreen = true;
-                if (!sideBuffer() && !readback) texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
+                if (g_color8) indexedTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
+                else if (!sideBuffer() && !readback) texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 if (offscreenImage() || readback || mirrorScreen()) offscreenTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 g_isRect = false;                                  // reset del rastreador despues de dibujar el rectangulo
                 pc += 16;
@@ -1952,7 +2129,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             // acabado en el ultimo pixel): el recorte completo da la pantalla
             const uint32_t right = ((w1 >> 12) & 0xFFFu) / 4u, bottom = (w1 & 0xFFFu) / 4u;
             const uint32_t last = right + 1u == g_colorWidth ? 1u : 0u;
-            if (g_colorWidth != 320u && g_colorWidth != 640u && g_colorWidth >= 400u && right + last == g_colorWidth && bottom >= 200u) {
+            if (!g_color8 && g_colorWidth != 320u && g_colorWidth != 640u && g_colorWidth >= 400u && right + last == g_colorWidth && bottom >= 200u) {
                 g_screenW = (float)g_colorWidth; g_screenH = (float)(bottom + last);
             }
             setScissor(w0, w1);
@@ -1971,6 +2148,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             g_colorWidth = width;
             g_color32 = ((w0 >> 19) & 3u) == 3u;
             g_color16 = ((w0 >> 19) & 3u) == 2u;
+            g_color8 = ((w0 >> 19) & 3u) == 1u;
             if (g_colorImg != g_lastDepthImg) g_lastColorImg = g_colorImg;
             if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) { g_screenW = (float)width; g_screenH = (width == 640u && g_viHalfHeight.load()) ? 240.f : g_screenW * 0.75f; }
         }
@@ -1983,6 +2161,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (cycleType() == 3u && offscreenImage()) g_offFill = { g_colorImg, g_fillWord,
                 std::max((int)x0, g_scissorPx.x0), std::max((int)y0, g_scissorPx.y0),
                 std::min((int)x1, g_scissorPx.x1 - 1), std::min({ (int)y1, 1023, g_scissorPx.y1 - 1 }), true };
+            if (g_color8) { indexedFill(rdram, x0, y0, x1, y1); continue; }
             if (sideBuffer()) continue;
             if (mirrorScreen()) mirrorFill(rdram, x0, y0, x1, y1);
             DrawState st{}; float r = g_fillR, g = g_fillG, b = g_fillB;

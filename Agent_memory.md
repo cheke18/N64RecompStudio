@@ -1465,3 +1465,8 @@ Grupos por firma (pendientes):
 - **Causa:** el S2DEX2 de Zelda se anuncia como "RSP Gfx[Safe] S2DEX" y `detectUcode` solo aceptaba "RSP Gfx ucode ". Tras `G_LOAD_UCODE` el resto de la lista se leia como Fast3D (sin `G_DL` ni vuelta a F3DZEX2).
 - **Arreglo (`rcp_hle.cpp`):** la marca es "RSP Gfx"; un microcodigo sin identificar cargado a mitad de lista se trata como F3DEX2.
 - Verificado: CZLE narracion legible, casa de Link visible en intro y partida (20 fps), pausa bien; NSME 30, NGEE 60, NFXE 30, NKTE 30; sintaxis arm64. Sin probar otras salas prerenderizadas (tiendas, Mercado).
+
+## 2026-12-25 - (138) Yoshi's Story: la partida salia en negro salvo los sprites
+- **Causa (`rcp_hle.cpp`):** se ignoraban `G_LOAD_UCODE` desde F3DEX 1.x y las ordenes de S2DEX 1.x (fondos, sprites, matrices, texturas); el juego compone cada capa en una imagen CI8 de 336x256 que no se escribia en la RDRAM; `G_BG_1CYC` no repetia la imagen al llegar al borde.
+- **Arreglo:** objetos 2D de S2DEX 1.x y 2.x, `indexedTexRect` / `indexedFill` para imagenes de 8 bits y fondo repetido en los dos ejes.
+- Verificado: NYSE con fondo y decorado a 60 fps, silencio 0 a solas; CZLE, NSME, NGEE, NFXE, NKTE, NREE y NK4E normales; sintaxis arm64.
