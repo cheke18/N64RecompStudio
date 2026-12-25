@@ -1043,8 +1043,10 @@ namespace
     //  - longjmp: hoja que carga $s0-$s7, $sp y $ra de la estructura que apunta $a0
     //  - cambio: guarda $ra y $sp en una estructura (`sw $ra, X($rb)`, `sw $sp, Y($rb)`), llama a otras rutinas y termina con
     //    `j longjmp`. La estructura del proceso que se va no tiene por que ser $a0
+    // Con el programa descomprimido en la recompilacion (motor de EA: WCW Mayhem) las dos rutinas tienen cuerpo: la del
+    // cambio se sustituye igual, porque recompilada su `j longjmp` era una llamada mas que volvia a quien la pidio
     struct StaticSwitch { std::string longjmpName; uint32_t longjmpAddr = 0; uint32_t raOffset = 0; uint32_t entry = 0; };
-    struct StaticCoro { std::map<std::string, uint32_t> longjmps; std::map<std::string, StaticSwitch> switches; std::set<std::string> recompiled; bool viaDefined = false; };
+    struct StaticCoro { std::map<std::string, uint32_t> longjmps; std::map<std::string, StaticSwitch> switches; std::set<std::string> recompiled, definedSwitches; bool viaDefined = false; };
 
     StaticCoro findStaticTaskSwitch(const std::filesystem::path& dir, const std::vector<RomSection>& sections, const std::vector<uint8_t>& rom, bool includeDefined = false)
     {
@@ -1055,7 +1057,8 @@ namespace
         std::map<std::string, std::pair<size_t, uint32_t>> names;  // nombre -> (seccion, vram)
         std::set<std::string> defined;                              // funciones con cuerpo recompilado
         std::map<std::string, std::pair<size_t, uint32_t>> plainNames;  // funciones normales (solo si includeDefined)
-        const std::regex body(R"(RECOMP_FUNC void (\w+)\()"), plain(R"(RECOMP_FUNC void (func_([0-9a-f]{8}))\()");
+        std::map<std::string, uint32_t> ends;                           // tras su ultima instruccion recompilada
+        const std::regex body(R"(RECOMP_FUNC void (\w+)\()"), plain(R"(RECOMP_FUNC void (func_([0-9a-f]{8})(?:_c(\d+))?)\()");
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
         {
             if (entry.path().extension() != ".c" || entry.path().filename().string().rfind("funcs", 0) != 0) continue;
@@ -1068,8 +1071,15 @@ namespace
                 for (std::sregex_iterator it(code.begin(), code.end(), plain), end; it != end; ++it)
                 {
                     const uint32_t vram = static_cast<uint32_t>(std::strtoul((*it)[2].str().c_str(), nullptr, 16));
-                    for (size_t k = 0; k < sections.size(); ++k)
-                        if (vram >= sections[k].vram && vram - sections[k].vram < sections[k].size) { plainNames[(*it)[1].str()] = { k, vram }; break; }
+                    auto holds = [&](size_t k) { return k < sections.size() && vram >= sections[k].vram && vram - sections[k].vram < sections[k].size; };
+                    size_t section = (*it)[3].matched ? std::strtoul((*it)[3].str().c_str(), nullptr, 10) : 0;
+                    for (size_t k = 0; !holds(section) && k < sections.size(); ++k) section = holds(k) ? k : section;
+                    if (!holds(section)) continue;
+                    plainNames[(*it)[1].str()] = { section, vram };
+                    const size_t from = static_cast<size_t>(it->position()), next = code.find("RECOMP_FUNC void ", from + 1);
+                    const size_t last = code.rfind("// 0x", next == std::string::npos ? std::string::npos : next);
+                    if (last != std::string::npos && last > from)
+                        ends[(*it)[1].str()] = static_cast<uint32_t>(std::strtoul(code.c_str() + last + 3, nullptr, 16)) + 4u;
                 }
             for (std::sregex_iterator it(code.begin(), code.end(), call), end; it != end; ++it)
             {
@@ -1096,6 +1106,10 @@ namespace
                     uint32_t insn = 0;
                     if (!fetch(item.second.first, item.second.second, k, insn)) { leaf = false; break; }
                     const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u;
+                    // Una llamada a una rutina vacia (`jr ra; nop`, un gancho de depuracion del motor de EA) no cuenta
+                    uint32_t ret = 0, slot = 1;
+                    const uint32_t callee = (item.second.second & 0xF0000000u) | ((insn & 0x3FFFFFFu) << 2);
+                    if (op == 3 && fetch(item.second.first, callee, 0, ret) && ret == 0x03E00008u && fetch(item.second.first, callee, 1, slot) && !slot) continue;
                     if (op == 3 || op == 2) { leaf = false; break; }
                     if (insn == 0x03E00008u) { ended = true; break; }
                     if (op == 0x23 && rs == 4u && (rt == 31u || rt == 29u || (rt >= 16u && rt <= 23u))) {
@@ -1119,15 +1133,19 @@ namespace
             findLongjmps();
         }
         if (result.longjmps.empty()) return result;
+        // Un cambio con cuerpo al que nadie llama por su nombre tambien cuenta
+        if (!result.recompiled.empty()) names.insert(plainNames.begin(), plainNames.end());
         for (const auto& item : names)
         {
-            if (result.longjmps.count(item.first) || defined.count(item.first)) continue;
+            const bool hasBody = defined.count(item.first) != 0;
+            if (result.longjmps.count(item.first) || (hasBody && (result.recompiled.empty() || !ends.count(item.first)))) continue;
             bool saveRa = false, saveSp = false;
             uint32_t base = 99, raOffset = 0;
             std::set<uint32_t> targets;
             for (size_t k = 0; k < 96; ++k)
             {
                 uint32_t insn = 0;
+                if (hasBody && item.second.second + k * 4 >= ends[item.first]) break;  // no seguir en la funcion siguiente
                 if (!fetch(item.second.first, item.second.second, k, insn)) break;
                 const uint32_t op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u;
                 if (insn == 0x03E00008u) break;
@@ -1140,7 +1158,10 @@ namespace
             if (targets.empty() || !saveRa || !saveSp) continue;
             for (const auto& lj : result.longjmps)
                 if (targets.count(names[lj.first].second) && names[lj.first].first == item.second.first && lj.second == raOffset)
+                {
                     result.switches[item.first] = { lj.first, names[lj.first].second, raOffset, item.second.second };
+                    if (hasBody) result.definedSwitches.insert(item.first);
+                }
         }
         return result;
     }
@@ -2104,6 +2125,7 @@ StackSwitches stack = findStackSwitches(recompOutputDir);
 // de cambio de tarea los rompia (Mario Party, Bomberman 64, F-Zero X se cerraban al primer longjmp)
 for (const auto& found : longjmps) stack.raSwaps.erase(found.first);
 for (const auto& found : setjmps) stack.savers.erase(found.first);
+for (const auto& found : staticCoro.definedSwitches) stack.savers.erase(found);
 const GreenTasks green = findGreenTasks(recompOutputDir);
 if (!green.runner.empty()) logs.push_back("Tareas cooperativas del juego: arranque " + green.runner + ", epilogo " + green.epilogue + ", reanudacion " + green.resume);
 const std::set<std::string> spawns = (!setjmps.empty() && !longjmps.empty()) ? findStackSpawns(recompOutputDir) : std::set<std::string>();
@@ -2212,6 +2234,13 @@ return false;
                         const auto restart = restarts.find(name);
                         if (restart != restarts.end() && jump == longjmps.end())
                             lineC += " if (n64_longjmp(rdram, ctx, " + name + ", " + std::to_string(restart->second) + "u)) return;";
+                        if (staticCoro.definedSwitches.count(name) != 0)
+                        {
+                            const StaticSwitch& sw = staticCoro.switches[name];
+                            char text[320];
+                            std::snprintf(text, sizeof(text), " { n64_task_switch(rdram, ctx, 0x%.8Xu, 0x%.8Xu, %s, %uu); return; }", sw.entry, sw.longjmpAddr, sw.longjmpName.c_str(), sw.raOffset);
+                            lineC += text;
+                        }
                         if (spawns.count(name) != 0 && !longjmps.empty())
                             lineC += " { n64_spawn_stack(rdram, ctx, " + longjmps.begin()->first + "); return; }";
                         const auto swapFn = swaps.find(name);
@@ -2922,7 +2951,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 for (const auto& found : staticCoro.switches)
                 {
                     logs.push_back("Cambio de proceso del juego: " + found.first + " (longjmp " + found.second.longjmpName + ")");
-                    if (staticCoro.viaDefined) taskSwitchEntries.emplace_back(found.second.entry, found.first);
+                    if (staticCoro.viaDefined && !staticCoro.definedSwitches.count(found.first)) taskSwitchEntries.emplace_back(found.second.entry, found.first);
                 }
             }
             stubsOut << "\n";

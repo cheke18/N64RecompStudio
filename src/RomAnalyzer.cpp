@@ -946,6 +946,59 @@ namespace
         return true;
     }
 
+    // RefPack de Electronic Arts (WCW Backstage Assault: su programa y sus overlays): 0x10FB, tamano en 3 bytes y
+    // ordenes de literales y copias. Con 0x11FB va delante el tamano comprimido. Solo se admite si la ultima orden
+    // (0xFC..0xFF) deja exactamente el tamano anunciado
+    bool isRefPack(const Bytes& rom, size_t off)
+    {
+        return off + 18 <= rom.n && (rom.d[off] & 0xFEu) == 0x10u && rom.d[off + 1] == 0xFBu;
+    }
+
+    bool decompressRefPack(const Bytes& rom, size_t off, std::vector<uint8_t>& out, size_t* next = nullptr)
+    {
+        size_t at = off + ((rom.d[off] & 1u) ? 5 : 2);
+        const size_t size = (static_cast<size_t>(rom.d[at]) << 16) | (static_cast<size_t>(rom.d[at + 1]) << 8) | rom.d[at + 2];
+        at += 3;
+        if (size < 64 || size > 0x400000u) return false;
+        out.clear();
+        for (bool last = false; !last;)
+        {
+            if (at >= rom.n) return false;
+            const uint32_t first = rom.d[at++];
+            const size_t extra = first < 0x80u ? 1 : first < 0xC0u ? 2 : first < 0xE0u ? 3 : 0;
+            if (at + extra > rom.n) return false;
+            const uint8_t* b = rom.d + at;
+            at += extra;
+            size_t literals = first & 3u, count = 0, back = 0;
+            if (first < 0x80u)
+            {
+                count = ((first >> 2) & 7u) + 3u;
+                back = ((first & 0x60u) << 3) + b[0] + 1u;
+            }
+            else if (first < 0xC0u)
+            {
+                literals = b[0] >> 6;
+                count = (first & 0x3Fu) + 4u;
+                back = ((b[0] & 0x3Fu) << 8) + b[1] + 1u;
+            }
+            else if (first < 0xE0u)
+            {
+                count = ((first & 0x0Cu) << 6) + b[2] + 5u;
+                back = ((first & 0x10u) << 12) + (static_cast<size_t>(b[0]) << 8) + b[1] + 1u;
+            }
+            else if (first < 0xFCu) literals = ((first & 0x1Fu) << 2) + 4u;
+            else last = true;
+            if (at + literals > rom.n || out.size() + literals + count > size) return false;
+            out.insert(out.end(), rom.d + at, rom.d + at + literals);
+            at += literals;
+            if (count && back > out.size()) return false;
+            for (size_t k = 0; k < count; ++k) out.push_back(out[out.size() - back]);
+        }
+        if (out.size() != size) return false;
+        if (next) *next = at;
+        return true;
+    }
+
     // Perfect Dark: 0x1173, tamano en 3 bytes y DEFLATE. Su codigo paginado son bloques seguidos de 4 KiB (una
     // pagina cada uno): se devuelven unidos. `next`: primer byte de la ROM posterior a lo leido
     bool decompressPaged(const Bytes& rom, size_t off, std::vector<uint8_t>& out, size_t* next = nullptr)
@@ -1011,6 +1064,7 @@ namespace
         if (isGzip(rom, off)) return decompressGzip(rom, off, out);
         if (isRnc(rom, off)) return decompressRnc(rom, off, out);
         if (isZlib(rom, off)) return decompressZlib(rom, off, out);
+        if (isRefPack(rom, off)) return decompressRefPack(rom, off, out);
         const uint32_t size = rom.word(off + 4);
         if (size < 64 || size > 0x400000u) return false;
         out.clear(); out.reserve(size);
@@ -1208,14 +1262,15 @@ namespace
         return functions;
     }
 
-    std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[8], TaskProgress* task)
+    std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[9], TaskProgress* task)
     {
         std::vector<CompressedCode> found;
         std::vector<uint32_t> weak;  // direccion poco votada de cada bloque sin direccion segura
         std::vector<uint8_t> out;
-        const char* names[8] = { "MIO0", "Yay0", "Yaz0", "RZIP", "GZIP", "1173", "RNC", "ZLIB" };
+        const char* names[9] = { "MIO0", "Yay0", "Yaz0", "RZIP", "GZIP", "1173", "RNC", "ZLIB", "RefPack" };
         size_t pagedEnd = 0;  // los bloques 0x1173 no van alineados y una cadena de paginas es un solo bloque
         size_t zlibEnd = 0;   // los flujos zlib tampoco van alineados a 4; dentro de uno no se busca otro
+        size_t refPackEnd = 0;  // ni los RefPack
         for (size_t off = 0x1000; off + 18 <= rom.n; off += 2)
         {
             if ((off & 0xFFFEu) == 0)
@@ -1235,6 +1290,11 @@ namespace
             {
                 kind = 7;
                 zlibEnd = next;
+            }
+            else if (off >= refPackEnd && isRefPack(rom, off) && decompressRefPack(rom, off, out, &next))
+            {
+                kind = 8;
+                refPackEnd = next;
             }
             else
             {
@@ -1487,7 +1547,7 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     const Bytes rom{ data, size };
     taskStep(task_, "Buscando el código principal", 0.02f, 0.08f);
     sections_ = detectCodeSections(rom, header_.loadAddress, header_.cic);
-    uint32_t counts[8] = {};
+    uint32_t counts[9] = {};
     taskStep(task_, "Buscando bloques comprimidos", 0.08f, 0.38f);
     compressed_ = findCompressedCode(rom, counts, task_);
     if (taskCancelled(task_)) return;
@@ -1557,7 +1617,7 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     if (!emulated.empty()) detectionLog_.push_back(emulated);
     detectionLog_.push_back("Bloques comprimidos: MIO0=" + std::to_string(counts[0]) + " Yay0=" + std::to_string(counts[1]) +
         " Yaz0=" + std::to_string(counts[2]) + " RZIP=" + std::to_string(counts[3]) + " GZIP=" + std::to_string(counts[4]) + " 1173=" + std::to_string(counts[5]) + " RNC=" + std::to_string(counts[6]) +
-        " ZLIB=" + std::to_string(counts[7]) + "; parecen contener codigo: " + std::to_string(compressed_.size()) +
+        " ZLIB=" + std::to_string(counts[7]) + " RefPack=" + std::to_string(counts[8]) + "; parecen contener codigo: " + std::to_string(compressed_.size()) +
         "; se recompilan los que tienen direccion deducida");
     for (size_t i = 0; i < compressed_.size() && i < 12; ++i)
     {

@@ -363,7 +363,7 @@ extern "C" void n64_spawn_stack(uint8_t* rdram, recomp_context* ctx, recomp_func
     n64_run_guest(rdram, ctx, entry);
 }
 extern "C" int n64_swap_context(uint8_t*, recomp_context*, uint32_t, recomp_func_t*, uint32_t, uint32_t) { return 0; }
-extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t, recomp_func_t*, uint32_t) { n64_run_guest(rdram, ctx, entry); }
+extern "C" void n64_task_switch(uint8_t* rdram, recomp_context* ctx, uint32_t entry, uint32_t, recomp_func_t*, uint32_t) { n64_interp_call(rdram, ctx, entry); }
 extern "C" jmp_buf* n64_setjmp_mark(uint8_t*, recomp_context*, uint32_t) { return nullptr; }
 extern "C" int n64_longjmp(uint8_t*, recomp_context*, recomp_func_t*, uint32_t) { return 0; }
 extern "C" void n64_longjmp_tail(uint8_t* rdram, recomp_context* ctx, uint32_t vram) { n64_interp_call(rdram, ctx, vram); }

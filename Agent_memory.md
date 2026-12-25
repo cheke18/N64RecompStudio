@@ -1355,3 +1355,10 @@ Grupos por firma (pendientes):
 - **Arreglo (`RomAnalyzer.cpp`):** con CIC conocido basta un grupo de ese MiB que vote con claridad la direccion de IPL3. En los bloques RNC ya no se exige la suma de los datos comprimidos (la de lo descomprimido basta).
 - Cambian su lista de funciones 9 juegos (NB3E, NCCE, NFFE, NFQE, NQ8E, NQ9E, NQBE, NSUE, NW8E). NFFE queda en 0 M/s y llega a la partida; NQ9E, NSUE, NB3E y NW8E tambien.
 - **Pendiente:** NFL QB Club 2000 y 99 siguen en el interprete (programa RNC enlazado en 0x00100000 + RAM). El parche `nqbe_pendiente.diff` del agente rompia NCYE y NQ9E. World Cup 98 interpreta ~4 M/s (modulo en RAM distinto del capturado).
+
+## 2026-12-24 — (121) WCW Backstage Assault y WCW Mayhem: codigo RefPack y cambio de tarea de EA
+
+- **Causa:** el programa y los overlays van en RefPack de EA (no se reconocia; ~133 M/s interpretadas en NWVE). Al recompilarlos, el cambio de tarea del motor se trataba como funcion normal y su `longjmp` volvia al llamador (NWME en negro).
+- **Arreglo:** `RomAnalyzer` descomprime RefPack; `AndroidExporter` sustituye tambien el cambio de tarea con cuerpo por `n64_task_switch`; `guest_coro.cpp` (rama no Windows) lo interpreta para no llamarse a si mismo.
+- Verificado: NWME 54 fps y NWVE 60 en combate; NGEE, NSME, NBME, CFZE, CLBE, N8IE, N7IE, N9HE, NSXE llegan a la partida. arm64 solo sintaxis.
+- NBA Live 2000 (NNLE) queda en negro tras la intro, igual que antes.
