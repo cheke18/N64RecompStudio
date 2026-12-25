@@ -284,6 +284,69 @@ namespace
         return fname.rfind("func_", 0) == 0 && suffix != std::string::npos && !libultra.count(fname.substr(suffix));
     }
 
+    // true si por `body` (desde la etiqueta hasta el salto atras) hay un camino que no llama a nadie, lee memoria, no
+    // la escribe y no arrastra registros de una vuelta a la siguiente: el bucle espera ahi aunque otra rama suya llame a
+    // funciones (bucle de fase de Knife Edge: `if (marca) { ...llamadas... } if (!fin) continue;`)
+    bool idlePollPath(const std::string& body)
+    {
+        std::set<std::string> pending, written, readFirst;
+        bool live = true, loads = false;
+        int depth = 0;
+        for (size_t at = 0, next = 0; at < body.size(); at = next + 1)
+        {
+            next = (std::min)(body.find('\n', at), body.size());
+            std::string line = body.substr(at, next - at);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            const size_t first = line.find_first_not_of(' ');
+            if (first == std::string::npos) continue;
+            line.erase(0, first);
+            if (line.rfind("// 0x", 0) == 0)
+            {
+                if (!live || line.size() < 17) continue;
+                std::istringstream in(line.substr(15));
+                std::string op, rest;
+                in >> op;
+                std::getline(in, rest);
+                static const std::set<std::string> stores{ "sb", "sh", "sw", "sd", "swl", "swr", "sdl", "sdr", "swc1", "sdc1", "sc", "scd" };
+                static const std::set<std::string> reads{ "lb", "lbu", "lh", "lhu", "lw", "lwu", "ld" };
+                if (stores.count(op)) return false;
+                if (reads.count(op)) loads = true;
+                std::vector<std::string> regs;
+                for (size_t r = rest.find('$'); r != std::string::npos; r = rest.find('$', r + 1))
+                {
+                    size_t end = r + 1;
+                    while (end < rest.size() && std::isalnum(static_cast<unsigned char>(rest[end]))) ++end;
+                    regs.push_back(rest.substr(r, end - r));
+                }
+                if (regs.empty()) continue;
+                const bool onlyReads = op[0] == 'b' || op[0] == 'j' || op.rfind("c.", 0) == 0 || op.rfind("mult", 0) == 0 ||
+                                       op.rfind("div", 0) == 0 || op.rfind("dmult", 0) == 0 || op.rfind("ddiv", 0) == 0 || op.rfind("mt", 0) == 0;
+                for (size_t i = onlyReads ? 0 : 1; i < regs.size(); ++i)
+                    if (!written.count(regs[i])) readFirst.insert(regs[i]);
+                if (onlyReads || regs[0] == "$zero") continue;
+                if (readFirst.count(regs[0])) return false;
+                written.insert(regs[0]);
+                continue;
+            }
+            const size_t jump = line.find("goto ");
+            if (line.back() == ':' && (line.rfind("L_", 0) == 0 || line.rfind("after_", 0) == 0))
+                live = live || pending.count(line.substr(0, line.size() - 1)) != 0;
+            else if (jump != std::string::npos)
+            {
+                const size_t end = line.find(';', jump);
+                if (live && end != std::string::npos)
+                {
+                    pending.insert(line.substr(jump + 5, end - jump - 5));
+                    if (depth == 0) live = false;
+                }
+            }
+            else if (line.find("(rdram, ctx)") != std::string::npos && line.find("LOOKUP_FUNC(") == std::string::npos) live = false;
+            else if (depth == 0 && line.rfind("return;", 0) == 0) live = false;
+            depth += static_cast<int>(std::count(line.begin(), line.end(), '{')) - static_cast<int>(std::count(line.begin(), line.end(), '}'));
+        }
+        return live && loads;
+    }
+
     // Bucles de espera: vuelven atras releyendo memoria sin escribirla ni llamar a nadie (Donkey Kong 64 espera asi
     // al retrazo). En la consola la interrupcion desaloja al hilo; aqui el relevo solo se da en una llamada, asi
     // que se anade una. Devuelve cuantos bucles ha tocado
@@ -315,15 +378,38 @@ namespace
                     continue;
                 }
             }
+            // Un bucle largo que llama a funciones puede tener igualmente una rama que solo consulta memoria
+            auto pollsInABranch = [&]() {
+                const size_t back = at > 32000 ? at - 32000 : 0;
+                const size_t start = code.substr(back, at - back).rfind(label);
+                if (start == std::string::npos) return false;
+                const std::string loop = code.substr(back + start, at - back - start);
+                return loop.find("RECOMP_FUNC") == std::string::npos && idlePollPath(loop);
+            };
+            auto yieldHere = [&]() {
+                static const std::string idle = "n64_spin_yield(); ";
+                code.insert(at, idle);
+                at += idle.size();
+                ++added;
+            };
             const size_t from = at > 4000 ? at - 4000 : 0;  // un bucle de espera es corto
             const size_t found = code.substr(from, at - from).rfind(label);
-            if (found == std::string::npos) continue;  // salto hacia delante (o bucle largo)
+            if (found == std::string::npos)  // salto hacia delante (o bucle largo)
+            {
+                if (pollsInABranch()) yieldHere();
+                continue;
+            }
             const std::string body = code.substr(from + found, at - from - found);
             // Las llamadas indirectas (`jalr` a un puntero de devolucion de llamada que suele valer 0) no impiden el relevo:
             // la funcion no se llama siempre (reposo del hilo principal de Hot Wheels)
             auto occurrences = [&body](const char* what) { size_t n = 0; for (size_t i = body.find(what); i != std::string::npos; i = body.find(what, i + 1)) ++n; return n; };
             const bool onlyIndirectCalls = occurrences("(rdram, ctx)") == occurrences("LOOKUP_FUNC(");
-            if (body.find("RECOMP_FUNC") != std::string::npos || !onlyIndirectCalls) continue;
+            if (body.find("RECOMP_FUNC") != std::string::npos) continue;
+            if (!onlyIndirectCalls)
+            {
+                if (pollsInABranch()) yieldHere();
+                continue;
+            }
             // Un bucle corto que escribe una variable de trabajo y relee un contador que cambia otro hilo (el limitador de
             // cuadros de Madden 99: resta el retrazo actual al anterior y lo guarda en un short) tambien es una espera. Cede
             // solo una de cada 256 vueltas para no encarecer los bucles de copia

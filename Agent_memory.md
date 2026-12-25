@@ -1453,3 +1453,10 @@ Grupos por firma (pendientes):
 - **Causa 2 (`main.cpp`, tabla `k16k`):** su EEPROM es de 16 Kbit; declarada de 4 Kbit se colgaba en "Initializing Controller Pak". Ajuste de hardware por cartucho (`NNB`).
 - Verificado: NNBE llega a la partida a 30 fps con audio (interprete ~27 -> ~2 M/s); en las 292 ROM solo cambian sus simbolos; NSME, NGEE, NFXE, NKTE bien; arm64 sintaxis.
 - Queda una ventana de unos 5 s casi sin imagen ni audio en el primer arranque.
+
+## 2026-12-25 — (136) Knife Edge: 4 fps en la partida
+
+- **Causa:** el bucle de fase esperaba una variable por una rama sin llamadas y no cedia el turno; ademas sus overlays (tablas RAM/ROM sin comprimir) iban al interprete.
+- **Arreglo:** `AndroidExporter.cpp` (`idlePollPath` + `n64_spin_yield`) y `RomAnalyzer.cpp` (`findTableSegments`).
+- Verificado: NKEE 60 fps sin cortes, interprete ~72 -> 0.3 M/s; NSME, NGEE, NFXE, NKTE y NNBE bien. Las secciones cambian en 10 de 292 ROM (solo se anaden).
+- Ojo: la cesion de turno nueva no se ha barrido en todo el catalogo.

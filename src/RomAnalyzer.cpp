@@ -322,6 +322,56 @@ namespace
         return refs;
     }
 
+    // Tablas de segmentos del juego: cuatro palabras seguidas {inicio, fin} en RAM y {inicio, fin} en ROM, en
+    // cualquiera de los dos ordenes (el fin en RAM puede incluir la BSS). Dan la direccion de modulos pequenos que se
+    // turnan en la misma zona y que solos no reunen votos (Knife Edge: intro, menus y fases)
+    struct Segment { uint32_t rom, size, vram, textSize, votes; };
+    std::vector<Segment> findTableSegments(const Bytes& rom)
+    {
+        std::map<uint32_t, Segment> best;  // por posicion en ROM: la direccion que mejor cuadra con sus llamadas
+        std::set<std::array<uint32_t, 3>> seen;
+        auto consider = [&](uint32_t ram, uint32_t ramEnd, uint32_t from, uint32_t to) {
+            if (ram < 0x80000400u || ramEnd > 0x80800000u || ramEnd <= ram || (ram & 7u)) return;
+            if (from < 0x1000u || (from & 15u) || to <= from || to > rom.n) return;
+            const uint32_t size = to - from;
+            if (size < 0x200u || size > 0x400000u || ramEnd - ram < size) return;
+            if (!seen.insert({ from, size, ram }).second) return;
+            const Bytes block{ rom.d + from, size };
+            const std::vector<Cluster> code = findCodeClusters(block, 0, 3);
+            if (code.empty()) return;
+            const uint32_t textSize = static_cast<uint32_t>(code.back().textEnd) & ~3u;
+            // Las llamadas del modulo a si mismo deben caer en comienzos de funcion
+            std::set<uint32_t> targets;
+            for (uint32_t off = 0; off + 4 <= textSize; off += 4)
+            {
+                const uint32_t w = block.word(off);
+                if ((w >> 26) != 3u) continue;
+                const uint32_t at = jumpTarget(ram, w) - ram;
+                if (at < textSize) targets.insert(at);
+            }
+            uint32_t hits = 0;
+            for (uint32_t at : targets)
+            {
+                uint32_t back = at;
+                while (back >= 8 && block.word(back - 4) == 0 && block.word(back - 8) != kJrRaWord) back -= 4;
+                if (isPrologue(block.word(at)) || back == 0 || (back >= 8 && block.word(back - 8) == kJrRaWord)) ++hits;
+            }
+            const uint32_t misses = static_cast<uint32_t>(targets.size()) - hits;
+            if (hits < 2 || hits < 4 * misses) return;
+            const auto it = best.find(from);
+            if (it == best.end() || hits > it->second.votes) best[from] = { from, size, ram, textSize, hits };
+        };
+        for (size_t off = 0x1000; off + 16 <= rom.n; off += 4)
+        {
+            const uint32_t a = rom.word(off), b = rom.word(off + 4), c = rom.word(off + 8), d = rom.word(off + 12);
+            consider(a, b, c, d);
+            consider(c, d, a, b);
+        }
+        std::vector<Segment> result;
+        for (const auto& s : best) result.push_back(s.second);
+        return result;
+    }
+
     // loadAddress: donde IPL3 deja ROM 0x1000; cic 0 = desconocido (se deduce de los votos)
     std::vector<CodeSection> detectCodeSections(const Bytes& rom, uint32_t loadAddress, int cic)
     {
@@ -512,6 +562,31 @@ namespace
                 else clashes = true;
             }
             if (clashes && s.recompile) s.block = ++sharedCount;
+            sections.push_back(s);
+        }
+        // Modulos de las tablas de segmentos que los votos no hayan recogido ya
+        for (const Segment& t : findTableSegments(rom))
+        {
+            if (tlbLinked) break;
+            const uint64_t mainCode = 0x1000u + static_cast<uint64_t>(sections.front().textEnd - sections.front().vram);
+            bool taken = t.rom < mainCode;
+            for (size_t i = 1; i < sections.size() && !taken; ++i)
+                taken = t.rom < sections[i].rom + sections[i].size && sections[i].rom < t.rom + t.size;
+            if (taken) continue;
+            CodeSection s;
+            s.rom = t.rom; s.size = t.size & ~3u; s.vram = t.vram; s.textEnd = t.vram + t.textSize;
+            s.votes = t.votes; s.fromLoadReference = true;
+            bool clashes = false;
+            for (const CodeSection& o : sections)
+            {
+                const bool primaryCode = &o == &sections.front();
+                const uint32_t oEnd = primaryCode ? o.textEnd : o.vram + o.size;
+                if (!o.recompile || s.vram >= oEnd || o.vram >= s.vram + s.size) continue;
+                if (primaryCode) s.recompile = false;
+                else clashes = true;
+            }
+            if (!s.recompile) continue;
+            if (clashes) s.block = ++sharedCount;
             sections.push_back(s);
         }
         return sections;
