@@ -73,12 +73,17 @@ static int32_t g_sec_addr_buf = 0; static int32_t* g_section_addresses = &g_sec_
 
 // Lo define func_table.c: direccion de las funciones menos la de su codigo en RAM (juegos de Acclaim enlazados en 0x00200000 + RAM)
 extern "C" const uint32_t n64_vram_shift;
-extern "C" const uint8_t n64_fpu_fr1;  // func_table.c: juego compilado con FR=1
+// func_table.c: 0 = FR=0; 1 = juego compilado con FR=1; 2 = ademas el juego activa FR solo en el hilo que lo usa
+extern "C" const uint8_t n64_fpu_fr1;
 // FR=0: $f(n) impar = mitad alta de $f(n-1). FR=1: cada uno es un registro propio
+static void setFloatMode(recomp_context& c, bool fr1) {
+    c.mips3_float_mode = fr1;
+    c.f_odd = fr1 ? &c.f1.u32l : &c.f0.u32h;
+}
 static void initCpuModes(recomp_context& c) {
-    c.mips3_float_mode = n64_fpu_fr1;
-    c.f_odd = n64_fpu_fr1 ? &c.f1.u32l : &c.f0.u32h;
-    c.status_reg = n64_fpu_fr1 ? 0x0400FF01u : 0x0000FF01u;  // SR de un hilo de libultra: interrupciones habilitadas (algunos juegos lo comprueban)
+    const bool fr1 = n64_fpu_fr1 == 1u;
+    setFloatMode(c, fr1);
+    c.status_reg = fr1 ? 0x0400FF01u : 0x0000FF01u;  // SR de un hilo de libultra: interrupciones habilitadas (algunos juegos lo comprueban)
 }
 extern "C" void n64_set_guest_context(recomp_context* ctx);
 static void detectTlbDemand();
@@ -1721,7 +1726,13 @@ extern "C" {
     int32_t* section_addresses = g_section_addresses;
     // El bit FR (26) no cambia nada aqui: el codigo recompilado guarda siempre $f(n) impar en la mitad alta de $f(n-1), que
     // para numeros de 32 bits es un hueco propio igual que con FR=1 (Battle for Naboo lo activa en su producto de matrices)
-    void cop0_status_write(recomp_context* ctx, gpr value) { if (ctx) ctx->status_reg = (uint32_t)value; }
+    // Con n64_fpu_fr1 = 2 si cambia: el hilo que no lo activa sigue con FR=0, donde `mtc1 $zero, $f1` borra la mitad alta de
+    // $f0 (_getRate de libultra; con FR=1 quedaba basura y Battlezone se colgaba en un bucle sin fin al pulsar Start)
+    void cop0_status_write(recomp_context* ctx, gpr value) {
+        if (!ctx) return;
+        ctx->status_reg = (uint32_t)value;
+        if (n64_fpu_fr1 == 2u) setFloatMode(*ctx, (ctx->status_reg & 0x04000000u) != 0);
+    }
     gpr cop0_status_read(recomp_context* ctx) { return ctx ? (gpr)ctx->status_reg : 0; }
     void switch_error(const char* f, uint32_t v, uint32_t j) { LOGE("switch_error %s 0x%08X 0x%08X", f ? f : "?", v, j); }
 #ifdef N64_WINDOWS

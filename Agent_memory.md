@@ -1368,3 +1368,9 @@ Grupos por firma (pendientes):
 - **Causa:** el microcodigo de los vehiculos (`F3DFLX.Rej`, solo en F-Zero X) usa `G_TEXTURE_GEN` para dar el alfa del vertice desde una tabla de 256 bytes cargada con `G_DMA_IO`; el motor dejaba alfa 255 y la mezcla con la niebla los pintaba enteros.
 - **Arreglo (`rcp_hle.cpp`):** `flxDma` / `flxVertexAlpha`, activo solo con ese microcodigo. No era una regresion del dia.
 - Verificado: CFZE con color y textura; NSME, NGEE, NFXE, NKTE y NTUE normales en capturas; arm64 sintaxis.
+
+## 2026-12-24 — (123) Battlezone: se colgaba en PRESS START o en un menu
+
+- **Causa:** el juego pone `SR_FR` solo en su hilo principal y el runtime lo ponia en todos; en el hilo de audio `_getRate` de libultra entraba en un bucle sin fin.
+- **Arreglo:** `n64_fpu_fr1 = 2` cuando el exportador detecta `__osSetSR(__osGetSR() | SR_FR)`; cada hilo lleva su FR (`cop0_status_write` en `main.cpp`, usado tambien por `mips_interp.cpp`).
+- Verificado: NZOE en partida a 60 fps; NSME, NGEE, NFXE, NKTE y Shadow Man igual; arm64 sintaxis. No era una regresion del dia.

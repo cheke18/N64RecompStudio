@@ -379,6 +379,21 @@ namespace
         return false;
     }
 
+    // El juego pone SR_FR en el hilo que usa los 32 registros (`__osSetSR(__osGetSR() | SR_FR)`, Battlezone): los demas
+    // siguen con FR=0, como en la consola, y libultra cuenta con ello. `rom` va en big endian
+    bool enablesFrPerThread(const std::vector<uint8_t>& rom)
+    {
+        const auto word = [&](size_t at) {
+            return (static_cast<uint32_t>(rom[at]) << 24) | (static_cast<uint32_t>(rom[at + 1]) << 16) |
+                   (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
+        };
+        for (size_t at = 0x1008; at + 12 <= rom.size(); at += 4)
+            if (word(at) == 0x3C040400u && (word(at - 8) >> 26) == 3u && (word(at + 4) >> 26) == 3u &&  // jal; lui a0, 0x400; jal
+                (word(at + 8) == 0x00442025u || word(at + 8) == 0x00822025u))                          // or a0, a0, v0
+                return true;
+        return false;
+    }
+
     // N64Recomp puede dejar la variable de una tabla de saltos justo detras de una etiqueta, que en C no admite una
     // declaracion: se antepone una sentencia vacia
     int separateJumpTableDeclarations(std::string& code)
@@ -3091,7 +3106,8 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         {
             tblOut << "#include <stddef.h>\n#include <stdint.h>\n#include \"recomp.h\"\n#include \"funcs.h\"\n\n";
             tblOut << "const uint32_t n64_vram_shift = " << shiftText << ";  // direccion de las funciones menos la de su codigo en RAM\n";
-            tblOut << "const uint8_t n64_fpu_fr1 = " << (usesFullFpuRegisters(recompOutputDir) ? 1 : 0) << ";  // juego con 32 registros de FPU independientes\n\n";
+            const int fpuMode = !usesFullFpuRegisters(recompOutputDir) ? 0 : enablesFrPerThread(romBytes) ? 2 : 1;
+            tblOut << "const uint8_t n64_fpu_fr1 = " << fpuMode << ";  // 32 registros de FPU independientes (2: solo en los hilos que ponen SR_FR)\n\n";
             for (const auto& kv : entries)
             {
                 tblOut << "extern void " << kv.second << "(uint8_t* rdram, recomp_context* ctx);\n";

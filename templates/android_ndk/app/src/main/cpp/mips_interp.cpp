@@ -626,14 +626,14 @@ private:
             return Flow::Next;
         }
         if (rs == 4 || rs == 5) {  // mtc0, dmtc0
-            if (rd == 12) { if (inException) exceptionStatus = (uint32_t)r[rt]; else ctx->status_reg = (uint32_t)r[rt]; }
+            if (rd == 12) { if (inException) exceptionStatus = (uint32_t)r[rt]; else cop0_status_write(ctx, r[rt]); }
             else if (rd == 14) epc = (uint32_t)r[rt];
             else if (isTlbRegister(rd)) t_cp0[rd] = (uint32_t)r[rt];
             return Flow::Next;
         }
         if (rs == 16 && (insn & 63u) == 24u) {  // eret
             if (!inException) return Flow::Bad;
-            ctx->status_reg = exceptionStatus & ~2u;
+            cop0_status_write(ctx, exceptionStatus & ~2u);
             return Flow::Eret;
         }
         if (rs != 16) return Flow::Bad;
