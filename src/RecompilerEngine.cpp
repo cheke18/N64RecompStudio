@@ -257,6 +257,23 @@ namespace
         return list;
     }
 
+    // `cache` Create_Dirty_Exclusive (0x0D) es solo una pista de las copias y del dibujo por CPU: N64Recomp no la admite
+    // y la funcion entera acababa en el interprete (Namco Museum 64). Como parche de instruccion queda en `nop`
+    std::string createDirtyPatches(const TomlEntry& e, const std::vector<uint8_t>& rom)
+    {
+        const size_t start = sectionValue(e.sectionHeader, "rom") + (e.vram - sectionValue(e.sectionHeader, "vram"));
+        std::string out;
+        for (uint32_t off = 0; off + 4 <= e.size && start + off + 4 <= rom.size(); off += 4)
+        {
+            if ((rom[start + off] >> 2) != 47 || (rom[start + off + 1] & 31) != 13) continue;
+            char patch[160];
+            std::snprintf(patch, sizeof(patch), "\n[[patches.instruction]]\nfunc = \"%s\"\nvram = 0x%08X\nvalue = 0\n",
+                          e.name.c_str(), e.vram + off);
+            out += patch;
+        }
+        return out;
+    }
+
     // Escribe symbols.toml/config.toml para compilar solo `target`. Los destinos de sus JAL (y el de su `j` final) se
     // declaran como stubs: asi las llamadas se resuelven por nombre, tambien entre secciones.
     void writeSubset(const TomlEntry& target, const std::vector<TomlEntry>& all, const SectionList& list,
@@ -322,6 +339,7 @@ namespace
             for (const std::string& name : stubs) config << "\"" << name << "\", ";
             config << "]\n";
         }
+        config << createDirtyPatches(target, rom);
     }
 
     // Llamadas (jal) y saltos de cola (j) a direcciones de otra seccion donde no hay ninguna funcion conocida: codigo
@@ -788,6 +806,7 @@ bool RecompilerEngine::recompileRom(
             for (const std::string& name : lookups) outFile << "\"" << name << "\", ";
             outFile << "]\n";
         }
+        for (const TomlEntry& e : parseSymbols(absOutDir / "symbols.toml")) outFile << createDirtyPatches(e, analyzer.getRecompRom());
         outFile.close();
     }
 

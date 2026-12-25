@@ -1401,3 +1401,9 @@ Grupos por firma (pendientes):
 - **Arreglo (`main.cpp`):** sin tareas graficas, `juego` cuenta los cambios de framebuffer visible; NNME marca 50-60 fps.
 - Verificado: NSME, NGEE, NFXE, NKTE en partida; arm64 sintaxis. Los silencios de audio de esa prueba fueron con el barrido en paralelo.
 - Pendiente en NNME: paradas sueltas de 50-460 ms ("no entrega el turno") y rutinas de dibujo con `cache` en el interprete.
+
+## 2026-12-25 — (128) Rutinas con `cache` 0x0D en el interprete
+
+- **Causa:** N64Recomp no admite `cache`; las copias y el dibujo por CPU que usan `Create_Dirty_Exclusive` caian enteros al interprete.
+- **Arreglo (`RecompilerEngine.cpp`, `createDirtyPatches`):** esa instruccion va como `[[patches.instruction]]` a `nop` (es solo una pista de cache). Los demas `cache` siguen como hardware.
+- Verificado: NNME recompila sus rutinas de dibujo (interprete 0.00 M/s, antes hasta ~4) y llega a la partida; NGEE y NSME igual.
