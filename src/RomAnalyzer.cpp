@@ -906,6 +906,32 @@ namespace
         return true;
     }
 
+    // Flujo zlib sin contenedor propio (Resident Evil 2: su programa y sus overlays): metodo DEFLATE, cabecera multiplo
+    // de 31 y sin diccionario. Son solo dos bytes, asi que se exige ademas el Adler-32 del final
+    bool isZlib(const Bytes& rom, size_t off)
+    {
+        return off + 18 <= rom.n && (rom.d[off] & 0x8Fu) == 0x08u && !(rom.d[off + 1] & 0x20u) &&
+               ((static_cast<uint32_t>(rom.d[off]) << 8) | rom.d[off + 1]) % 31u == 0;
+    }
+
+    bool decompressZlib(const Bytes& rom, size_t off, std::vector<uint8_t>& out, size_t* next = nullptr)
+    {
+        out.clear();
+        Inflater inflater(rom.d + off + 2, rom.n - off - 2, out, 0x400000u, false);
+        if (!inflater.run() || out.size() < 64) return false;
+        const size_t at = off + 2 + inflater.consumed();
+        if (at + 4 > rom.n) return false;
+        uint32_t a = 1, b = 0;
+        for (size_t i = 0; i < out.size();)
+        {
+            for (const size_t stop = (std::min)(out.size(), i + 5000); i < stop; ++i) { a += out[i]; b += a; }
+            a %= 65521u; b %= 65521u;
+        }
+        if (rom.word(at) != ((b << 16) | a)) return false;
+        if (next) *next = at + 4;
+        return true;
+    }
+
     // Perfect Dark: 0x1173, tamano en 3 bytes y DEFLATE. Su codigo paginado son bloques seguidos de 4 KiB (una
     // pagina cada uno): se devuelven unidos. `next`: primer byte de la ROM posterior a lo leido
     bool decompressPaged(const Bytes& rom, size_t off, std::vector<uint8_t>& out, size_t* next = nullptr)
@@ -970,6 +996,7 @@ namespace
         if (rom.d[off] == 0x11 && rom.d[off + 1] == 0x73) return decompressPaged(rom, off, out);
         if (isGzip(rom, off)) return decompressGzip(rom, off, out);
         if (isRnc(rom, off)) return decompressRnc(rom, off, out);
+        if (isZlib(rom, off)) return decompressZlib(rom, off, out);
         const uint32_t size = rom.word(off + 4);
         if (size < 64 || size > 0x400000u) return false;
         out.clear(); out.reserve(size);
@@ -1167,13 +1194,14 @@ namespace
         return functions;
     }
 
-    std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[7], TaskProgress* task)
+    std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[8], TaskProgress* task)
     {
         std::vector<CompressedCode> found;
         std::vector<uint32_t> weak;  // direccion poco votada de cada bloque sin direccion segura
         std::vector<uint8_t> out;
-        const char* names[7] = { "MIO0", "Yay0", "Yaz0", "RZIP", "GZIP", "1173", "RNC" };
+        const char* names[8] = { "MIO0", "Yay0", "Yaz0", "RZIP", "GZIP", "1173", "RNC", "ZLIB" };
         size_t pagedEnd = 0;  // los bloques 0x1173 no van alineados y una cadena de paginas es un solo bloque
+        size_t zlibEnd = 0;   // los flujos zlib tampoco van alineados a 4; dentro de uno no se busca otro
         for (size_t off = 0x1000; off + 18 <= rom.n; off += 2)
         {
             if ((off & 0xFFFEu) == 0)
@@ -1188,6 +1216,11 @@ namespace
                 if (off < pagedEnd || !decompressPaged(rom, off, out, &next)) continue;
                 kind = 5;
                 pagedEnd = next;
+            }
+            else if (off >= zlibEnd && isZlib(rom, off) && decompressZlib(rom, off, out, &next))
+            {
+                kind = 7;
+                zlibEnd = next;
             }
             else
             {
@@ -1270,11 +1303,14 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const 
         const bool tinyBoot = primary.textEnd - primary.vram < 0x8000u && out.size() > 0x40000u && c.vram >= primary.vram + 0x400u;
         if (c.vram < primary.textEnd && end > primary.vram && !tinyBoot) continue;
         const Bytes bytes{ out.data(), out.size() };
-        size_t textEnd = 0;
+        size_t textStart = 0, textEnd = 0;
         for (const Cluster& k : findCodeClusters(bytes, 0, 2))
         {
             // El codigo va al principio del bloque; los grupos posteriores solo cuentan si estan cerca
             if (textEnd && k.start > textEnd + 0x8000) break;
+            // Un programa entero en zlib (Resident Evil 2) lleva delante el microcodigo del RSP, cuyos saltos pasan por
+            // `jal` al arranque y parten sus funciones: su seccion empieza en el primer codigo de la CPU
+            if (!textEnd && c.format == "ZLIB") textStart = k.start;
             textEnd = k.textEnd;
         }
         if (!textEnd) continue;
@@ -1291,9 +1327,9 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const 
 
         if (recompRom_.empty()) { recompRom_.assign(data, data + size); recompRom_.resize((size + 15u) & ~static_cast<size_t>(15), 0); }
         CodeSection s;
-        s.rom = static_cast<uint32_t>(recompRom_.size());
-        s.vram = c.vram;
-        s.size = static_cast<uint32_t>(out.size());
+        s.rom = static_cast<uint32_t>(recompRom_.size() + textStart);
+        s.vram = c.vram + static_cast<uint32_t>(textStart);
+        s.size = static_cast<uint32_t>(out.size() - textStart);
         s.textEnd = c.vram + static_cast<uint32_t>(textEnd);
         s.block = ++block;
         s.packedRom = c.rom;
@@ -1437,7 +1473,7 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     const Bytes rom{ data, size };
     taskStep(task_, "Buscando el código principal", 0.02f, 0.08f);
     sections_ = detectCodeSections(rom, header_.loadAddress, header_.cic);
-    uint32_t counts[7] = {};
+    uint32_t counts[8] = {};
     taskStep(task_, "Buscando bloques comprimidos", 0.08f, 0.38f);
     compressed_ = findCompressedCode(rom, counts, task_);
     if (taskCancelled(task_)) return;
@@ -1506,7 +1542,8 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     if (overlayCount) detectionLog_.push_back("Overlays reubicables: " + std::to_string(overlayCount));
     if (!emulated.empty()) detectionLog_.push_back(emulated);
     detectionLog_.push_back("Bloques comprimidos: MIO0=" + std::to_string(counts[0]) + " Yay0=" + std::to_string(counts[1]) +
-        " Yaz0=" + std::to_string(counts[2]) + " RZIP=" + std::to_string(counts[3]) + " GZIP=" + std::to_string(counts[4]) + " 1173=" + std::to_string(counts[5]) + " RNC=" + std::to_string(counts[6]) + "; parecen contener codigo: " + std::to_string(compressed_.size()) +
+        " Yaz0=" + std::to_string(counts[2]) + " RZIP=" + std::to_string(counts[3]) + " GZIP=" + std::to_string(counts[4]) + " 1173=" + std::to_string(counts[5]) + " RNC=" + std::to_string(counts[6]) +
+        " ZLIB=" + std::to_string(counts[7]) + "; parecen contener codigo: " + std::to_string(compressed_.size()) +
         "; se recompilan los que tienen direccion deducida");
     for (size_t i = 0; i < compressed_.size() && i < 12; ++i)
     {

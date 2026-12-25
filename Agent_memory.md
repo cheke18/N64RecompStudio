@@ -1328,3 +1328,10 @@ Grupos por firma (pendientes):
 - **Arreglo (`main.cpp`):** los framebuffers nuevos cuentan para el freno durante 30 retrazos; `advanceGameTimeLocked` antes de armar un temporizador; el retrazo espera (max. 100 ms) a los temporizadores vencidos; no se apilan retrazos sin recoger.
 - Verificado: NDOE 34/34 pasadas; NSME, NGEE, NFXE, NKTE, NFUE, NZLE, N9BE, NLGE sin cambios; arm64 sin errores.
 - **Aparte, ya antes del arreglo:** Dark Rift (NDKE) se para al cargar el primer combate (`lastFn=0x80040C40`, esperando al VI). Conker: el fondo del menu de pausa sale como ruido. NDOE tuvo un cierre 0xC0000005 sin el parche (no investigado).
+
+## 2026-12-24 — (117) Resident Evil 2, Goemon's Great Adventure y Track & Field 2000: codigo en zlib sin recompilar
+
+- **Causa:** su programa y sus modulos van en zlib sin contenedor, que `RomAnalyzer` no reconocia; corrian en el interprete (RE2 ~52 M instrucciones/s).
+- **Arreglo (`RomAnalyzer.cpp`):** formato `ZLIB` (cabecera valida y Adler-32 al final). Si el bloque lleva delante el microcodigo del RSP, la seccion empieza en el primer codigo de la CPU.
+- Solo 4 de 291 ROM tienen codigo en zlib (la cuarta, Castlevania LoD, genera los mismos simbolos). NREE 2261 -> 3894 funciones y 0,1 M/s; NGME ~2 M/s; N3HE ~0,3 M/s.
+- Verificado: NREE, NGME, N3HE, NGEE y NSME con imagen y sonido. NGME tiene silencios cortos (pendiente de medir a solas).
