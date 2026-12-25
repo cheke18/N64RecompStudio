@@ -362,6 +362,19 @@ namespace
                 primary.secondVotes = 0;
             }
         }
+        // Delante del codigo puede haber datos (Fighting Force 64: empieza 87 KB dentro) o un grupo sin votos: con CIC
+        // conocido basta un grupo del MiB que copia IPL3 que vote con claridad la direccion en la que IPL3 lo deja
+        bool late = false;
+        for (size_t i = 0; cic != 0 && !tlbLinked && i < clusters.size() && clusters[i].start < 0x101000; ++i)
+        {
+            const Vote v = voteBase(rom, clusters[i].start, clusters[i].textEnd);
+            if (!confident(v)) continue;
+            // (codigo enlazado en otra direccion: lo decide lo de siempre)
+            if (v.base - static_cast<uint32_t>(clusters[i].start - 0x1000) == loadAddress && v.votes >= 100 && (i > 0 || clusters[i].start >= 0x11000))
+            { next = i; late = true; }
+            break;
+        }
+        const size_t firstCluster = next;
         for (; next < clusters.size() && !tlbLinked; ++next)
         {
             const Cluster& c = clusters[next];
@@ -371,7 +384,7 @@ namespace
             // Con CIC conocido la base es la de IPL3; si no, se admiten sus desplazamientos (0, 1 o 2 MiB)
             const uint32_t shift = primary.vram - vramOfRom1000;
             const bool bootable = shift == 0 || (cic == 0 && (shift == 0x100000u || shift == 0x200000u));
-            if (next == 0 && c.start < 0x11000 && confident(v) && bootable) { primary.vram = vramOfRom1000; primary.votes = v.votes; primary.secondVotes = v.second; }
+            if (next == firstCluster && (c.start < 0x11000 || late) && confident(v) && bootable) { primary.vram = vramOfRom1000; primary.votes = v.votes; primary.secondVotes = v.second; }
             else if (!(primary.votes && confident(v) && vramOfRom1000 == primary.vram)) break;
             mainEnd = c.textEnd;
         }
@@ -854,7 +867,8 @@ namespace
         if (size < 64 || size > 0x400000u || !packed || packed > rom.n - off - 18) return false;
         const uint8_t* data = rom.d + off + 18;
         auto crcAt = [&](size_t at) { return static_cast<uint16_t>((rom.d[off + at] << 8) | rom.d[off + at + 1]); };
-        if (rncCrc(data, packed) != crcAt(14)) return false;
+        // La suma de los datos comprimidos no se exige: en los cartuchos de Acclaim muchos bloques no la cumplen (NFL
+        // Quarterback Club: el programa entero) y la de lo descomprimido basta para saber que salio bien
         out.clear(); out.reserve(size);
         const bool ok = rom.d[off + 3] == 1 ? Rnc1(data, packed, out, size).run() : rnc2(data, packed, out, size);
         return ok && rncCrc(out.data(), out.size()) == crcAt(12);

@@ -1348,3 +1348,10 @@ Grupos por firma (pendientes):
 - El autoplay (`templates/windows/win_main.inc`) ponia la partida en pausa con Start: imagen quieta y sin sonido. Ademas dejaba el stick inclinado y algunos menus de pausa esperan el mando en reposo.
 - Ahora suelta el stick 6 s despues de cada Start, y `N64_AUTOPLAY=<segundos>` deja de pulsar Start desde ese segundo (`=1` como antes).
 - `win_main.inc` mezcla finales CRLF y LF: `git apply` lo reescribe entero; editarlo conservando cada linea.
+
+## 2026-12-24 — (120) Fighting Force 64: el juego entero corria en el interprete
+
+- **Causa:** su codigo empieza 87 KB dentro del MiB que copia IPL3 y no se detectaba la seccion principal (~33 M instrucciones/s interpretadas).
+- **Arreglo (`RomAnalyzer.cpp`):** con CIC conocido basta un grupo de ese MiB que vote con claridad la direccion de IPL3. En los bloques RNC ya no se exige la suma de los datos comprimidos (la de lo descomprimido basta).
+- Cambian su lista de funciones 9 juegos (NB3E, NCCE, NFFE, NFQE, NQ8E, NQ9E, NQBE, NSUE, NW8E). NFFE queda en 0 M/s y llega a la partida; NQ9E, NSUE, NB3E y NW8E tambien.
+- **Pendiente:** NFL QB Club 2000 y 99 siguen en el interprete (programa RNC enlazado en 0x00100000 + RAM). El parche `nqbe_pendiente.diff` del agente rompia NCYE y NQ9E. World Cup 98 interpreta ~4 M/s (modulo en RAM distinto del capturado).
