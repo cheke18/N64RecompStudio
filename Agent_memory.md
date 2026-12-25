@@ -1433,3 +1433,10 @@ Grupos por firma (pendientes):
 - **Causa:** el menu solo redibuja al leer botones; el hilo de vibracion atiende pedidos continuos y caia en el freno "tras 24 esperas del SI por retrazo, ceder 1 ms", con el candado del SI tomado en cada retrazo: el juego no volvia a leer el mando.
 - **Arreglo (`main.cpp`):** la cuenta del freno vuelve a cero cuando el hilo se bloquea de verdad (cola vacia).
 - Verificado: N3PE llega a la partida (20 fps); NSME, NGEE, NFXE, NKTE, NNCE, NARE, NAYE bien; arm64 sintaxis. No era una regresion del dia.
+
+## 2026-12-25 — (133) Barrido de las 292 ROM y juegos lentos medidos a solas
+
+- Las 292 compilan. Fallos del barrido resueltos en (125)-(132); Battle for Naboo "pantalla lisa" era un fundido.
+- A solas, bien y a su ritmo: California Speed 30, A Bug's Life 60, Cruis'n Exotica 30, World Cup 98 60, Ocarina of Time 20, Sim City 2000 15, Duke Nukem 64 14.4 (estable y sin cortes; falta confirmar el ritmo de consola).
+- Mal: Mace 3 fps, Knife Edge 4 fps (75 M/s de interprete), NBA Courtside acaba en 0 fps.
+- Interprete leve a velocidad completa: World Cup 98 ~4.5 M/s, California Speed ~3.5 M/s.
