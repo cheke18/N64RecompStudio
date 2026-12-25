@@ -40,6 +40,7 @@ struct DrawState {
     uint8_t fog;            // 0 = sin niebla, 1 = factor en el alfa del vertice, 2 = alfa del color de niebla,
                             // 3 = sin niebla: el alfa del color de niebla es el factor de la mezcla con la memoria
     uint8_t primLod;        // PRIM_LOD_FRAC de G_SETPRIMCOLOR
+    uint8_t zMask;          // triangulos translucidos cuyo destino es la imagen Z: solo marcan la plantilla (stencil)
     bool operator==(const DrawState&) const = default;
 };
 // Transformacion de G_VIEWPORT respecto a la pantalla completa, en espacio de recorte: x' = x*sx + w*tx
@@ -1027,7 +1028,7 @@ static bool scratchImage() {
 static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n, const Scissor& scissor) {
     if (g_color8 || scratchImage()) return;
     st.scissor = scissor;
-    g_drawImage = g_paintImage = g_colorImg ? g_colorImg : g_lastColorImg;
+    if (!st.zMask) g_drawImage = g_paintImage = g_colorImg ? g_colorImg : g_lastColorImg;
     if (f.batches.empty() || !(f.batches.back().st == st))
         f.batches.push_back({ (GLint)f.verts.size(), 0, st });
     f.verts.insert(f.verts.end(), v, v + n);
@@ -1063,6 +1064,13 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     st.depthWrite = geoZ && (g_otherL & 0x20u);
     if (!st.depthTest) st.depthCmp = st.depthWrite = 0;
     st.decal = st.depthTest && ((g_otherL >> 10) & 3u) == ZMODE_DECAL;
+    // Con la imagen Z como destino no se pinta nada en pantalla. Mezclando y con prueba de profundidad oscurece la Z (la
+    // acerca) donde pasa: es la sombra por volumen de Pilotwings 64 (caras traseras en la Z y luego las delanteras en
+    // pantalla, que solo quedan donde el volumen corta el suelo). Se emula con la plantilla; sin esto salia todo el volumen negro
+    if (g_depthImg != 0 && g_colorImg == g_depthImg) {
+        if (!st.depthCmp || st.blend != 1) return;
+        st.zMask = 1; st.depthWrite = 0;
+    }
     if (st.depthTest) g_stats.zbTris++;
     GlVertex v[3] = { g_vtxBuf[i0], g_vtxBuf[i1], g_vtxBuf[i2] };
     // Sin correccion de perspectiva el RDP lee las coordenadas de textura a la mitad (letras de V-Rally 99)
@@ -2573,10 +2581,10 @@ void main(){
         glGenRenderbuffers(1, &s_depthRbo);
         glBindRenderbuffer(GL_RENDERBUFFER, s_depthRbo);
         if (reqMsaa > 0 && glRenderbufferStorageMultisample)
-            glRenderbufferStorageMultisample(GL_RENDERBUFFER, reqMsaa, GL_DEPTH_COMPONENT24, fbW, fbH);
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, reqMsaa, GL_DEPTH24_STENCIL8, fbW, fbH);
         else
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, fbW, fbH);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s_depthRbo);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, fbW, fbH);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s_depthRbo);
         s_fboW = fbW; s_fboH = fbH; s_fboMsaa = reqMsaa;
     }
 
@@ -2586,12 +2594,12 @@ void main(){
     glBindFramebuffer(GL_FRAMEBUFFER, useFbo ? s_drawFbo : targetFbo);
     glViewport(vx, vy, vw, vh);
     glUseProgram(g_rcpProg);
-    glDepthMask(GL_TRUE); glClearDepthf(1.f);
+    glDepthMask(GL_TRUE); glClearDepthf(1.f); glStencilMask(0xFFu); glClearStencil(0);
     // Conservando la superficie, cada entrega se dibuja una sola vez (lo translucido se acumularia) y sin borrar el color
     const bool keep = useFbo && s_retain && s_fboRenderedSeq != 0;
     const bool redraw = !keep || s_fboRenderedSeq != s_uploadedSeq;
-    if (useFbo) { glClearColor(0.f, 0.f, 0.f, 1.f); glClear((keep ? 0 : GL_COLOR_BUFFER_BIT) | GL_DEPTH_BUFFER_BIT); }
-    else glClear(GL_DEPTH_BUFFER_BIT);
+    if (useFbo) { glClearColor(0.f, 0.f, 0.f, 1.f); glClear((keep ? 0 : GL_COLOR_BUFFER_BIT) | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT); }
+    else glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     glFrontFace(GL_CCW); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     auto color = [](GLint loc, uint32_t c) { glUniform4f(loc, ((c>>24)&255u)/255.f, ((c>>16)&255u)/255.f, ((c>>8)&255u)/255.f, (c&255u)/255.f); };
     // Solo se cambia en GL lo que difiere del lote anterior
@@ -2601,12 +2609,21 @@ void main(){
     // adelantarlas un poco para que no se alternen con ella (parpadeo)
     glPolygonOffset(-2.0f, -2.0f);
     glEnable(GL_SCISSOR_TEST);
+    bool zMasked = false;  // ya hay pixeles marcados: ahi la Z de la consola quedo delante de todo y la prueba falla
     if (redraw) for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
         if (!prev || !(s.scissor == prev->scissor)) {
             const int x0 = (int)std::lround(s.scissor.x0 / 65535.f * vw), x1 = (int)std::lround(s.scissor.x1 / 65535.f * vw);
             const int y0 = (int)std::lround(s.scissor.y0 / 65535.f * vh), y1 = (int)std::lround(s.scissor.y1 / 65535.f * vh);
             glScissor(vx + x0, vy + vh - y1, std::max(0, x1 - x0), std::max(0, y1 - y0));  // GL cuenta desde abajo
+        }
+        if (s.zMask) {
+            glEnable(GL_STENCIL_TEST); glStencilFunc(GL_ALWAYS, 1, 0xFFu); glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE); zMasked = true;
+        } else {
+            if (prev && prev->zMask) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            if (zMasked && s.depthCmp) { glEnable(GL_STENCIL_TEST); glStencilFunc(GL_EQUAL, 0, 0xFFu); glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP); }
+            else glDisable(GL_STENCIL_TEST);
         }
         if (!prev || s.depthTest != prev->depthTest) { if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
         if (!prev || s.depthCmp != prev->depthCmp) {
@@ -2652,6 +2669,7 @@ void main(){
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
     glDisable(GL_POLYGON_OFFSET_FILL); glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 #ifdef N64_WINDOWS
     glDisable(0x864Fu);
 #endif

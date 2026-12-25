@@ -1480,3 +1480,8 @@ Grupos por firma (pendientes):
 - **Causa 2:** `G_FILLRECT` en 1 ciclo con un combinador que lee textura salia blanco.
 - **Arreglo (`rcp_hle.cpp`):** `rasterScratch` dibuja esos triangulos por software en la RDRAM; el relleno toma el texel (0,0) de la tesela 0 (lectura del hardware, sin comparar con consola).
 - Verificado: cabezas visibles en NP3E y NPOE, sin lineas; NSME 30, NGEE 60, NFXE 30, NKTE 30, CZLE 20; sintaxis arm64.
+
+## 2026-12-25 - (141) Pilotwings 64: un bloque negro en el suelo (sombra por volumen)
+- **Causa:** el juego dibuja el volumen de sombra con la imagen Z como destino; `rcp_hle` lo pintaba en pantalla.
+- **Arreglo (`rcp_hle.cpp`, `windows/compat/GLES3/gl3.h`):** esos triangulos mezclados con prueba de profundidad solo marcan la plantilla (stencil); ahi las siguientes pruebas fallan. La superficie pasa a `GL_DEPTH24_STENCIL8`.
+- Verificado: NPWE sin bloque negro en ala delta y girocoptero; NSME, NGEE, NFXE, NKTE bien; sintaxis arm64. Sin ver la sombra en vuelo alto ni probar Android/Quest.
