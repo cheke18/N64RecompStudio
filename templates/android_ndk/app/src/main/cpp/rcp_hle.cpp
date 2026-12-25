@@ -1624,7 +1624,8 @@ extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
 }
 
 // La seccion de datos del microcodigo lleva su nombre: "RSP SW Version: 2.0..." (Fast3D),
-// "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2)
+// "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2). El S2DEX2 de Zelda pone otra cosa en
+// lugar de "ucode" ("RSP Gfx[Safe] S2DEX"), asi que la marca es solo "RSP Gfx": la primera es la del microcodigo cargado
 static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     g_s2dex = g_lineUcode = g_cbfd = g_flx = false;
     if (data == 0) return UCODE_FAST3D;
@@ -1632,11 +1633,13 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     if (data + size > 0x00800000u) return UCODE_FAST3D;
     char text[0x1000];
     for (uint32_t i = 0; i < size; ++i) { const uint8_t c = rdByte(rdram, data + i); text[i] = (c >= 32 && c < 127) ? (char)c : '\n'; }
-    const char tag[] = "RSP Gfx ucode ";
+    const char tag[] = "RSP Gfx";
     const char* end = text + size;
     const char* found = std::search(text, const_cast<char*>(end), tag, tag + sizeof(tag) - 1);
     if (found == end) return UCODE_FAST3D;
-    const std::string name(found + sizeof(tag) - 1, std::find(found, end, '\n'));
+    const char* from = found + sizeof(tag) - 1;
+    if (end - from > 7 && std::string(from, 7) == " ucode ") from += 7;
+    const std::string name(from, std::find(from, end, '\n'));
     g_s2dex = name.find("S2DEX") != std::string::npos;
     // Solo Conker carga F3DEXBG, y su otro microcodigo ("F3DEX.NoN", el que pone a mitad de la lista) usa las mismas ordenes
     static bool s_conker = false;
@@ -1788,7 +1791,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (stream) {
             if (op >= 0x08u && op <= 0x0Fu) { rdpTriangle(frame, g_stream.data() + (pc - 8u) / 4u); pc += rdpTriangleWords(op) * 4u - 8u; continue; }
         } else if (f2 && op == 0xDDu) {  // G_LOAD_UCODE: cambia de microcodigo a mitad de la lista (S2DEX <-> F3DEX2)
-            const Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
+            Ucode next = detectUcode(rdram, resolveAddr(g_rdpHalf1), (w0 & 0xFFFFu) + 1u);
+            // Uno sin nombre conocido no puede dejar la lista como Fast3D: ya no se seguirian ni sus G_DL ni la vuelta a F3DEX2
+            if (next == UCODE_FAST3D) next = UCODE_F3DEX2;
             f2 = next == UCODE_F3DEX2; ex = next == UCODE_F3DEX; g_f3dex2 = f2;
             g_clipRatio = f2 ? 2.f : 1.f;
         } else if (f2 && g_s2dex && op >= 0x01u && op <= 0x0Bu) {  // objetos 2D: fondos y carga de paletas

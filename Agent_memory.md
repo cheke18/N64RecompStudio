@@ -1460,3 +1460,8 @@ Grupos por firma (pendientes):
 - **Arreglo:** `AndroidExporter.cpp` (`idlePollPath` + `n64_spin_yield`) y `RomAnalyzer.cpp` (`findTableSegments`).
 - Verificado: NKEE 60 fps sin cortes, interprete ~72 -> 0.3 M/s; NSME, NGEE, NFXE, NKTE y NNBE bien. Las secciones cambian en 10 de 292 ROM (solo se anaden).
 - Ojo: la cesion de turno nueva no se ha barrido en todo el catalogo.
+
+## 2026-12-25 - (137) Ocarina of Time: la narracion del principio salia ilegible y la casa de Link en negro
+- **Causa:** el S2DEX2 de Zelda se anuncia como "RSP Gfx[Safe] S2DEX" y `detectUcode` solo aceptaba "RSP Gfx ucode ". Tras `G_LOAD_UCODE` el resto de la lista se leia como Fast3D (sin `G_DL` ni vuelta a F3DZEX2).
+- **Arreglo (`rcp_hle.cpp`):** la marca es "RSP Gfx"; un microcodigo sin identificar cargado a mitad de lista se trata como F3DEX2.
+- Verificado: CZLE narracion legible, casa de Link visible en intro y partida (20 fps), pausa bien; NSME 30, NGEE 60, NFXE 30, NKTE 30; sintaxis arm64. Sin probar otras salas prerenderizadas (tiendas, Mercado).
