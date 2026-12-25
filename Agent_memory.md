@@ -1446,3 +1446,10 @@ Grupos por firma (pendientes):
 - **Causa:** su temporizador periodico de 1 ms siempre estaba vencido y la espera de (116, DK64) retenia cada retrazo los 100 ms del tope.
 - **Arreglo (`main.cpp`, `fastPeriodic`):** los periodicos de menos de 16 ms no retienen el retrazo.
 - Verificado: NMEE 30 fps con audio; NSME, NGEE, NFXE, NKTE y NDOE bien; arm64 sintaxis. Era una regresion de (116).
+
+## 2026-12-25 — (135) NBA Courtside: muy lento y luego 0 fps
+
+- **Causa 1 (`RomAnalyzer.cpp`):** el arranque emulado descartaba el codigo fijo que IPL3 deja en RAM lejos del arranque (libultra, motor y tablas de saltos); 96 rutinas iban al interprete.
+- **Causa 2 (`main.cpp`, tabla `k16k`):** su EEPROM es de 16 Kbit; declarada de 4 Kbit se colgaba en "Initializing Controller Pak". Ajuste de hardware por cartucho (`NNB`).
+- Verificado: NNBE llega a la partida a 30 fps con audio (interprete ~27 -> ~2 M/s); en las 292 ROM solo cambian sus simbolos; NSME, NGEE, NFXE, NKTE bien; arm64 sintaxis.
+- Queda una ventana de unos 5 s casi sin imagen ni audio en el primer arranque.

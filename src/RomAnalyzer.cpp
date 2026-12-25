@@ -1466,7 +1466,8 @@ std::string RomAnalyzer::addBootSnapshotSections(const uint8_t* data, size_t siz
     const size_t boot = header_.loadAddress & 0x7FFFFFu;
 
     std::vector<Cluster> changed, unchanged;
-    for (const Cluster& c : findCodeClusters(ram, 0x400, 2))
+    const std::vector<Cluster> found = findCodeClusters(ram, 0x400, 2);
+    for (const Cluster& c : found)
     {
         const auto first = std::lower_bound(snap.executed.begin(), snap.executed.end(), static_cast<uint32_t>(c.start));
         const auto last = std::lower_bound(first, snap.executed.end(), static_cast<uint32_t>(c.textEnd));
@@ -1512,18 +1513,37 @@ std::string RomAnalyzer::addBootSnapshotSections(const uint8_t* data, size_t siz
         if (vram <= primary.textEnd + 0x8000u && end > primary.textEnd) primary.textEnd = end;
     }
 
+    // Lo que IPL3 deja en RAM lejos del arranque y no cambia (NBA Courtside: libultra, el motor y las tablas de saltos,
+    // detras del codigo descomprimido) tambien es programa: secciones con los bytes de la propia ROM
+    std::vector<Cluster> resident;
+    for (const Cluster& c : unchanged)
+    {
+        const uint32_t vram = 0x80000000u + static_cast<uint32_t>(c.start), end = 0x80000000u + static_cast<uint32_t>(c.textEnd);
+        if (std::none_of(sections_.begin(), sections_.end(),
+                [&](const CodeSection& s) { return s.recompile && !s.overlay && vram < s.textEnd && s.vram < end; }))
+            resident.push_back(c);
+    }
+
+    // Codigo sin ejecutar durante el arranque que llena sin huecos el espacio entre dos tramos: es el mismo programa
+    auto bridged = [&](size_t from, size_t to) {
+        for (const Cluster& c : found)
+            if (c.textEnd > from && c.start <= from + 0x100) from = c.textEnd;
+        return from + 0x100 >= to;
+    };
     uint32_t block = 0;
     for (const CodeSection& s : sections_) block = (std::max)(block, s.block);
     size_t added = 0, bytes = 0;
     for (size_t i = 0; i < changed.size() && added < 32;)
     {
         size_t j = i;
-        while (j + 1 < changed.size() && changed[j + 1].start <= changed[j].textEnd + 0x8000) ++j;
+        while (j + 1 < changed.size() && (changed[j + 1].start <= changed[j].textEnd + 0x8000 || bridged(changed[j].textEnd, changed[j + 1].start))) ++j;
         const size_t start = changed[i].start & ~static_cast<size_t>(15), end = (changed[j].textEnd + 15) & ~static_cast<size_t>(15);
         i = j + 1;
         // Detras del codigo van sus datos de solo lectura (tablas de saltos)
         size_t tail = (std::min)(end + 0x40000, ram.n);
         if (i < changed.size()) tail = (std::min)(tail, (std::max)(end, changed[i].start & ~static_cast<size_t>(15)));
+        for (const Cluster& c : resident)
+            if (c.start >= end) tail = (std::min)(tail, (std::max)(end, c.start & ~static_cast<size_t>(15)));
         if (end <= start || tail < end) continue;
         if (recompRom_.empty()) recompRom_.assign(data, data + size);
         recompRom_.resize((recompRom_.size() + 15u) & ~static_cast<size_t>(15), 0);
@@ -1533,7 +1553,33 @@ std::string RomAnalyzer::addBootSnapshotSections(const uint8_t* data, size_t siz
         s.textEnd = 0x80000000u + static_cast<uint32_t>(end);
         s.size = static_cast<uint32_t>(tail - start) & ~3u;
         s.block = ++block;
-        recompRom_.insert(recompRom_.end(), ram.d + start, ram.d + start + s.size);
+        // Detras del ultimo bloque va ademas la RAM hasta los datos del programa fijo: N64Recomp lee las tablas de saltos a
+        // la misma distancia de la funcion en la imagen que en memoria
+        size_t stored = s.size;
+        if (i >= changed.size() && !resident.empty() && resident.back().textEnd > end)
+            stored = (std::max)(stored, (std::min)(resident.back().textEnd + 0x40000, ram.n) - start);
+        recompRom_.insert(recompRom_.end(), ram.d + start, ram.d + start + stored);
+        sections_.push_back(s);
+        ++added;
+        bytes += end - start;
+    }
+    for (size_t i = 0; i < resident.size() && added < 32;)
+    {
+        size_t j = i;
+        while (j + 1 < resident.size() && resident[j + 1].start <= resident[j].textEnd + 0x8000) ++j;
+        const size_t start = resident[i].start & ~static_cast<size_t>(15), end = (resident[j].textEnd + 15) & ~static_cast<size_t>(15);
+        i = j + 1;
+        size_t tail = (std::min)(end + 0x40000, boot + 0x100000u);
+        if (i < resident.size()) tail = (std::min)(tail, (std::max)(end, resident[i].start & ~static_cast<size_t>(15)));
+        for (const Cluster& c : changed)
+            if (c.start >= end) tail = (std::min)(tail, (std::max)(end, c.start & ~static_cast<size_t>(15)));
+        CodeSection s;
+        s.rom = static_cast<uint32_t>(0x1000 + (start - boot));
+        s.vram = 0x80000000u + static_cast<uint32_t>(start);
+        s.textEnd = 0x80000000u + static_cast<uint32_t>(end);
+        s.size = static_cast<uint32_t>(tail - start) & ~3u;
+        if (tail < end || s.rom + static_cast<size_t>(s.size) > rom.n) continue;
+        if (recompRom_.empty()) recompRom_.assign(data, data + size);
         sections_.push_back(s);
         ++added;
         bytes += end - start;
