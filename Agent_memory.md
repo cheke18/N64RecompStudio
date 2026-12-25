@@ -1474,3 +1474,9 @@ Grupos por firma (pendientes):
 ## 2026-12-25 - (139) Guion de botones para probar partidas en menus (solo Windows, pruebas)
 - `N64_AUTOPLAY=1 N64_GUION=<ruta ABSOLUTA>`: lineas `segundo duracion botones [x y]` (A B Z S L R CU CD CL CR DU DD DL DR, `+` para juntar, `-` ninguno). Manda sobre la pulsacion automatica (`win_main.inc`).
 - Smash (NALE): `9 S`, `11/13/15 A`, `22 0.45 - 0 80`, `27 A`, `30 S` llega al combate; combate y fase de dianas bien, 60 fps, silencio 0.
+
+## 2026-12-25 - (140) Pokemon Stadium y Stadium 2: ruido y lineas blancas en el marcador del combate
+- **Causa 1:** la cabeza 3D del Pokemon se dibuja una sola vez en una imagen de 32x32 que el VI no muestra; `scratchImage()` descartaba los triangulos y la textura se leia de RDRAM sin escribir.
+- **Causa 2:** `G_FILLRECT` en 1 ciclo con un combinador que lee textura salia blanco.
+- **Arreglo (`rcp_hle.cpp`):** `rasterScratch` dibuja esos triangulos por software en la RDRAM; el relleno toma el texel (0,0) de la tesela 0 (lectura del hardware, sin comparar con consola).
+- Verificado: cabezas visibles en NP3E y NPOE, sin lineas; NSME 30, NGEE 60, NFXE 30, NKTE 30, CZLE 20; sintaxis arm64.

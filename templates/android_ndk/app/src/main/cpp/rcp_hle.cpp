@@ -1014,8 +1014,11 @@ static bool g_mirrorScreen = false, g_screenTris = false, g_lastScreenTris = fal
 // Imagen de 8 bits (indices de paleta): el VI no la puede mostrar, solo se escribe en la RDRAM
 static bool g_color8 = false;
 
+static bool g_scratchClearDepth = true;  // imagen de color o Z nueva: la profundidad de rasterScratch empieza en limpio
+
 // Imagen diminuta que el VI nunca muestra (una textura que el juego prepara: Conker usa 64x64): aqui solo hay una
-// superficie y lo dibujado alli salia como un recuadro en la esquina de la pantalla
+// superficie y lo dibujado alli salia como un recuadro en la esquina de la pantalla. Sus triangulos se rasterizan en la
+// RDRAM (rasterScratch)
 static bool scratchImage() {
     if (!g_colorImg || !g_colorWidth || g_colorWidth > 128u || g_colorWidth >= g_screenWidth.load()) return false;
     return !shownImage(g_colorImg);
@@ -1040,6 +1043,8 @@ static Scissor clipToViewport(Scissor s) {
     s.y0 = std::max(s.y0, part((1.f - g_viewport.ty - ry) * 0.5f)); s.y1 = std::min(s.y1, part((1.f - g_viewport.ty + ry) * 0.5f));
     return s;
 }
+
+static void rasterScratch(const DrawState& st, const GlVertex* v);
 
 static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     if (!(i0>=0) || i0>=64 || !(i1>=0) || i1>=64 || !(i2>=0) || i2>=64) return;
@@ -1085,7 +1090,8 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
             q.v = (q.v * st2 - t.ult / 4.f + half) / g_texH;
         }
     }
-    appendVerts(f, st, v, 3, clipToViewport(g_scissor));
+    if (scratchImage()) rasterScratch(st, v);
+    else appendVerts(f, st, v, 3, clipToViewport(g_scissor));
 }
 
 // Dos triangulos que cubren [x0,x1] x [y0,y1] en pixeles de la N64
@@ -1218,8 +1224,10 @@ static void writePixel16(uint8_t* ram, uint32_t x, uint32_t y, uint16_t value) {
     if (at + 2u <= 0x00800000u) *reinterpret_cast<uint16_t*>(ram + ((uint32_t)at ^ 2u)) = value;
 }
 
-// Un pixel del RDP escrito en la RDRAM: los dos ciclos del combinador, las pruebas de alfa y la mezcla
-static void writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[4]) {
+// Un pixel del RDP escrito en la RDRAM: los dos ciclos del combinador, las pruebas de alfa y la mezcla. Los triangulos
+// traen ademas su sombreado, el segundo texel y la niebla. Devuelve false si el pixel se descarta
+static bool writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[4], const float* shade = nullptr,
+                          const float* tex1 = nullptr, const DrawState* fog = nullptr) {
     const uint32_t cyc = cycleType();
     const float prim[4] = { (g_primColor >> 24) / 255.f, ((g_primColor >> 16) & 255u) / 255.f, ((g_primColor >> 8) & 255u) / 255.f, (g_primColor & 255u) / 255.f };
     const float env[4] = { (g_envColor >> 24) / 255.f, ((g_envColor >> 16) & 255u) / 255.f, ((g_envColor >> 8) & 255u) / 255.f, (g_envColor & 255u) / 255.f };
@@ -1230,18 +1238,23 @@ static void writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[
     const uint32_t ac[2][4] = { { (g_cc0 >> 12) & 7u, (g_cc1 >> 12) & 7u, (g_cc0 >> 9) & 7u, (g_cc1 >> 9) & 7u },
                                 { (g_cc1 >> 21) & 7u, (g_cc1 >> 3) & 7u, (g_cc1 >> 18) & 7u, g_cc1 & 7u } };
     float out[4] = { tex[0], tex[1], tex[2], tex[3] };
+    const float white[4] = { 1.f, 1.f, 1.f, 1.f };
+    if (!shade) shade = white;
+    if (!tex1) tex1 = tex;
     if (cyc != 2u) {
         float comb[4] = { 0.f, 0.f, 0.f, 0.f };
         for (uint32_t pass = 0; pass <= (cyc == 1u ? 1u : 0u); ++pass) {
+            const float* t0 = pass ? tex1 : tex;  // en el 2o ciclo los texeles van cambiados
+            const float* t1 = pass ? tex : tex1;
             auto color = [&](uint32_t i, int ch) {
-                switch (i) { case 0: return comb[ch]; case 1: case 2: return tex[ch]; case 3: return prim[ch]; case 4: return 1.f; case 5: return env[ch]; default: return 0.f; }
+                switch (i) { case 0: return comb[ch]; case 1: return t0[ch]; case 2: return t1[ch]; case 3: return prim[ch]; case 4: return shade[ch]; case 5: return env[ch]; default: return 0.f; }
             };
             auto alpha = [&](uint32_t i) {
-                switch (i) { case 0: return comb[3]; case 1: case 2: return tex[3]; case 3: return prim[3]; case 4: return 1.f; case 5: return env[3]; case 6: return 1.f; default: return 0.f; }
+                switch (i) { case 0: return comb[3]; case 1: return t0[3]; case 2: return t1[3]; case 3: return prim[3]; case 4: return shade[3]; case 5: return env[3]; case 6: return 1.f; default: return 0.f; }
             };
             auto factor = [&](uint32_t i, int ch) {
                 if (i < 6u) return color(i, ch);
-                switch (i) { case 7: return comb[3]; case 8: case 9: return tex[3]; case 10: return prim[3]; case 11: return 1.f; case 12: return env[3]; case 14: return lod; default: return 0.f; }
+                switch (i) { case 7: return comb[3]; case 8: return t0[3]; case 9: return t1[3]; case 10: return prim[3]; case 11: return shade[3]; case 12: return env[3]; case 14: return lod; default: return 0.f; }
             };
             float next[4];
             for (int ch = 0; ch < 3; ++ch) {
@@ -1254,18 +1267,119 @@ static void writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[
             std::copy(next, next + 4, comb);
         }
         std::copy(comb, comb + 4, out);
-        if ((g_otherL & 0x1000u) && out[3] < 0.5f) return;                          // CVG_X_ALPHA
-        if ((g_otherL & 3u) == 1u && out[3] * 255.f < (float)(g_blendColor & 255u)) return;
+        if ((g_otherL & 0x1000u) && out[3] < 0.5f) return false;                    // CVG_X_ALPHA
+        if ((g_otherL & 3u) == 1u && out[3] * 255.f < (float)(g_blendColor & 255u)) return false;
+        if (fog && (fog->fog == 1 || fog->fog == 2))
+            for (int ch = 0; ch < 3; ++ch)
+                out[ch] += (((fog->fogColor >> (24 - 8 * ch)) & 255u) / 255.f - out[ch]) * (fog->fog == 1 ? shade[3] : (fog->fogColor & 255u) / 255.f);
         if (g_otherL & 0x4000u) {                                                      // FORCE_BL: mezcla por alfa
             const uint64_t at = g_colorImg + ((uint64_t)y * g_colorWidth + x) * 2u;
-            if (at + 2u > 0x00800000u) return;
+            if (at + 2u > 0x00800000u) return false;
             const uint32_t old = from5551(*reinterpret_cast<const uint16_t*>(ram + ((uint32_t)at ^ 2u)));
             for (int ch = 0; ch < 3; ++ch) out[ch] = out[ch] * out[3] + ((old >> (8 * ch)) & 255u) / 255.f * (1.f - out[3]);
         }
         out[3] = 1.f;
-    } else if ((g_otherL & 3u) == 1u && out[3] < 0.5f) return;
+    } else if ((g_otherL & 3u) == 1u && out[3] < 0.5f) return false;
     writePixel16(ram, (uint32_t)x, (uint32_t)y, (uint16_t)(((uint32_t)(out[0] * 31.f + 0.5f) << 11) | ((uint32_t)(out[1] * 31.f + 0.5f) << 6)
                                                        | ((uint32_t)(out[2] * 31.f + 0.5f) << 1) | (out[3] >= 0.5f ? 1u : 0u)));
+    return true;
+}
+
+// El relleno que precede a lo que se compone en la imagen: se escribe con lo primero que se dibuja encima
+static void flushOffFill(uint8_t* ram) {
+    if (!g_offFill.pending || g_offFill.image != g_colorImg) return;
+    for (int y = g_offFill.y0; y <= g_offFill.y1; ++y)
+        for (int x = g_offFill.x0; x <= g_offFill.x1 && x < (int)g_colorWidth; ++x)
+            writePixel16(ram, (uint32_t)x, (uint32_t)y, (uint16_t)((x & 1) ? g_offFill.word : g_offFill.word >> 16));
+    g_offFill.pending = false;
+}
+
+// Muestra de una textura de la cache, con su envoltura y su filtro, como la haria la GPU
+static void sampleTexture(int slot, float u, float v, float out[4]) {
+    if (!slot) { out[0] = out[1] = out[2] = out[3] = 1.f; return; }
+    const TexImage& im = g_textures[slot - 1];
+    auto wrapAt = [](int c, int n, uint8_t mode) {
+        if (mode == 2) return std::min(std::max(c, 0), n - 1);
+        if (mode == 1) { const int m = ((c % (2 * n)) + 2 * n) % (2 * n); return m < n ? m : 2 * n - 1 - m; }
+        return ((c % n) + n) % n;
+    };
+    const float x = std::max(-65536.f, std::min(65536.f, u * im.w - (im.linear ? 0.5f : 0.f)));
+    const float y = std::max(-65536.f, std::min(65536.f, v * im.h - (im.linear ? 0.5f : 0.f)));
+    const int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+    const float fx = im.linear ? x - x0 : 0.f, fy = im.linear ? y - y0 : 0.f;
+    const float weight[4] = { (1.f - fx) * (1.f - fy), fx * (1.f - fy), (1.f - fx) * fy, fx * fy };
+    out[0] = out[1] = out[2] = out[3] = 0.f;
+    for (int k = 0; k < 4; ++k) {
+        if (weight[k] == 0.f) continue;
+        const uint32_t texel = im.rgba[(size_t)wrapAt(y0 + (k >> 1), im.h, im.wrapT) * im.w + wrapAt(x0 + (k & 1), im.w, im.wrapS)];
+        for (int ch = 0; ch < 4; ++ch) out[ch] += ((texel >> (8 * ch)) & 255u) / 255.f * weight[k];
+    }
+}
+
+// Un triangulo en una imagen diminuta que el juego usara despues como textura (Pokemon Stadium dibuja asi, una sola vez,
+// la cabeza del entrenador del marcador): la GPU no lo deja en la RDRAM, de donde se lee. La profundidad va aparte
+static void rasterScratch(const DrawState& st, const GlVertex* v) {
+    if (!g_color16 || !g_taskRdram || g_colorImg == g_depthImg || g_colorImg == g_lastDepthImg || cycleType() == 3u) return;
+    uint8_t* ram = const_cast<uint8_t*>(g_taskRdram);
+    static std::vector<float> s_depth;
+    const int width = (int)g_colorWidth, maxRows = 256;
+    if (g_scratchClearDepth) { g_scratchClearDepth = false; s_depth.assign((size_t)width * maxRows, 2.f); }
+    if (s_depth.size() < (size_t)width * maxRows) return;
+    // Recorte contra el plano cercano (w > 0)
+    GlVertex poly[4];
+    int count = 0;
+    for (int i = 0; i < 3; ++i) {
+        const GlVertex& a = v[i];
+        const GlVertex& b = v[(i + 1) % 3];
+        const float da = a.w - 0.001f, db = b.w - 0.001f;
+        if (da >= 0.f) poly[count++] = a;
+        if ((da >= 0.f) != (db >= 0.f)) {
+            const float k = da / (da - db);
+            GlVertex m = a;
+            float* out = &m.x;
+            for (size_t n = 0; n < sizeof(GlVertex) / sizeof(float); ++n) out[n] = (&a.x)[n] + ((&b.x)[n] - (&a.x)[n]) * k;
+            poly[count++] = m;
+        }
+    }
+    for (int tri = 1; tri + 1 < count; ++tri) {
+        const GlVertex* p[3] = { &poly[0], &poly[tri], &poly[tri + 1] };
+        float sx[3], sy[3], iw[3];
+        for (int i = 0; i < 3; ++i) {
+            iw[i] = 1.f / p[i]->w;
+            sx[i] = (p[i]->x * iw[i] + 1.f) * g_screenW * 0.5f;
+            sy[i] = (1.f - p[i]->y * iw[i]) * g_screenH * 0.5f;
+        }
+        const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+        if (std::fabs(area) < 1e-6f || (st.cull == 1 && area < 0.f) || (st.cull == 2 && area > 0.f)) continue;  // cara delantera: antihoraria
+        const float lowX = std::min({ sx[0], sx[1], sx[2] }), highX = std::max({ sx[0], sx[1], sx[2] });
+        const float lowY = std::min({ sy[0], sy[1], sy[2] }), highY = std::max({ sy[0], sy[1], sy[2] });
+        const int left = std::max({ (int)std::floor(std::max(lowX, 0.f)), g_scissorPx.x0, 0 });
+        const int right = std::min({ (int)std::ceil(std::min(highX, 4096.f)), width, g_scissorPx.x1 });
+        const int top = std::max({ (int)std::floor(std::max(lowY, 0.f)), g_scissorPx.y0, 0 });
+        const int bottom = std::min({ (int)std::ceil(std::min(highY, 4096.f)), maxRows, g_scissorPx.y1 });
+        if (left >= right || top >= bottom) continue;
+        flushOffFill(ram);
+        for (int y = top; y < bottom; ++y)
+            for (int x = left; x < right; ++x) {
+                const float px = x + 0.5f, py = y + 0.5f;
+                float b[3];
+                b[0] = ((sx[2] - sx[1]) * (py - sy[1]) - (sy[2] - sy[1]) * (px - sx[1])) / area;
+                b[1] = ((sx[0] - sx[2]) * (py - sy[2]) - (sy[0] - sy[2]) * (px - sx[2])) / area;
+                b[2] = 1.f - b[0] - b[1];
+                if (b[0] < -1e-5f || b[1] < -1e-5f || b[2] < -1e-5f) continue;
+                const float z = b[0] * p[0]->z * iw[0] + b[1] * p[1]->z * iw[1] + b[2] * p[2]->z * iw[2];
+                float& depth = s_depth[(size_t)y * width + x];
+                if (st.depthCmp && z > depth + (st.decal ? 0.002f : 0.f)) continue;
+                const float q[3] = { b[0] * iw[0], b[1] * iw[1], b[2] * iw[2] };
+                const float norm = 1.f / (q[0] + q[1] + q[2]);
+                auto at = [&](float GlVertex::*m) { return (q[0] * (p[0]->*m) + q[1] * (p[1]->*m) + q[2] * (p[2]->*m)) * norm; };
+                const float shade[4] = { at(&GlVertex::r), at(&GlVertex::g), at(&GlVertex::b), at(&GlVertex::a) };
+                float tex[4], tex1[4];
+                sampleTexture(st.tex, at(&GlVertex::u), at(&GlVertex::v), tex);
+                if (st.tex1) sampleTexture(st.tex1, at(&GlVertex::u1), at(&GlVertex::v1), tex1);
+                if (writeCombined(ram, (uint32_t)x, (uint32_t)y, tex, shade, st.tex1 ? tex1 : nullptr, &st) && st.depthWrite) depth = z;
+            }
+    }
 }
 
 static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_t st0, uint32_t step, bool flip) {
@@ -1280,12 +1394,7 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
     // de mas tras la imagen (Mario Tennis: borraba la cabecera del bloque siguiente de su monticulo y el juego se colgaba)
     const int left = std::max((int)x0, g_scissorPx.x0), right = std::min({ (int)std::ceil(x1), (int)g_colorWidth, g_scissorPx.x1 });
     const int top = std::max((int)y0, g_scissorPx.y0), bottom = std::min({ (int)std::ceil(y1), 1024, g_scissorPx.y1 });
-    if (g_offFill.pending && g_offFill.image == g_colorImg) {  // el fondo, solo en imagenes que se componen asi
-        for (int y = g_offFill.y0; y <= g_offFill.y1; ++y)
-            for (int x = g_offFill.x0; x <= g_offFill.x1 && x < (int)g_colorWidth; ++x)
-                writePixel16(ram, (uint32_t)x, (uint32_t)y, (uint16_t)((x & 1) ? g_offFill.word : g_offFill.word >> 16));
-        g_offFill.pending = false;
-    }
+    flushOffFill(ram);  // el fondo, solo en imagenes que se componen asi
     const int tile = (int)((w1 >> 24) & 7u);
     const float s0 = (int16_t)(st0 >> 16) / 32.f, t0 = (int16_t)(st0 & 0xFFFFu) / 32.f;
     const float dsdx = (int16_t)(step >> 16) / 1024.f / (cyc == 2u ? 4.f : 1.f), dtdy = (int16_t)(step & 0xFFFFu) / 1024.f;
@@ -2144,6 +2253,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xFFu) {  // G_SETCIMG: el ancho da la resolucion de los rectangulos (320x240 o 640x480)
             if (resolveAddr(w1) != g_colorImg) { keepRenderedImage(frame, rdram); g_imageFrom = frame.verts.size(); }
             g_colorImg = resolveAddr(w1);
+            g_scratchClearDepth = true;
             const uint32_t width = (w0 & 0xFFFu) + 1u;
             g_colorWidth = width;
             g_color32 = ((w0 >> 19) & 3u) == 3u;
@@ -2168,6 +2278,14 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (g_color32) { r = (g_fillWord >> 24) / 255.f; g = ((g_fillWord >> 16) & 0xFFu) / 255.f; b = ((g_fillWord >> 8) & 0xFFu) / 255.f; }  // Quake II: sin esto, el negro salia azul
             if (cycleType() >= 2u) { x1 += 1.f; y1 += 1.f; st.cc0 = CC_SHADE0; st.cc1 = CC_SHADE1; }  // relleno: borde incluido
             else { st = rdpState(); r = g = b = 1.f; }  // en 1 o 2 ciclos pasa por el combinador (fundidos)
+            float u = 0.f, v = 0.f;
+            // Sin coordenadas propias, el RDP lee ahi el texel (0, 0) de la tesela 0. Pokemon Stadium 2 rellena asi los
+            // bordes del marcador con la ultima letra cargada (transparente): con blanco salian lineas sueltas
+            if (cycleType() < 2u && combinerUsesTexel(g_cc0, g_cc1, cycleType() == 1u ? 2 : 1)) {
+                st.tex = resolveTexture(0, true);
+                u = (0.5f - g_tiles[0].uls / 4.f) / g_texW; v = (0.5f - g_tiles[0].ult / 4.f) / g_texH;
+                g_texDirty = true;
+            }
             const uint32_t painted = g_paintImage;
             if (cycleType() >= 2u && painted != 0 && g_colorImg != painted && x0 <= 1.f && x1 >= g_screenW - 2.f) {
                 if (nextImage != g_colorImg) { nextImage = g_colorImg; nextFrom = frame.verts.size(); nextTop = y0; nextBottom = y1; }
@@ -2175,7 +2293,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             }
             const bool combined = cycleType() < 2u;
             pushRect(frame, st, x0, y0, x1, y1, [&](float x, float y) {
-                GlVertex q = screenVertex(x, y, r, g, b, 0.f, 0.f);
+                GlVertex q = screenVertex(x, y, r, g, b, u, v);
                 if (combined) noShade(q);
                 return q;
             });
