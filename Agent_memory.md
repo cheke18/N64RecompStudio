@@ -1490,3 +1490,8 @@ Grupos por firma (pendientes):
 - **Causa:** el juego pinta el campo una vez, lo copia con el RDP desde un framebuffer a otra imagen y lo repone como fondo; la GPU no escribe en la RDRAM y la copia salia negra.
 - **Arreglo (`rcp_hle.cpp`):** la reposicion de triangulos de (131, Triple Play) vale tambien para copias de pantalla entera desde un framebuffer y copias de copias; las copias a la imagen Z ya no se pintan.
 - Verificado: NMFE con campo en golpe y pausa, 30 fps; NSME, NGEE, NFXE, NKTE, N3PE, NVGE bien; sintaxis arm64. Sin cubrir: una transicion que lee la copia como imagen de 304 de ancho; sin probar en tablet ni Quest.
+
+## 2026-12-26 - (143) Hot Wheels Turbo Racing: coches transparentes y sin pista
+- **Causa:** con `ALPHA_CVG_SEL` y sin `CVG_X_ALPHA` el alfa que se compara es la cobertura; `rcp_hle` recortaba con el del combinador, que ahi es la niebla (0), y solo quedaba la capa translucida.
+- **Arreglo (`rcp_hle.cpp`, `rdpState`):** en ese modo no se recorta.
+- Verificado: NHWE opaco y con pista; NSME, NGEE, NFXE, NKTE bien (con las plantillas previas a 142); sintaxis arm64. Es un cambio general: vigilar recortes en el resto del catalogo.

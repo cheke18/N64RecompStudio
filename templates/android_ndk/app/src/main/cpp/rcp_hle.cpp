@@ -974,7 +974,9 @@ static DrawState rdpState() {
         // de NFL Quarterback Club 2001 va asi con alfa 0 y no se veia. El alfa con ruido (fundidos) sigue mezclando
         else if (((g_otherL >> (28u + k)) & 3u) == 0u && ((g_otherL >> (20u + k)) & 3u) == 0u && (g_otherL & 3u) != 3u) st.blend = 0;
     }
-    st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || (g_otherL & 3u) == 1u);  // CVG_X_ALPHA o comparacion de alfa
+    // CVG_X_ALPHA o comparacion de alfa. Con ALPHA_CVG_SEL y sin CVG_X_ALPHA el alfa que se compara es la cobertura, no el
+    // del combinador: no recorta. Hot Wheels Turbo Racing pinta pista y coches opacos asi, con el alfa a 0 (es la niebla)
+    st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || ((g_otherL & 3u) == 1u && !(g_otherL & 0x2000u)));
     // Niebla del mezclador (primer ciclo): P = color de niebla, factor = alfa del vertice o de la propia niebla
     const uint32_t p = (g_otherL >> 30) & 3u, a = (g_otherL >> 26) & 3u;
     if (p == 3u && (a == 1u || a == 2u)) { st.fog = a == 2u ? 1 : 2; st.fogColor = g_fogColor; }
