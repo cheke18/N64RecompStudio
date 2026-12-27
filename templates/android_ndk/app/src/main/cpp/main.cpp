@@ -109,6 +109,12 @@ static void updateViHeight() {
     const uint32_t lines = end > start ? ((end - start) / 2u * scale) >> 10 : 0u;
     rcp_hle_set_vi_half_height(g_viRawWidth.load() == 640u && lines > 0u && lines <= 300u);
 }
+// Columnas del framebuffer que saca el VI. Con la imagen en negro (H_VIDEO a 0) vale la ultima
+static void updateViColumns() {
+    const uint32_t h = g_viHStart.load(), scale = g_viXScale.load() & 0xFFFu;
+    const uint32_t start = (h >> 16) & 0x3FFu, end = h & 0x3FFu;
+    if (end > start && scale) rcp_hle_set_vi_columns(((end - start) * scale) >> 10);
+}
 static std::atomic<uint32_t> g_dmaCount{ 0 };
 static std::atomic<uint32_t> g_mmioOps{ 0 };
 static std::atomic<uint32_t> g_lastMmioRead{ 0 };
@@ -2158,9 +2164,9 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
     if (paddr == 0x04400008u) g_viRawWidth = val;
     if (paddr == 0x04400008u && val > 0 && val <= 640) { g_viWidth = val; rcp_hle_set_vi_width(val); updateViHeight(); return; }
     if (paddr == 0x04400000u) { g_viStatus = val; return; }
-    if (paddr == 0x04400024u) { g_viHStart = val; return; }
+    if (paddr == 0x04400024u) { g_viHStart = val; updateViColumns(); return; }
     if (paddr == 0x04400028u) { g_viVStart = val; updateViHeight(); return; }
-    if (paddr == 0x04400030u) { g_viXScale = val; return; }
+    if (paddr == 0x04400030u) { g_viXScale = val; updateViColumns(); return; }
     if (paddr == 0x04400034u) { g_viYScale = val; updateViHeight(); return; }
     if (paddr == 0x04600000u) { g_piDramAddr = val & 0x007FFFFFu; return; }
     if (paddr == 0x04600004u) { g_piCartAddr = val; return; }

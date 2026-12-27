@@ -250,6 +250,14 @@ extern "C" uint32_t rcp_hle_color_image(void) { return g_colorImg; }  // la llam
 static std::atomic<bool> g_stretch{ false };
 static std::atomic<uint32_t> g_screenWidth{ 320u };
 extern "C" void rcp_hle_set_vi_width(uint32_t width) { g_screenWidth.store(width); }
+static std::atomic<uint32_t> g_viColumns{ 0u };  // columnas que saca el VI segun H_VIDEO y X_SCALE
+extern "C" void rcp_hle_set_vi_columns(uint32_t columns) { g_viColumns.store(columns); }
+// Lode Runner 3-D: lineas de 640 en memoria de las que el VI solo saca 320 (la imagen es de 320x480). Con la mitad o
+// poco mas a la vista, la pantalla es ese trozo; los recortes pequenos (bordes de sobrebarrido) no cuentan
+static uint32_t visibleColumns(uint32_t stride) {
+    const uint32_t columns = g_viColumns.load();
+    return columns >= 160u && columns * 5u <= stride * 3u ? columns : stride;
+}
 static std::atomic<bool> g_viHalfHeight{ false };
 extern "C" void rcp_hle_set_vi_half_height(int half) { g_viHalfHeight.store(half != 0); }
 static std::atomic<int> g_renderScale{ 3 }, g_msaaSamples{ 2 }, g_shaderCache{ 1 };
@@ -2451,7 +2459,10 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             g_color16 = ((w0 >> 19) & 3u) == 2u;
             g_color8 = ((w0 >> 19) & 3u) == 1u;
             if (g_colorImg != g_lastDepthImg) g_lastColorImg = g_colorImg;
-            if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) { g_screenW = (float)width; g_screenH = (width == 640u && g_viHalfHeight.load()) ? 240.f : g_screenW * 0.75f; }
+            if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) {
+                g_screenH = (width == 640u && g_viHalfHeight.load()) ? 240.f : width * 0.75f;
+                g_screenW = (float)(width == g_screenWidth.load() ? visibleColumns(width) : width);
+            }
         }
         else if (op == 0xFEu) g_lastDepthImg = g_depthImg = resolveAddr(w1);  // G_SETZIMG
         else if (op == 0xF6u) {
@@ -2591,9 +2602,11 @@ extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
     const uint32_t width = g_screenWidth.load();
     const uint32_t height = width ? std::min(shown->pixels / width, 480u) : 0u;
     if (width < 160u || width > 640u || height < 100u || shown->image + (uint64_t)width * height * 2u > 0x00800000u) return;
-    TexImage img{ (int)width, (int)height, 2, 2, 1, std::vector<uint32_t>((size_t)width * height), 0, ++g_texVersion, g_parseFrame };
-    for (uint32_t at = 0; at < width * height; ++at) {
-        const uint16_t texel = *reinterpret_cast<const uint16_t*>(rdram + ((shown->image + at * 2u) ^ 2u));
+    const uint32_t columns = visibleColumns(width);
+    TexImage img{ (int)columns, (int)height, 2, 2, 1, std::vector<uint32_t>((size_t)columns * height), 0, ++g_texVersion, g_parseFrame };
+    for (uint32_t at = 0; at < columns * height; ++at) {
+        const uint32_t source = at / columns * width + at % columns;
+        const uint16_t texel = *reinterpret_cast<const uint16_t*>(rdram + ((shown->image + source * 2u) ^ 2u));
         img.rgba[at] = from5551(texel) | 0xFF000000u;  // el bit de cobertura no es transparencia
     }
     std::vector<GlVertex> verts;

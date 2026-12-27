@@ -1563,3 +1563,8 @@ Grupos por firma (pendientes):
 ## 2026-12-27 - (156) Mischief Makers: no era un fallo
 - El texto solo pasa con L o R (`pulsado & (L|R)`). La pulsacion de prueba (`win_main.inc`, `N64_AUTOPLAY`) toca ahora tambien R. El juego del usuario no cambia.
 - Verificado: NTME llega al mapa de niveles; SM64 normal. Bajones vistos en GoldenEye y NTME con muchas pruebas abiertas: medir a solas.
+
+## 2026-12-27 - (157) Lode Runner 3-D: imagen en la mitad izquierda
+- **Causa:** lineas de 640 en memoria de las que el VI solo saca 320 (escala horizontal 0x200); se tomaba 640 como pantalla.
+- **Arreglo (`rcp_hle.cpp/.h`, `main.cpp`):** con el 60 % de la linea o menos a la vista, ese trozo es la pantalla (`visibleColumns`).
+- Verificado: NLRE menu y seleccion a todo el ancho (sin jugar un nivel); NSME, NGEE, NFXE, NKTE; sintaxis arm64.

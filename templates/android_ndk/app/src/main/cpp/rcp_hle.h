@@ -30,6 +30,7 @@ void rcp_hle_gl_lost(void);
 void rcp_hle_trim_textures(void);
 // Ancho de linea del VI: distingue las imagenes que se muestran de las que el juego usa como memoria
 void rcp_hle_set_vi_width(uint32_t width);
+void rcp_hle_set_vi_columns(uint32_t columns);
 // 1 = el VI muestra 640 puntos de ancho pero solo ~240 lineas del framebuffer (CyberTiger)
 void rcp_hle_set_vi_half_height(int half);
 // 0 = imagen 4:3 centrada; 1 = estirada a toda la pantalla
