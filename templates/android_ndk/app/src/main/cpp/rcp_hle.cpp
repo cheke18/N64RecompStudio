@@ -120,6 +120,7 @@ static uint32_t g_convert = 0;
 static float convertK4(uint32_t w) { const int k = (int)((w >> 9) & 0x1FFu); return (k >= 0x180 ? k - 0x200 : k) / 255.f; }
 static float convertK5(uint32_t w) { const int k = (int)(w & 0x1FFu); return (k >= 0x100 ? k - 0x200 : k) / 255.f; }
 static int g_curTex1 = 0;
+static uint32_t g_texLevel = 0;  // ultimo nivel de mipmap (G_TEXTURE o la orden de triangulo del RDP)
 static float g_tex1W = 1.f, g_tex1H = 1.f;
 static uint32_t g_geomMode = 0;
 static bool g_f3dex2 = false, g_texOn = false;
@@ -1019,6 +1020,11 @@ static bool combinerUsesTexel1(uint32_t c0, uint32_t c1, int cycles) {
     return false;
 }
 
+// Con LOD de textura, sin niveles de mipmap y sin textura de detalle, el RDP lee la misma tesela como TEXEL0 y TEXEL1.
+// Chopper Attack dibuja asi el terreno con un combinador de dos ciclos que solo conserva TEXEL1: con la tesela siguiente
+// (sin configurar) salia negro
+static bool singleTile(uint32_t level) { return (g_otherH & 0x10000u) != 0 && level == 0 && (g_otherH & 0x40000u) == 0; }
+
 static float shiftScale(int s) { return s == 0 ? 1.f : (s <= 10 ? 1.f / (float)(1 << s) : (float)(1 << (16 - s))); }
 
 static bool shownImage(uint32_t image) {  // una direccion desde la que el VI ha leido hace poco
@@ -1105,7 +1111,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     if (!(g_otherH & OTHERH_TEXTPERSP))
         for (GlVertex& q : v) { q.u *= 0.5f; q.v *= 0.5f; q.u1 *= 0.5f; q.v1 *= 0.5f; }
     if (g_texOn && combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
-        const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2);
+        const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2) && !singleTile(g_texLevel);
         if (g_texDirty) {
             g_curTex1 = 0;
             if (two) { g_curTex1 = resolveTexture((g_texTile + 1) & 7); g_tex1W = g_texW; g_tex1H = g_texH; }
@@ -1619,7 +1625,7 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     const bool linear = g_isRect ? false : (linearFilter() && cyc != 2u && !(std::fabs(dsdx) == 1.f && std::fabs(dtdy) == 1.f));
     const TileDesc& t = g_tiles[tile];
     const float ss = shiftScale(t.shifts), ts = shiftScale(t.shiftt);
-    const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2);
+    const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2) && !singleTile(0);
     float tex0W = 1.f, tex0H = 1.f, tex1W = 1.f, tex1H = 1.f;
     if (cyc == 2u || combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
         const float alongEnd = flip ? y1 - y0 : x1 - x0, acrossEnd = flip ? x1 - x0 : y1 - y0;
@@ -1899,7 +1905,8 @@ static void rdpTriangle(FrameBuild& f, const uint32_t* w) {
     if (zed) depth = { (int32_t)next[0] / 65536.f, (int32_t)next[1] / 65536.f, (int32_t)next[2] / 65536.f };
 
     const int tile = (int)((w[0] >> 16) & 7u);
-    if (tile != g_texTile || textured != g_texOn) { g_texTile = tile; g_texOn = textured; g_texDirty = true; }
+    const uint32_t level = (w[0] >> 19) & 7u;
+    if (tile != g_texTile || textured != g_texOn || level != g_texLevel) { g_texTile = tile; g_texOn = textured; g_texLevel = level; g_texDirty = true; }
     const uint32_t cyc = cycleType();
     DrawState st = rdpState();
     float fill[4] = { 1.f, 1.f, 1.f, 1.f };
@@ -1917,7 +1924,7 @@ static void rdpTriangle(FrameBuild& f, const uint32_t* w) {
     const bool useTexture = textured && cyc != 3u && (cyc == 2u || combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1));
     bool two = false;
     if (useTexture) {
-        two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2);
+        two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2) && !singleTile(g_texLevel);
         if (g_texDirty) {
             g_curTex1 = 0;
             if (two) { g_curTex1 = resolveTexture((g_texTile + 1) & 7); g_tex1W = g_texW; g_tex1H = g_texH; }
@@ -2122,7 +2129,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     // El combinador, los otros modos y los colores primitivo y de entorno son registros del RDP: se conservan entre tareas
     // (Quake II pone el de entorno a negro una sola vez al arrancar; devolverlo a blanco en cada tarea dejaba a sus enemigos
     // como siluetas blancas. Quake 64 escribe texto en una tarea que no pone ni combinador ni modos: salia como cajas lisas)
-    g_texTile = 0; g_texDirty = true; g_curTex = 0;
+    g_texTile = 0; g_texLevel = 0; g_texDirty = true; g_curTex = 0;
     g_objMtx = {}; std::memset(g_objStatus, 0, sizeof(g_objStatus));  // van en la DMEM, que se carga de nuevo
     ++g_parseFrame;
     g_taskRdram = rdram;
@@ -2229,7 +2236,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xDCu && (w0&0xFFu)==14u) {  // G_FORCEMTX: la matriz ya combinada llega entera (motor AKI)
                 const uint32_t at = resolveAddr(w1); if (at != 0 && at + 64 <= 0x00800000u) { loadN64Matrix(rdram, at, g_mvp); g_stats.mtx++; } }
             else if (op == 0xD9u) g_geomMode = (g_geomMode & (w0 & 0x00FFFFFFu)) | w1;
-            else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; const float one = g_fam ? 32768.f : 65536.f; g_texScaleS = (w1>>16)/one; g_texScaleT = (w1&0xFFFFu)/one; }
+            else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texLevel = (w0>>11)&7u; g_texDirty = true; const float one = g_fam ? 32768.f : 65536.f; g_texScaleS = (w1>>16)/one; g_texScaleT = (w1&0xFFFFu)/one; }
             else if (op == 0xE2u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_L
                 if (sft >= 0 && len <= 32u) { uint32_t m = len == 32u ? 0xFFFFFFFFu : ((1u<<len)-1u) << sft; g_otherL = rspL = (rspL & ~m) | (w1 & m); } }
             else if (op == 0xE3u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_H
@@ -2318,7 +2325,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 const uint32_t last = resolveAddr(w1); if (last > 48u && last + 16u <= 0x00800000u) { loadN64Matrix(rdram, last - 48u, g_mvp); g_stats.mtx++; } }
             else if (op == 0xB7u) g_geomMode |= w1;    // G_SETGEOMETRYMODE
             else if (op == 0xB6u) g_geomMode &= ~w1;   // G_CLEARGEOMETRYMODE
-            else if (op == 0xBBu) { g_texOn = (w0&0xFFu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }  // G_TEXTURE
+            else if (op == 0xBBu) { g_texOn = (w0&0xFFu) != 0; g_texTile = (w0>>8)&7u; g_texLevel = (w0>>11)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }  // G_TEXTURE
             else if (op == 0xB9u) { uint32_t sft = (w0>>8)&0xFFu, len = w0&0xFFu;  // G_SETOTHERMODE_L (render mode)
                 if (sft < 32u && len > 0u && !(len > 32u)) { uint32_t m = (len >= 32u ? 0xFFFFFFFFu : ((1u<<len)-1u)) << sft; g_otherL = rspL = (rspL & ~m) | (w1 & m); } }
             else if (op == 0x03u) { uint32_t idx = (w0>>16)&0xFFu;  // G_MOVEMEM: G_MV_LOOKATY/X y G_MV_Ln

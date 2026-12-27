@@ -1543,3 +1543,8 @@ Grupos por firma (pendientes):
 - **Causa:** el descompresor RNC de texturas empieza con un `nop` de alineacion; sin simbolo quedaba como rutina vacia.
 - **Arreglo (`RomAnalyzer.cpp`):** `nop` + prologo se admite como funcion si la llaman ahi mismo.
 - Verificado: NBYE con nivel y texturas; NSME, NGEE y 15 juegos alcanzados por la regla se ven bien. Pendiente: bajones puntuales a 10 fps con cortes de audio y unas laminas finas flotando. El exportador aun puede dejar vacia sin avisar una rutina con k0/k1 sin simbolo.
+
+## 2026-12-27 - (153) Chopper Attack: sin escenario (terreno negro)
+- **Causa:** el terreno conserva solo TEXEL1; con LOD y sin niveles de mipmap ni detalle el RDP usa la misma tesela que TEXEL0, y se tomaba la siguiente (sin configurar).
+- **Arreglo (`rcp_hle.cpp`, `singleTile`):** en ese modo TEXEL1 = TEXEL0.
+- Verificado: NCHE con escenario hasta 240 s (tambien con `N64_LLE=1`); NSME, NGEE, NFXE, NKTE; sintaxis arm64. Cambio general: vigilar otros juegos con LOD.
