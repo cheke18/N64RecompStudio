@@ -1500,3 +1500,8 @@ Grupos por firma (pendientes):
 - **Causa (`ecd387e`):** la comprobacion completa de overlays ocupa ~4 KB de texto por funcion y pasaba los limites de tamano con los que se reconoce libultra; `__osDisableInt`, `osPiStartDma` y `osSetEventMesg` de Tooie quedaban sin gancho.
 - **Arreglo (`AndroidExporter.cpp` `signatureText`, `RecompilerEngine.cpp` `isOverlayThunkEntry`):** las firmas se buscan sin esa comprobacion y las entradas de overlay llamadas por excepcion no se traducen (exe de 13,6 a 7,8 MB).
 - Verificado: NB7E vuelve a 20 fps; NSME y NGEE generan codigo identico; NM8E recupera un gancho. **Sigue sin ser jugable:** parado en el primer plano de la intro (pendiente desde noviembre).
+
+## 2026-12-26 - (145) Hey You, Pikachu!: bosque a franjas y tapado de blanco
+- **Causa:** microcodigo propio F3DAM: escala de textura s1.15 y escala T aparte en `G_MOVEWORD(G_MW_FOG, 0x10)`, que se leia como niebla.
+- **Arreglo (`rcp_hle.cpp`, `g_fam`):** por microcodigo; la niebla solo se acepta con desplazamiento 0.
+- Verificado: coincide con la referencia LLE; regresion conjunta con 142-144 (NSME, NGEE, NFXE, NKTE, NPGE) bien en imagen; sintaxis arm64. FPS de NFXE (una ventana a 6,7) medido con otra tanda corriendo: repetir a solas.

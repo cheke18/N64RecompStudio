@@ -132,6 +132,9 @@ static uint32_t g_colorImg = 0, g_depthImg = 0;
 static uint32_t g_colorWidth = 0, g_lastDepthImg = 0;  // la ultima imagen de profundidad vale entre tareas
 static bool g_s2dex = false;                           // microcodigo 2D: otros codigos para 0x01..0x0B
 static bool g_lineUcode = false;
+// F3DAM (Hey You, Pikachu!): F3DEX2 cuya escala de textura es s1.15 (0x8000 = 1) y cuya escala T llega aparte, con
+// G_MOVEWORD(G_MW_FOG, 0x10)
+static bool g_fam = false;
 static FrameStats g_stats{};
 static std::mutex g_parseMutex;  // el parser se invoca desde el hilo CPU y desde el bucle principal
 static std::mutex g_triMutex;
@@ -1945,7 +1948,7 @@ extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
 // "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2). El S2DEX2 de Zelda pone otra cosa en
 // lugar de "ucode" ("RSP Gfx[Safe] S2DEX"), asi que la marca es solo "RSP Gfx": la primera es la del microcodigo cargado
 static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
-    g_s2dex = g_lineUcode = g_cbfd = g_flx = false;
+    g_s2dex = g_lineUcode = g_cbfd = g_flx = g_fam = false;
     if (data == 0) return UCODE_FAST3D;
     size = std::min(size ? size : 0x800u, 0x1000u);
     if (data + size > 0x00800000u) return UCODE_FAST3D;
@@ -1964,6 +1967,7 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     s_conker = s_conker || name.find("F3DEXBG") != std::string::npos;
     g_cbfd = s_conker && name.find("F3DEX") != std::string::npos;
     g_flx = name.find("F3DFLX") != std::string::npos;
+    g_fam = name.find("F3DAM") != std::string::npos;
     g_lineUcode = name.find("L3DEX") != std::string::npos;  // en el de lineas, 0xB5 dibuja lineas y no cuadrilateros
     const bool v2 = name.find("fifo 2") != std::string::npos || name.find("xbus 2") != std::string::npos ||
                     name.find("F3DEX2") != std::string::npos || name.find("F3DZEX") != std::string::npos;
@@ -2167,7 +2171,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xDCu && (w0&0xFFu)==14u) {  // G_FORCEMTX: la matriz ya combinada llega entera (motor AKI)
                 const uint32_t at = resolveAddr(w1); if (at != 0 && at + 64 <= 0x00800000u) { loadN64Matrix(rdram, at, g_mvp); g_stats.mtx++; } }
             else if (op == 0xD9u) g_geomMode = (g_geomMode & (w0 & 0x00FFFFFFu)) | w1;
-            else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }
+            else if (op == 0xD7u) { g_texOn = ((w0>>1)&0x7Fu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; const float one = g_fam ? 32768.f : 65536.f; g_texScaleS = (w1>>16)/one; g_texScaleT = (w1&0xFFFFu)/one; }
             else if (op == 0xE2u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_L
                 if (sft >= 0 && len <= 32u) { uint32_t m = len == 32u ? 0xFFFFFFFFu : ((1u<<len)-1u) << sft; g_otherL = rspL = (rspL & ~m) | (w1 & m); } }
             else if (op == 0xE3u) { uint32_t len = (w0&0xFFu)+1u; int sft = 32 - (int)((w0>>8)&0xFFu) - (int)len;  // G_SETOTHERMODE_H
@@ -2177,7 +2181,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==10u) setLightColor((w0&0xFFFFu), 24u, w1);  // G_MW_LIGHTCOL
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==4u && (w0&0xFFFFu)==4u) g_clipRatio = (float)std::max(1u, std::min(w1, 6u));  // G_MW_CLIP
             else if (op == 0xDBu && ((w0>>16)&0xFFu)==2u) g_numDirLights = std::min((int)(w1/24u), 7);
-            else if (op == 0xDBu && ((w0>>16)&0xFFu)==8u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
+            else if (op == 0xDBu && ((w0>>16)&0xFFu)==8u && (w0&0xFFFFu)==0u) { g_fogMul = (int16_t)(w1 >> 16); g_fogOffset = (int16_t)(w1 & 0xFFFFu); }  // G_MW_FOG
+            // Sigue a G_TEXTURE (que trae T = 0). Tomado como niebla, el escenario quedaba a franjas y tapado de blanco
+            else if (op == 0xDBu && g_fam && (w0&0x00FFFFFFu)==0x080010u) g_texScaleT = (w1&0xFFFFu)/32768.f;
         } else if (g_dkr && (op == 0x01u || op == 0x02u || op == 0x04u || op == 0x05u || op == 0x07u || op == 0xBFu ||
                              (op == 0xBCu && ((w0 & 0xFFu) == 2u || (w0 & 0xFFu) == 10u)))) {
             if (op == 0x01u) dkrMatrix(rdram, w0, w1);
