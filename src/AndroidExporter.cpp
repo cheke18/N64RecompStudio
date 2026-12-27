@@ -552,6 +552,20 @@ namespace
         return out;
     }
 
+    // Texto de una funcion para reconocer firmas: sin la comprobacion de overlayGuards. Sus hasta 64 comparaciones (~4 KB)
+    // la pasaban de los limites de tamano y __osDisableInt u osPiStartDma de un bloque comprimido quedaban sin gancho
+    std::string signatureText(const std::string& code, size_t from, size_t to)
+    {
+        std::string body = code.substr(from, to - from);
+        const size_t guard = body.find(" if (*(const uint32_t*)(rdram + ");
+        if (guard != std::string::npos)
+        {
+            const size_t end = body.find(" return; }", guard);
+            if (end != std::string::npos) body.erase(guard, end + 10 - guard);
+        }
+        return body;
+    }
+
     // `j` fuera de los `window` bytes que se miran desde el principio: salto de cola, ahi acaba la funcion. Seguir
     // leyendo daba a la anterior lo que hace la siguiente (Mario Tennis: una rutina de 4 instrucciones delante de osMapTLB
     // se sustituia por ella y sus argumentos quedaban como entradas de la TLB)
@@ -2616,7 +2630,7 @@ copiedCount++;
                         // Con libultra repartido en bloques comprimidos sin `mfc0 Status` (Knife Edge: osSetTimer en el bloque 1 y
                         // osDisableInt en el codigo sin comprimir) osSetTimer no se enganchaba y los temporizadores nunca disparaban.
                         // Se acepta solo la firma estricta (marco 0x20, 4 argumentos y los dos campos del OSTimer)
-                        const std::string gameBody = fullC.substr(bodyStart, bodyEnd - bodyStart);
+                        const std::string gameBody = signatureText(fullC, bodyStart, bodyEnd);
                         const auto gameHas = [&gameBody](const char* pattern) { return std::regex_search(gameBody, std::regex(pattern)); };
                         if (gameBody.size() < 30000 && gameBody.find("n64_os_set_timer") == std::string::npos &&
                             gameBody.find("addiu       $sp, $sp, -0x20") != std::string::npos &&
@@ -2636,7 +2650,7 @@ copiedCount++;
                         }
                         pos = bodyEnd + 3; continue;
                     }
-                    std::string body = fullC.substr(bodyStart, bodyEnd - bodyStart);
+                    std::string body = signatureText(fullC, bodyStart, bodyEnd);
                     // Las funciones de libultra son cortas. En una de miles de instrucciones las firmas por texto aparecen
                     // sueltas: la mezcla de sonido de Pokemon Stadium 2 pasaba por osSendMesg y bloqueaba su hilo de audio
                     size_t instrs = 0;

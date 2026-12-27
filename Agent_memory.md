@@ -1495,3 +1495,8 @@ Grupos por firma (pendientes):
 - **Causa:** con `ALPHA_CVG_SEL` y sin `CVG_X_ALPHA` el alfa que se compara es la cobertura; `rcp_hle` recortaba con el del combinador, que ahi es la niebla (0), y solo quedaba la capa translucida.
 - **Arreglo (`rcp_hle.cpp`, `rdpState`):** en ese modo no se recorta.
 - Verificado: NHWE opaco y con pista; NSME, NGEE, NFXE, NKTE bien (con las plantillas previas a 142); sintaxis arm64. Es un cambio general: vigilar recortes en el resto del catalogo.
+
+## 2026-12-26 - (144) Banjo-Tooie solo mostraba ruido (regresion de 125)
+- **Causa (`ecd387e`):** la comprobacion completa de overlays ocupa ~4 KB de texto por funcion y pasaba los limites de tamano con los que se reconoce libultra; `__osDisableInt`, `osPiStartDma` y `osSetEventMesg` de Tooie quedaban sin gancho.
+- **Arreglo (`AndroidExporter.cpp` `signatureText`, `RecompilerEngine.cpp` `isOverlayThunkEntry`):** las firmas se buscan sin esa comprobacion y las entradas de overlay llamadas por excepcion no se traducen (exe de 13,6 a 7,8 MB).
+- Verificado: NB7E vuelve a 20 fps; NSME y NGEE generan codigo identico; NM8E recupera un gancho. **Sigue sin ser jugable:** parado en el primer plano de la intro (pendiente desde noviembre).

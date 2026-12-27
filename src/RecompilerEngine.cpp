@@ -257,6 +257,16 @@ namespace
         return list;
     }
 
+    // Entrada de una tabla de overlays llamados por excepcion (Banjo-Tooie): `syscall`, o el `j` que el juego escribe
+    // encima, seguido de `addi/xori $t0, $zero, n`. No se traduce: cambia en ejecucion y la atiende el interprete
+    bool isOverlayThunkEntry(const TomlEntry& e, const std::vector<uint8_t>& rom)
+    {
+        const size_t start = sectionValue(e.sectionHeader, "rom") + (e.vram - sectionValue(e.sectionHeader, "vram"));
+        if (start + 8 > rom.size()) return false;
+        const bool jumps = (rom[start] >> 2) == 2 || ((rom[start] >> 2) == 0 && (rom[start + 3] & 63) == 12);
+        return jumps && (rom[start + 4] == 0x20 || rom[start + 4] == 0x38) && rom[start + 5] == 0x08;
+    }
+
     // `cache` Create_Dirty_Exclusive (0x0D) es solo una pista de las copias y del dibujo por CPU: N64Recomp no la admite
     // y la funcion entera acababa en el interprete (Namco Museum 64). Como parche de instruccion queda en `nop`
     std::string createDirtyPatches(const TomlEntry& e, const std::vector<uint8_t>& rom)
@@ -590,7 +600,7 @@ namespace
         for (TomlEntry e : symbols)
         {
             const bool aliased = pagedData && e.vram >= 0x70000000u && e.vram < 0x70800000u;
-            if (defined.count(e.name)) continue;
+            if (defined.count(e.name) || isOverlayThunkEntry(e, tailImage)) continue;
             const bool shortened = !aliased && !cut.count(e.name) && cutAtTailJump(e, tailImage);
             if ((e.size / 4 <= kMainRecompMaxInstructions && !aliased && !shortened && !cut.count(e.name)) ||
                 !seen.insert(e.name).second) continue;
