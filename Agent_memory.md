@@ -1597,3 +1597,8 @@ Grupos por firma (pendientes):
 - **Causa:** en carrera el VI amplia 271x201 de la imagen de 320x240 a toda la pantalla (X_SCALE 0x1B3, Y_SCALE 0x366) y se mostraba la imagen entera, con franjas negras desiguales.
 - **Arreglo (`main.cpp`, `rcp_hle.cpp/.h`):** si el VI amplia mas de un 5 %, se muestran solo esas columnas y lineas (`visibleColumns`/`visibleRows`); el caso de Lode Runner sigue igual.
 - Verificado: NMRE a pantalla completa, 30 fps sin cortes; NSME, NGEE, NFXE, NKTE, NLRE, NKKE; NREE solo menus; sintaxis arm64. Cambio general sin barrer en todo el catalogo.
+
+## 2026-12-27 - (163) Nagano Olympic Hockey '98: letras cortadas por abajo y cifras sin el trazo de arriba
+- **Causa:** (1) en modo borde de textura sin suavizado (CVG_X_ALPHA + FORCE_BL, G_RM_TEX_EDGE) la consola pinta desde alfa 1/8 y se descartaba todo bajo 1/2; (2) los rectangulos con paso negativo (imagenes del reves) se muestreaban un texel antes.
+- **Arreglo (`rcp_hle.cpp`, rectangulos con textura):** `alphaTest = 2` (corte en 1/8) en ese modo; `s0`/`t0` corregidos en un paso cuando el paso es negativo y no hay filtrado.
+- Verificado: NHNE "ICING", "PAUSE" y reloj enteros; NSME, NGEE, NFXE, NKTE; sintaxis arm64. GoldenEye bajo a 30-50 fps en dos pasadas con el PC cargado y 60 al repetir.

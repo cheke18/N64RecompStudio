@@ -1737,7 +1737,7 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     float x1 = ((w0>>12)&0xFFFu)/4.f, y1 = (w0&0xFFFu)/4.f;
     const float x0 = ((w1>>12)&0xFFFu)/4.f, y0 = (w1&0xFFFu)/4.f;
     const int tile = (int)((w1>>24)&7u);
-    const float s0 = (int16_t)(st0 >> 16) / 32.f, t0 = (int16_t)(st0 & 0xFFFFu) / 32.f;
+    float s0 = (int16_t)(st0 >> 16) / 32.f, t0 = (int16_t)(st0 & 0xFFFFu) / 32.f;
     float dsdx = (int16_t)(step >> 16) / 1024.f;
     const float dtdy = (int16_t)(step & 0xFFFFu) / 1024.f;
     const uint32_t cyc = cycleType();
@@ -1745,12 +1745,21 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     if (cyc >= 2u) { x1 += 1.f; y1 += 1.f; }  // en copia y relleno el borde final esta incluido
     if (!(x1 > x0) || !(y1 > y0)) return;
     DrawState st = rdpState();
+    // G_RM_TEX_EDGE (CVG_X_ALPHA con FORCE_BL, opaco): la consola escribe el pixel con cobertura completa en cuanto el
+    // alfa llega a 1/8, sin suavizado del VI. Con el corte en la mitad, las letras con degradado de Nagano Olympic
+    // Hockey '98 (el mismo valor es color y alfa) perdian las filas de abajo
+    if (st.cycle != 2 && st.alphaTest && (g_otherL & 0x5000u) == 0x5000u && (g_otherL & 0x300u) != 0x100u) st.alphaTest = 2;
     // A escala 1:1 la N64 muestra un texel exacto por pixel: a mayor resolucion el filtrado bilineal
     // mezclaria con los texeles vecinos (lineas bajo las letras), asi que se muestrea sin filtrar.
     // Para rectangulos 2D con textura (textos/dialogos), la N64 usa GL_NEAREST siempre, independientemente de G_SETOTHERMODE_H.
     const bool linear = g_isRect ? false : (linearFilter() && cyc != 2u && !(std::fabs(dsdx) == 1.f && std::fabs(dtdy) == 1.f));
     const TileDesc& t = g_tiles[tile];
     const float ss = shiftScale(t.shifts), ts = shiftScale(t.shiftt);
+    // La consola muestrea en la esquina del pixel y GL reparte el pixel entero: con paso negativo (imagenes guardadas del
+    // reves) todo caia un texel antes, se perdia la primera fila y se repetia la ultima (cifras del reloj de Nagano
+    // Olympic Hockey '98 sin el trazo de arriba)
+    if (!linear && dsdx < 0.f) s0 -= dsdx;
+    if (!linear && dtdy < 0.f) t0 -= dtdy;
     const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2) && !singleTile(0);
     float tex0W = 1.f, tex0H = 1.f, tex1W = 1.f, tex1H = 1.f;
     int from0S = 0, from0T = 0;
@@ -2766,7 +2775,7 @@ void main(){
   t1 = uTwo==1 ? texture(uTex1, vUV1) : t; if((uScreen&2)!=0) t1.a = 1.0; comb = vec4(0.0);
   vec4 col = t;
   if(uCycle!=2){ col = combine(uCc, uAc); if(uCycle==1){ comb = col; vec4 first = t; t = t1; t1 = first; col = combine(uCc2, uAc2); } }  // 2o ciclo: texeles cambiados
-  if(uAlphaTest==1 && col.a<0.5) discard;
+  if((uAlphaTest==1 && col.a<0.5) || (uAlphaTest==2 && col.a<0.125)) discard;
   if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a); else if(uFog==3) col.a = uFogColor.a;
   fC = col;
 }
