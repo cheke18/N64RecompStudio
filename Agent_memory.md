@@ -1533,3 +1533,8 @@ Grupos por firma (pendientes):
 
 ## 2026-12-27 - Sonido repetido a solas
 - NEGE, NFXE, NMVE, NTQE: silencio 0; NCUE 2998; NCTE 6776 (pequeno, se repite a solas; salida 47600/s). Los cortes grandes de las tandas eran carga del PC.
+
+## 2026-12-27 - (151) Extreme-G XG2: sin pista ni moto en carrera
+- **Causa:** borra la Z con un rectangulo de dos triangulos usando `G_ZS_PRIM`; se usaba la Z de sus vertices y quedaba a media distancia, tapando la pista.
+- **Arreglo (`rcp_hle.cpp`):** con `G_ZS_PRIM` la profundidad es la de `G_SETPRIMDEPTH`.
+- Verificado: NG2E en carrera a 30 fps; NEGE bien (el sol queda detras de las rocas); NSME, NGEE, NFXE, NKTE; sintaxis arm64. Cambio general: vigilar el resto del catalogo.

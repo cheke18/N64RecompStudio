@@ -111,6 +111,7 @@ static uint32_t g_evictions = 0;                         // protegido por g_triM
 static std::atomic<bool> g_trimRequested{ false };
 static std::atomic<bool> g_glLost{ false };
 static uint32_t g_fogColor = 0, g_blendColor = 0;
+static uint32_t g_primDepth = 0;  // G_SETPRIMDEPTH
 static float g_fogMul = 0.f, g_fogOffset = 0.f;
 static uint8_t g_primLod = 0;
 // G_SETCONVERT: K4 (entrada B = 7 del combinador) y K5 (entrada C = 15), de 9 bits con signo. Conker ilumina con K5 las
@@ -1078,9 +1079,13 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     const bool geoZ = (g_geomMode & GEO_ZBUFFER) != 0;
     DrawState st = rdpState();
     st.cull = cull;
-    st.depthTest = geoZ && (g_otherL & 0x30u);              // Z_CMP | Z_UPD
+    // G_ZS_PRIM: la profundidad es la de G_SETPRIMDEPTH y no la de los vertices. Extreme-G XG2 borra asi la Z (un
+    // rectangulo de dos triangulos al fondo, sin comparar); con la Z de sus vertices quedaba a media distancia y
+    // tapaba la pista y la moto
+    const bool primZ = (g_otherL & 4u) != 0 && st.cycle != 2;
+    st.depthTest = (geoZ || primZ) && (g_otherL & 0x30u);   // Z_CMP | Z_UPD
     st.depthCmp = (g_otherL & 0x10u) != 0;
-    st.depthWrite = geoZ && (g_otherL & 0x20u);
+    st.depthWrite = (geoZ || primZ) && (g_otherL & 0x20u);
     if (!st.depthTest) st.depthCmp = st.depthWrite = 0;
     st.decal = st.depthTest && ((g_otherL >> 10) & 3u) == ZMODE_DECAL;
     // Con la imagen Z como destino no se pinta nada en pantalla. Mezclando y con prueba de profundidad oscurece la Z (la
@@ -1092,6 +1097,10 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     }
     if (st.depthTest) g_stats.zbTris++;
     GlVertex v[3] = { g_vtxBuf[i0], g_vtxBuf[i1], g_vtxBuf[i2] };
+    if (primZ) {
+        const float z = std::max(-1.f, std::min(1.f, (float)((g_primDepth >> 16) & 0x7FFFu) / 16383.5f - 1.f));
+        for (GlVertex& q : v) q.z = z * q.w;
+    }
     // Sin correccion de perspectiva el RDP lee las coordenadas de textura a la mitad (letras de V-Rally 99)
     if (!(g_otherH & OTHERH_TEXTPERSP))
         for (GlVertex& q : v) { q.u *= 0.5f; q.v *= 0.5f; q.u1 *= 0.5f; q.v1 *= 0.5f; }
@@ -1863,7 +1872,6 @@ static void drawSprite2D(FrameBuild& f, const uint8_t* r, uint32_t at, float sca
 // ---- Ordenes del RDP que genera un microcodigo emulado (rsp_lle) ------------------------------------------------------
 // Triangulo del RDP (0x08..0x0F): tres bordes en subpixeles y, segun los bits del codigo, color, textura y profundidad como
 // valor inicial mas derivadas. Se reconstruyen sus vertices y sigue el mismo camino que los demas triangulos
-static uint32_t g_primDepth = 0;  // G_SETPRIMDEPTH
 static uint32_t rdpTriangleWords(uint32_t op) { return 8u + ((op & 4u) ? 16u : 0u) + ((op & 2u) ? 16u : 0u) + ((op & 1u) ? 4u : 0u); }
 static void rdpTriangle(FrameBuild& f, const uint32_t* w) {
     const uint32_t op = (w[0] >> 24) & 0x3Fu;
