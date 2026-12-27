@@ -1573,3 +1573,8 @@ Grupos por firma (pendientes):
 - **Causa:** el retrato se dibuja en un bufer de 73x66 en RDRAM; sin el recorte del volumen de vision, el torso pisaba el monticulo del juego. Regresion de e349fe7 (cabezas de Pokemon Stadium).
 - **Arreglo (`rcp_hle.cpp`, `rasterScratch`):** recortar al volumen de vision ensanchado, como la consola.
 - Verificado: NKKE pelea 240 s a 60 fps; NSME, NGEE, NFXE, NKTE, Pokemon Stadium, Conker; sintaxis arm64. Sin probar "Create File". Pendiente: ruido de un instante en algunas cargas.
+
+## 2026-12-27 - (159) ISS 64: sombras como cuadrados oscuros
+- **Causa:** la silueta solo escribe Z y encima va un cuadrado translucido en modo calcomania, que en la consola solo pasa donde hay Z escrita.
+- **Arreglo (`rcp_hle.cpp`):** bit 1 de la plantilla marca donde se ha escrito Z; la calcomania translucida sin escritura exige esa marca (no con `g_keepSurface`).
+- Verificado: sombras con forma de jugador y alineacion sin cajas blancas; NSME, NGEE, NFXE, NKTE, Zelda, Mario Golf; sintaxis arm64. Cambio general: vigilar sombras en otros juegos.

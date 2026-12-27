@@ -2822,6 +2822,9 @@ void main(){
     glPolygonOffset(-2.0f, -2.0f);
     glEnable(GL_SCISSOR_TEST);
     bool zMasked = false;  // ya hay pixeles marcados: ahi la Z de la consola quedo delante de todo y la prueba falla
+    // Plantilla: bit 0 = marca de sombra por volumen (zMask), bit 1 = aqui ya se ha escrito Z
+    int stencilMode = -1;
+    const bool keepSurface = g_keepSurface.load();
     if (redraw) for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
         if (!prev || !(s.scissor == prev->scissor)) {
@@ -2829,14 +2832,31 @@ void main(){
             const int y0 = (int)std::lround(s.scissor.y0 / 65535.f * vh), y1 = (int)std::lround(s.scissor.y1 / 65535.f * vh);
             glScissor(vx + x0, vy + vh - y1, std::max(0, x1 - x0), std::max(0, y1 - y0));  // GL cuenta desde abajo
         }
-        if (s.zMask) {
-            glEnable(GL_STENCIL_TEST); glStencilFunc(GL_ALWAYS, 1, 0xFFu); glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE); zMasked = true;
-        } else {
-            if (prev && prev->zMask) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            if (zMasked && s.depthCmp) { glEnable(GL_STENCIL_TEST); glStencilFunc(GL_EQUAL, 0, 0xFFu); glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP); }
-            else glDisable(GL_STENCIL_TEST);
+        // Una calcomania translucida no pasa nunca donde la Z sigue recien borrada (ZMODE_DEC del RDP). ISS 64 dibuja asi las
+        // sombras: siluetas que solo escriben Z sobre un cesped sin Z y encima un cuadrado oscuro en modo calcomania. Los
+        // juegos que dibujan poco a poco sobre la misma superficie (g_keepSurface) tienen parte de su Z en entregas
+        // anteriores, que aqui ya no esta: a ellos no se les exige
+        const bool onlyOnZ = !keepSurface && s.decal && s.depthCmp && !s.depthWrite && s.blend == 1;
+        const bool clear0 = zMasked && s.depthCmp;  // donde hay marca de sombra la prueba falla
+        const int mode = s.zMask ? 1 : onlyOnZ ? 2 : s.depthWrite ? (clear0 ? 3 : 4) : (clear0 ? 5 : 0);
+        if (mode != stencilMode) {
+            if (mode == 0) glDisable(GL_STENCIL_TEST);
+            else {
+                glEnable(GL_STENCIL_TEST);
+                glStencilMask(mode == 1 ? 0x01u : 0x02u);
+                if (mode == 1) glStencilFunc(GL_ALWAYS, 1, 0xFFu);
+                else if (mode == 2) glStencilFunc(GL_EQUAL, 2, 0x03u);
+                else if (mode == 3) glStencilFunc(GL_EQUAL, 2, 0x01u);
+                else if (mode == 4) glStencilFunc(GL_ALWAYS, 2, 0xFFu);
+                else glStencilFunc(GL_EQUAL, 0, 0x01u);
+                glStencilOp(GL_KEEP, GL_KEEP, mode == 1 || mode == 3 || mode == 4 ? GL_REPLACE : GL_KEEP);
+            }
+            const bool wasMask = stencilMode == 1;
+            stencilMode = mode;
+            if (mode == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            else if (wasMask) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         }
+        if (s.zMask) zMasked = true;
         if (!prev || s.depthTest != prev->depthTest) { if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
         if (!prev || s.depthCmp != prev->depthCmp) {
             glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
@@ -2884,7 +2904,7 @@ void main(){
     // Restaurar estado para el HUD tactil que dibuja main.cpp a continuacion
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDepthMask(GL_TRUE);
     glDisable(GL_POLYGON_OFFSET_FILL); glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_STENCIL_TEST); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDisable(GL_STENCIL_TEST); glStencilMask(0xFFu); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 #ifdef N64_WINDOWS
     glDisable(0x864Fu);
 #endif
