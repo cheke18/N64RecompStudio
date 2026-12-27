@@ -170,6 +170,7 @@ static bool g_memBackgrounds = false;  // el juego ha usado alguna vez un fondo 
 static bool g_splitFrames = false;             // protegido por g_parseMutex
 static bool g_submittedRetain = false;         // protegido por g_triMutex
 static std::atomic<uint32_t> g_viSwaps{ 0 };   // cambios del origen que lee el VI
+static std::atomic<uint32_t> g_viOrigin{ 0 };  // origen que lee ahora
 // Michael Owen's WLS 2000 (ZSortp) dibuja cada pantalla de sus menus una sola vez y despues solo lo que cambia
 static std::atomic<bool> g_keepSurface{ false };
 static uint32_t g_takenSeq = 0;                // ultima entrega recogida para pintar (protegido por g_triMutex)
@@ -2449,11 +2450,14 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (!frame.batches.empty()) frame.batches.back().count = (GLsizei)(nextFrom - (size_t)frame.batches.back().first);
         g_drawImage = g_paintImage;
     }
-    bool wholeClear = frame.verts.size() == 6u;  // una tarea que solo borra la pantalla entera
+    // Una tarea que solo borra: la pantalla entera, o casi (la zona visible dentro de un margen negro)
+    bool wholeClear = frame.verts.size() == 6u, mostClear = false;
     if (wholeClear) {
         float left = 1.f, right = -1.f, bottom = 1.f, top = -1.f;
         for (const GlVertex& v : frame.verts) { left = std::min(left, v.x); right = std::max(right, v.x); bottom = std::min(bottom, v.y); top = std::max(top, v.y); }
         wholeClear = left < -0.97f && right > 0.97f && bottom < -0.97f && top > 0.97f;
+        const bool flat = frame.batches.size() == 1u && !frame.batches[0].st.blend && frame.batches[0].st.cc0 == CC_SHADE0;  // no un fundido
+        mostClear = flat && g_stats.rects == 1u && left < -0.8f && right > 0.8f && bottom < -0.8f && top > 0.8f;
     }
     // Dos tareas seguidas en la misma imagen sin que el VI cambie. El borrado cuenta como la primera de las dos (Shadows of
     // the Empire borra en una lista y dibuja en otra: publicadas por separado, la pantalla podia quedarse siempre en negro)
@@ -2471,7 +2475,13 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     MemoryFrame* over = nullptr;  // la tarea dibuja sobre un fondo de la RDRAM que aun no se ha presentado
     for (MemoryFrame& m : g_memFrames) if (m.pending && m.image == g_drawImage && m.verts.size() < 200000u) over = &m;
     if (over && over->pixels == 0u && ++over->tasks > (g_splitFrames ? 64u : 8u)) { over->pending = false; over = nullptr; }  // el VI no lo muestra
-    if (!over && g_memBackgrounds && wholeClear) over = claimMemoryFrame(g_drawImage, 0u);
+    // Borrar un framebuffer que el VI ha mostrado pero no esta mostrando no se ve todavia en la consola. Chameleon Twist 2
+    // borra el del cuadro siguiente en una lista aparte: publicada, tapaba con negro el cuadro recien dibujado. Se guarda
+    // hasta que el VI la muestre o llegue lo que se dibuja encima
+    const uint32_t reading = g_viOrigin.load();
+    const bool hidden = g_drawImage != 0 && shownImage(g_drawImage) && !(reading >= g_drawImage && reading - g_drawImage < 0x1000u);
+    if (over && mostClear && over->pixels == 0u) { over->verts.clear(); over->batches.clear(); over->tasks = 0; }  // lo borra
+    if (!over && ((wholeClear && g_memBackgrounds) || (mostClear && hidden))) over = claimMemoryFrame(g_drawImage, 0u);
     if (!over && g_splitFrames && g_drawImage != 0 && !frame.verts.empty()) over = claimMemoryFrame(g_drawImage, 0u);
     if (!frame.verts.empty() && over) {
         for (DrawBatch b : frame.batches) { b.first += (GLint)over->verts.size(); over->batches.push_back(b); }
@@ -2496,8 +2506,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
 
 // El VI empieza a leer de `origin`: si es el framebuffer con el cuadro pendiente, se entrega con el fondo debajo
 extern "C" void rcp_hle_vi_origin(const uint8_t* rdram, uint32_t origin) {
-    static std::atomic<uint32_t> s_origin{ 0 };
-    if (s_origin.exchange(origin) != origin) {
+    if (g_viOrigin.exchange(origin) != origin) {
         ++g_viSwaps;
         static std::atomic<uint32_t> s_at{ 0 };
         g_shownOrigins[s_at++ % 8u] = origin;

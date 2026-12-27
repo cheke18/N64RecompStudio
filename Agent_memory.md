@@ -1548,3 +1548,8 @@ Grupos por firma (pendientes):
 - **Causa:** el terreno conserva solo TEXEL1; con LOD y sin niveles de mipmap ni detalle el RDP usa la misma tesela que TEXEL0, y se tomaba la siguiente (sin configurar).
 - **Arreglo (`rcp_hle.cpp`, `singleTile`):** en ese modo TEXEL1 = TEXEL0.
 - Verificado: NCHE con escenario hasta 240 s (tambien con `N64_LLE=1`); NSME, NGEE, NFXE, NKTE; sintaxis arm64. Cambio general: vigilar otros juegos con LOD.
+
+## 2026-12-27 - (154) Chameleon Twist 2: pantalla negra
+- **Causa:** borra el framebuffer del cuadro siguiente en una lista aparte; publicada, tapaba con negro el cuadro recien dibujado.
+- **Arreglo (`rcp_hle.cpp`):** un borrado (casi) entero de una imagen ya mostrada pero que el VI no lee ahora se retiene hasta que se muestre o se dibuje encima.
+- Verificado: N2VE con menu y partida 240 s; NSME, NGEE, NFXE, NKTE, NCTE, NSWE, NW2E, NVRE, NREE; sintaxis arm64. Pendiente (ya pasaba): N2VE con tramos a ~20 fps y cortes de audio.
