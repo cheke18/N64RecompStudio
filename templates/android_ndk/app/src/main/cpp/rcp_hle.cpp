@@ -1017,6 +1017,7 @@ static bool shownImage(uint32_t image) {  // una direccion desde la que el VI ha
 // GPU no lo deja alli, asi que desde la primera vez los rectangulos de las pantallas sin triangulos se escriben ademas en la RDRAM
 static bool g_mirrorScreen = false, g_screenTris = false, g_lastScreenTris = false;
 static uint32_t g_imageTris = 0;  // triangulos 3D (o repuestos) en la imagen de color actual
+static bool g_imageCovered = false;  // un relleno la ha tapado entera: lo dibujado en ella se basta solo
 
 // Imagen de 8 bits (indices de paleta): el VI no la puede mostrar, solo se escribe en la RDRAM
 static bool g_color8 = false;
@@ -1139,7 +1140,10 @@ struct RenderedImage {
     uint32_t image = 0, width = 0, rows = 0, task = 0, used = 0, restored = 0, into = 0;
     uint64_t hash = 0;  // la RDRAM de la imagen al dibujarla: si cambia, la CPU ha puesto ahi otra cosa y manda la memoria
     bool framebuffer = false;  // un framebuffer o su copia: mostrarlo no lo invalida, volver a dibujar en el si
+    bool covered = false;
     bool unhashed = false;     // copia recien anotada: la suma se toma cuando terminan sus franjas
+    size_t replay = 0;         // primer lote de la tarea en curso con sus triangulos repuestos (+1; 0 = ninguno)
+    Scissor copied{};          // lo que abarcan las baldosas copiadas hasta ahora
     FrameBuild build;
     std::vector<std::pair<int, uint32_t>> textures;  // ranura y version de las que usa
 };
@@ -1166,25 +1170,31 @@ static RenderedImage* renderedSlot(uint32_t image) {  // la suya, o la que lleva
     return slot;
 }
 
-// Al dejar una imagen de color (`midTask`: la tarea sigue y puede copiarla enseguida): guarda lo dibujado en ella
-static void keepRenderedImage(const FrameBuild& f, const uint8_t* r, bool midTask) {
+// La ultima linea no cuenta en un framebuffer: Conker escribe por su cuenta dos pixeles al final de su copia de la pausa
+static uint64_t imageHash(const uint8_t* r, const RenderedImage& kept) {
+    return hashRdram(r, kept.image, kept.width * (kept.rows - (kept.framebuffer ? 1u : 0u)) * 2u);
+}
+
+// Al dejar una imagen de color: guarda lo dibujado en ella
+static void keepRenderedImage(const FrameBuild& f, const uint8_t* r) {
     for (RenderedImage& kept : g_rendered)
-        if (kept.unhashed) { kept.hash = hashRdram(r, kept.image, kept.width * kept.rows * 2u); kept.unhashed = false; }
+        if (kept.unhashed) { kept.hash = imageHash(r, kept); kept.unhashed = false; }
     const uint32_t image = g_colorImg, width = g_colorWidth, rows = (uint32_t)std::max(0, std::min(g_scissorPx.y1, 480));
     if (f.verts.size() <= g_imageFrom) return;  // no se ha dibujado nada
     for (RenderedImage& kept : g_rendered)  // otra tarea dibuja en ella: lo guardado ya no es lo que contiene
         if (kept.image == image && kept.framebuffer && kept.task != g_parseFrame) kept = {};
     if (f.verts.size() <= g_imageFrom + 6u || !g_color16 || !image || image == g_depthImg || image == g_lastDepthImg
-        || width < 320u || width != g_screenWidth.load() || !rows || image + (uint64_t)width * rows * 2u > 0x00800000u) return;
-    // Un framebuffer solo si lleva 3D y puede hacer falta. El limite corta una composicion que crece sobre si misma
+        || width < 256u || width != g_screenWidth.load() || !rows || image + (uint64_t)width * rows * 2u > 0x00800000u) return;
+    // Un framebuffer solo si lleva 3D o un borrado entero (y la CPU no lo refleja ya en la RDRAM), y siempre: el juego puede
+    // copiarlo una unica vez, despues de dibujarlo (la pausa de Conker). El limite corta una composicion que crece sobre si misma
     const bool shown = !renderTarget(image);
-    if (shown && (g_imageTris < 64u || !(midTask || g_fbCopies))) return;
+    if (shown && g_imageTris < 64u && !(g_imageCovered && !g_mirrorScreen)) return;
     if ((shown || g_fbCopies) && f.verts.size() - g_imageFrom > 60000u) return;
     RenderedImage* slot = renderedSlot(image);
     if (slot->image != image || slot->task != g_parseFrame) { slot->build = {}; slot->textures.clear(); slot->rows = 0; }
     slot->image = image; slot->width = width; slot->rows = std::max(slot->rows, rows); slot->task = slot->used = g_parseFrame;
-    slot->restored = 0; slot->framebuffer = shown || g_fbCopies;
-    slot->hash = hashRdram(r, image, width * slot->rows * 2u);
+    slot->restored = 0; slot->framebuffer = shown || g_fbCopies; slot->covered = g_imageCovered;
+    slot->hash = imageHash(r, *slot);
     for (const DrawBatch& b : f.batches) {
         const size_t first = std::max((size_t)b.first, g_imageFrom), end = (size_t)b.first + (size_t)b.count;
         if (end <= first) continue;
@@ -1206,7 +1216,15 @@ static void touchRenderedTextures() {
 
 // Un rectangulo que copia 1:1 un trozo de una imagen guardada al mismo sitio: en su lugar se pintan sus triangulos (una vez
 // por tarea) y la copia se salta. Si el destino es una imagen que no se muestra, solo se anota que ahora contiene lo mismo
-static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, float x1, float s0, float t0) {
+static void clipReplay(FrameBuild& f, const RenderedImage& kept) {
+    for (size_t i = 0; i < kept.build.batches.size() && kept.replay - 1u + i < f.batches.size(); ++i) {
+        const Scissor& own = kept.build.batches[i].st.scissor;
+        f.batches[kept.replay - 1u + i].st.scissor = { std::max(own.x0, kept.copied.x0), std::max(own.y0, kept.copied.y0),
+                                                       std::min(own.x1, kept.copied.x1), std::min(own.y1, kept.copied.y1) };
+    }
+}
+
+static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, float x1, float y1, float s0, float t0) {
     const TileDesc& t = g_tiles[tile];
     // Con mezcla contra la memoria (P o M del mezclador = CLR_MEM) no es una copia: ahi la imagen no sustituye a la pantalla
     const uint32_t mux = g_otherL >> (cycleType() == 1u ? 0u : 2u);
@@ -1218,23 +1236,37 @@ static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, fl
     for (RenderedImage& kept : g_rendered) {
         if (!kept.image || kept.width != g_timgWidth || g_colorImg == kept.image || y0 >= (float)kept.rows
             || from != (int64_t)kept.image + ((int64_t)y0 * kept.width + (int64_t)x0) * 2) continue;
-        if (kept.framebuffer && !whole) return false;  // un trozo de framebuffer no se puede repetir solo
-        if (kept.restored == g_parseFrame && kept.into == g_colorImg) return true;
+        auto fraction = [](float pixel, float size) { return (uint16_t)std::lround(std::max(0.f, std::min(1.f, pixel / size)) * 65535.f); };
+        const Scissor rect = { std::max(g_scissor.x0, fraction(x0, g_screenW)), std::max(g_scissor.y0, fraction(y0, g_screenH)),
+                               std::min(g_scissor.x1, fraction(x1, g_screenW)), std::min(g_scissor.y1, fraction(y1, g_screenH)) };
+        if (kept.restored == g_parseFrame && kept.into == g_colorImg) {
+            if (kept.replay) {
+                kept.copied = { std::min(kept.copied.x0, rect.x0), std::min(kept.copied.y0, rect.y0),
+                                std::max(kept.copied.x1, rect.x1), std::max(kept.copied.y1, rect.y1) };
+                clipReplay(f, kept);
+            }
+            return true;
+        }
         bool valid = (kept.framebuffer || renderTarget(kept.image))
-            && hashRdram(g_taskRdram, kept.image, kept.width * kept.rows * 2u) == kept.hash;
+            && imageHash(g_taskRdram, kept) == kept.hash;
         for (const auto& tex : kept.textures) valid = valid && g_textures[tex.first - 1].version == tex.second;
         if (!valid) { kept = {}; return false; }
-        kept.restored = kept.used = g_parseFrame; kept.into = g_colorImg;
+        kept.restored = kept.used = g_parseFrame; kept.into = g_colorImg; kept.replay = 0;
         if (kept.framebuffer && renderTarget(g_colorImg)) {
             RenderedImage* to = renderedSlot(g_colorImg);
             if (to == &kept) return false;
             *to = kept;
-            to->image = g_colorImg; to->task = g_parseFrame; to->restored = to->into = 0; to->unhashed = true;
+            to->image = g_colorImg; to->task = g_parseFrame; to->restored = to->into = 0; to->unhashed = true; to->replay = 0;
             return true;
         }
         for (DrawBatch b : kept.build.batches) { b.first += (GLint)f.verts.size(); f.batches.push_back(b); }
         f.verts.insert(f.verts.end(), kept.build.verts.begin(), kept.build.verts.end());
         g_imageTris += (uint32_t)(kept.build.verts.size() / 3u);
+        g_imageCovered = g_imageCovered || kept.covered;
+        if (kept.framebuffer) {
+            kept.replay = f.batches.size() - kept.build.batches.size() + 1u; kept.copied = rect;
+            clipReplay(f, kept);
+        }
         g_drawImage = g_paintImage = g_colorImg;
         return true;
     }
@@ -1257,7 +1289,7 @@ static bool offscreenImage() {
 
 // Copia de una region de un framebuffer visible a una imagen que nunca se muestra: es para releerla, no para verla
 static bool screenReadback() {
-    if (!g_color16 || !g_colorImg || g_colorImg == g_depthImg || g_colorImg == g_lastDepthImg || shownImage(g_colorImg)) return false;
+    if (!g_color16 || !g_colorImg || shownImage(g_colorImg)) return false;  // puede ser la memoria del Z (pausa de Conker)
     return g_timgSiz == 2u && (g_timgWidth == g_screenWidth.load() || g_timgWidth == 320u || g_timgWidth == 640u) && g_timgAddr && shownImage(g_timgAddr);
 }
 static bool mirrorScreen() {
@@ -1600,11 +1632,11 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
 // G_TEXRECT que copia 1:1 una imagen que la GPU dibujo (ver restoreRenderedImage)
 static bool restoreTexRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint32_t step) {
     const uint32_t cyc = cycleType();
-    float x1 = ((w0 >> 12) & 0xFFFu) / 4.f, dsdx = (int16_t)(step >> 16) / 1024.f;
+    float x1 = ((w0 >> 12) & 0xFFFu) / 4.f, y1 = (w0 & 0xFFFu) / 4.f, dsdx = (int16_t)(step >> 16) / 1024.f;
     const float x0 = ((w1 >> 12) & 0xFFFu) / 4.f, y0 = (w1 & 0xFFFu) / 4.f;
-    if (cyc == 2u) { dsdx /= 4.f; x1 += 1.f; }
+    if (cyc == 2u) { dsdx /= 4.f; x1 += 1.f; y1 += 1.f; }
     if (cyc == 3u || dsdx != 1.f || (int16_t)(step & 0xFFFFu) != 1024) return false;
-    return restoreRenderedImage(f, (int)((w1 >> 24) & 7u), x0, y0, x1, (int16_t)(st0 >> 16) / 32.f, (int16_t)(st0 & 0xFFFFu) / 32.f);
+    return restoreRenderedImage(f, (int)((w1 >> 24) & 7u), x0, y0, x1, y1, (int16_t)(st0 >> 16) / 32.f, (int16_t)(st0 & 0xFFFFu) / 32.f);
 }
 
 // S2DEX2 G_BG_COPY / G_BG_1CYC: un fondo (uObjBg) tomado de la RDRAM. Se dibuja por franjas que caben en la TMEM,
@@ -2085,7 +2117,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     if (!rdpList && !g_listVerts.empty()) {  // el borrado que la CPU envio por el RDP antes de esta tarea
         frame.verts = std::move(g_listVerts); frame.batches = std::move(g_listBatches); g_listVerts.clear(); g_listBatches.clear();
     }
-    g_imageFrom = frame.verts.size(); g_imageTris = 0;
+    g_imageFrom = frame.verts.size(); g_imageTris = 0; g_imageCovered = false;
     // Borrado por franjas de otro framebuffer despues de dibujar: [primer vertice, final), filas cubiertas
     uint32_t nextImage = 0; size_t nextFrom = 0, nextEnd = 0; float nextTop = 0.f, nextBottom = 0.f;
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
@@ -2287,9 +2319,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             auto isHalf = [](uint32_t c) { return c == 0xB4u || c == 0xB3u || c == 0xB2u || c == 0xE1u || c == 0xF1u; };
             if (pc + 16 <= 0x00800000u && isHalf(command(pc) >> 24) && isHalf(command(pc + 8) >> 24)) {
                 const bool readback = screenReadback();
-                if (readback && !g_screenTris && !g_lastScreenTris) g_mirrorScreen = true;
+                if (readback && g_colorImg != g_depthImg && !g_screenTris && !g_lastScreenTris) g_mirrorScreen = true;
                 // Copiar a la imagen de profundidad (el Z guardado de un decorado) no pinta nada en pantalla
-                const bool toDepth = g_depthImg && g_colorImg == g_depthImg && !shownImage(g_colorImg);
+                const bool toDepth = g_depthImg && g_colorImg == g_depthImg && !readback && !shownImage(g_colorImg);
                 if (g_color8) indexedTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 else if (!toDepth && !sideBuffer()
                          && !(op == 0xE4u && restoreTexRect(frame, w0, w1, command(pc + 4), command(pc + 12))) && !readback)
@@ -2317,7 +2349,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xF0u) loadTlut(rdram, w0, w1);            // G_LOADTLUT
         else if (op == 0xF7u) { g_fillWord = w1; uint16_t c=(uint16_t)(w1&0xFFFFu); g_fillR=((c>>11)&0x1F)/31.f; g_fillG=((c>>6)&0x1F)/31.f; g_fillB=((c>>1)&0x1F)/31.f; }
         else if (op == 0xFFu) {  // G_SETCIMG: el ancho da la resolucion de los rectangulos (320x240 o 640x480)
-            if (resolveAddr(w1) != g_colorImg) { keepRenderedImage(frame, rdram, true); g_imageFrom = frame.verts.size(); g_imageTris = 0; }
+            if (resolveAddr(w1) != g_colorImg) { keepRenderedImage(frame, rdram); g_imageFrom = frame.verts.size(); g_imageTris = 0; g_imageCovered = false; }
             g_colorImg = resolveAddr(w1);
             g_scratchClearDepth = true;
             const uint32_t width = (w0 & 0xFFFu) + 1u;
@@ -2340,6 +2372,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (g_color8) { indexedFill(rdram, x0, y0, x1, y1); continue; }
             if (sideBuffer()) continue;
             if (mirrorScreen()) mirrorFill(rdram, x0, y0, x1, y1);
+            if (x0 <= 8.f && y0 <= 8.f && x1 >= (float)g_colorWidth - 9.f && y1 >= (float)g_scissorPx.y1 - 9.f) g_imageCovered = true;
             DrawState st{}; float r = g_fillR, g = g_fillG, b = g_fillB;
             if (g_color32) { r = (g_fillWord >> 24) / 255.f; g = ((g_fillWord >> 16) & 0xFFu) / 255.f; b = ((g_fillWord >> 8) & 0xFFu) / 255.f; }  // Quake II: sin esto, el negro salia azul
             if (cycleType() >= 2u) { x1 += 1.f; y1 += 1.f; st.cc0 = CC_SHADE0; st.cc1 = CC_SHADE1; }  // relleno: borde incluido
@@ -2366,7 +2399,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (cycleType() >= 2u) g_paintImage = painted;  // un relleno liso no cuenta como dibujo
         }
     }
-    keepRenderedImage(frame, rdram, false);
+    keepRenderedImage(frame, rdram);
     if (!rdpList) g_taskFullSync = sawFullSync || !cleanEnd;
     if (rdpList) { g_listVerts = std::move(frame.verts); g_listBatches = std::move(frame.batches); return; }  // se dibuja con la tarea siguiente
     // La tarea termina borrando el framebuffer del cuadro siguiente (WCW-nWo Revenge): aqui solo hay una superficie y

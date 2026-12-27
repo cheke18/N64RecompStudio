@@ -1515,3 +1515,8 @@ Grupos por firma (pendientes):
 - **Causa:** el juego entrega matrices ya combinadas (`gSPForceMatrix`, `G_MV_MATRIX_1..4`) y en F3DEX 1.x / Fast3D se ignoraban.
 - **Arreglo (`rcp_hle.cpp`):** al llegar el cuarto trozo (0x9C) se carga la matriz entera.
 - Verificado: intro, menus y sala principal como con el microcodigo original; NSME, NGEE, NFXE, NKTE bien; sintaxis arm64. Los silencios de la tanda coincidian con compilaciones en el PC. Sin probar dentro de un nivel ni en Android/Quest.
+
+## 2026-12-27 - (148) Conker: la pausa salia con fondo de ruido
+- **Causa:** al pausar guarda la pantalla en la memoria del Z y la redibuja; la GPU no deja pixeles en la RDRAM y la copia traia basura.
+- **Arreglo (`rcp_hle.cpp`):** se guardan los triangulos de cada pantalla y se repiten al copiarla, tambien por baldosas (amplia 142).
+- Verificado: NFUE con la escena congelada en la pausa, NMFE igual de bien; NSME, NGEE, NFXE, NKTE, N3PE, NVGE y sintaxis arm64. Aparte (ya pasaba): Vigilante 8 2nd Offense saca cuadros negros en explosiones; Conker tiene una mancha negra sobre el hocico en los primeros planos.
