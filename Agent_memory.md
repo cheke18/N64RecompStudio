@@ -1520,3 +1520,8 @@ Grupos por firma (pendientes):
 - **Causa:** al pausar guarda la pantalla en la memoria del Z y la redibuja; la GPU no deja pixeles en la RDRAM y la copia traia basura.
 - **Arreglo (`rcp_hle.cpp`):** se guardan los triangulos de cada pantalla y se repiten al copiarla, tambien por baldosas (amplia 142).
 - Verificado: NFUE con la escena congelada en la pausa, NMFE igual de bien; NSME, NGEE, NFXE, NKTE, N3PE, NVGE y sintaxis arm64. Aparte (ya pasaba): Vigilante 8 2nd Offense saca cuadros negros en explosiones; Conker tiene una mancha negra sobre el hocico en los primeros planos.
+
+## 2026-12-27 - (149) Conker: mancha negra donde va el hocico
+- **Causa:** las partes sin textura se colorean con K5 de `G_SETCONVERT`, que se ignoraba (valia 0).
+- **Arreglo (`rcp_hle.cpp`):** se leen K4/K5 y entran en el combinador (GPU y software).
+- Verificado: hocico claro en NFUE; NSME, NGEE, NFXE, NKTE bien; sintaxis arm64. Pendiente: las luces propias de Conker no se calculan (se ve mas plano) y con `N64_LLE=1` la pantalla queda negra desde ~50 s.

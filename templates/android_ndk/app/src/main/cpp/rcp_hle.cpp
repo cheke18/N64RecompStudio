@@ -41,6 +41,7 @@ struct DrawState {
                             // 3 = sin niebla: el alfa del color de niebla es el factor de la mezcla con la memoria
     uint8_t primLod;        // PRIM_LOD_FRAC de G_SETPRIMCOLOR
     uint8_t zMask;          // triangulos translucidos cuyo destino es la imagen Z: solo marcan la plantilla (stencil)
+    uint32_t convert;       // K4 y K5 de G_SETCONVERT, solo si el combinador los lee
     bool operator==(const DrawState&) const = default;
 };
 // Transformacion de G_VIEWPORT respecto a la pantalla completa, en espacio de recorte: x' = x*sx + w*tx
@@ -110,6 +111,11 @@ static std::atomic<bool> g_glLost{ false };
 static uint32_t g_fogColor = 0, g_blendColor = 0;
 static float g_fogMul = 0.f, g_fogOffset = 0.f;
 static uint8_t g_primLod = 0;
+// G_SETCONVERT: K4 (entrada B = 7 del combinador) y K5 (entrada C = 15), de 9 bits con signo. Conker ilumina con K5 las
+// partes sin textura de sus personajes, (SHADE - ENV) * K5 + PRIM: sin el, el hocico salia negro
+static uint32_t g_convert = 0;
+static float convertK4(uint32_t w) { const int k = (int)((w >> 9) & 0x1FFu); return (k >= 0x180 ? k - 0x200 : k) / 255.f; }
+static float convertK5(uint32_t w) { const int k = (int)(w & 0x1FFu); return (k >= 0x100 ? k - 0x200 : k) / 255.f; }
 static int g_curTex1 = 0;
 static float g_tex1W = 1.f, g_tex1H = 1.f;
 static uint32_t g_geomMode = 0;
@@ -992,6 +998,7 @@ static DrawState rdpState() {
     }
     const CombinerInputs first = combinerInputs(g_cc0, g_cc1, 0), second = combinerInputs(g_cc0, g_cc1, 1);
     if (first.c == 14u || first.ac == 6u || (cycles == 2 && (second.c == 14u || second.ac == 6u))) st.primLod = g_primLod;
+    if (first.b == 7u || first.c == 15u || (cycles == 2 && (second.b == 7u || second.c == 15u))) st.convert = g_convert & 0x3FFFFu;
     return st;
 }
 
@@ -1331,11 +1338,12 @@ static bool writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[
             };
             auto factor = [&](uint32_t i, int ch) {
                 if (i < 6u) return color(i, ch);
-                switch (i) { case 7: return comb[3]; case 8: return t0[3]; case 9: return t1[3]; case 10: return prim[3]; case 11: return shade[3]; case 12: return env[3]; case 14: return lod; default: return 0.f; }
+                switch (i) { case 7: return comb[3]; case 8: return t0[3]; case 9: return t1[3]; case 10: return prim[3]; case 11: return shade[3]; case 12: return env[3]; case 14: return lod; case 15: return convertK5(g_convert); default: return 0.f; }
             };
             float next[4];
             for (int ch = 0; ch < 3; ++ch) {
-                const float a = cc[pass][0] == 6u ? 1.f : color(cc[pass][0], ch), b = cc[pass][1] == 6u ? 0.f : color(cc[pass][1], ch);
+                const float a = cc[pass][0] == 6u ? 1.f : color(cc[pass][0], ch);
+                const float b = cc[pass][1] == 6u ? 0.f : (cc[pass][1] == 7u ? convertK4(g_convert) : color(cc[pass][1], ch));
                 const float d = cc[pass][3] == 6u ? 1.f : color(cc[pass][3], ch);
                 next[ch] = std::min(1.f, std::max(0.f, (a - b) * factor(cc[pass][2], ch) + d));
             }
@@ -2311,6 +2319,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (op == 0xFAu) { g_primColor = w1; g_primLod = (uint8_t)(w0 & 0xFFu); }  // G_SETPRIMCOLOR (RGBA, LOD)
         else if (op == 0xF8u) g_fogColor = w1;                    // G_SETFOGCOLOR
         else if (op == 0xFBu) g_envColor = w1;                    // G_SETENVCOLOR
+        else if (op == 0xECu) g_convert = w1;                     // G_SETCONVERT (K0..K3, de YUV, no se usan)
         else if (op == 0xFCu) { g_cc0 = w0 & 0x00FFFFFFu; g_cc1 = w1; g_texDirty = true; }  // G_SETCOMBINE
         else if (op == 0xEFu) { g_otherH = rspH = w0 & 0x00FFFFFFu; g_otherL = rspL = w1; g_texDirty = true; }  // G_RDPSETOTHERMODE
         else if (op == 0xE4u || op == 0xE5u) {                    // G_TEXRECT / G_TEXRECTFLIP
@@ -2535,7 +2544,7 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static GLuint s_drawFbo = 0, s_colorRbo = 0, s_depthRbo = 0, s_resFbo = 0, s_resTex = 0;
     static int s_fboW = 0; static uint32_t s_fboRenderedSeq = 0;
     static GLint uTex = -1, uCc = -1, uAc = -1, uCc2 = -1, uAc2 = -1, uCycle = -1, uPrim = -1, uEnv = -1, uAlphaTest = -1;
-    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1;
+    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1, uK = -1;
     if (g_glLost.exchange(false)) {  // contexto EGL nuevo: los objetos anteriores ya no existen
         g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
         s_glTex.clear(); s_glVersion.clear(); s_whiteTex = 0;
@@ -2548,15 +2557,15 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
         const char* fs = R"(#version 300 es
 precision mediump float;
 in vec4 vC; in highp vec2 vUV; in highp vec2 vUV1; out vec4 fC;
-uniform sampler2D uTex; uniform sampler2D uTex1; uniform int uTwo; uniform int uFog; uniform vec4 uFogColor; uniform float uLod; uniform ivec4 uCc; uniform ivec4 uAc; uniform ivec4 uCc2; uniform ivec4 uAc2; uniform int uCycle;
+uniform sampler2D uTex; uniform sampler2D uTex1; uniform int uTwo; uniform int uFog; uniform vec4 uFogColor; uniform float uLod; uniform vec4 uK; uniform ivec4 uCc; uniform ivec4 uAc; uniform ivec4 uCc2; uniform ivec4 uAc2; uniform int uCycle;
 uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest;
 vec4 t; vec4 t1; vec4 comb;
 vec3 src(int i){ if(i==0) return comb.rgb; if(i==1) return t.rgb; if(i==2) return t1.rgb; if(i==3) return uPrim.rgb; if(i==4) return vC.rgb; if(i==5) return uEnv.rgb; return vec3(0.0); }
-vec3 mulSrc(int i){ if(i<6) return src(i); if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==13||i==14) return vec3(uLod); return vec3(0.0); }
+vec3 mulSrc(int i){ if(i<6) return src(i); if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==13||i==14) return vec3(uLod); if(i==15) return vec3(uK.y); return vec3(0.0); }
 float asrc(int i){ if(i==0) return comb.a; if(i==1) return t.a; if(i==2) return t1.a; if(i==3) return uPrim.a; if(i==4) return vC.a; if(i==5) return uEnv.a; if(i==6) return 1.0; return 0.0; }
 vec4 combine(ivec4 cc, ivec4 ac){
   vec3 a = cc.x==6 ? vec3(1.0) : (cc.x<6 ? src(cc.x) : vec3(0.0));
-  vec3 b = cc.y<6 ? src(cc.y) : vec3(0.0);
+  vec3 b = cc.y<6 ? src(cc.y) : (cc.y==7 ? vec3(uK.x) : vec3(0.0));
   vec3 c = mulSrc(cc.z);
   vec3 d = cc.w==6 ? vec3(1.0) : (cc.w<6 ? src(cc.w) : vec3(0.0));
   float m = ac.z==0 ? 0.0 : (ac.z==6 ? uLod : asrc(ac.z));  // C de alfa: 0 = LOD_FRAC, 6 = PRIM_LOD_FRAC
@@ -2590,6 +2599,7 @@ void main(){
         glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)(10 * sizeof(float)));
         uTex1 = glGetUniformLocation(g_rcpProg, "uTex1"); uTwo = glGetUniformLocation(g_rcpProg, "uTwo"); uFog = glGetUniformLocation(g_rcpProg, "uFog");
         uFogColor = glGetUniformLocation(g_rcpProg, "uFogColor"); uLod = glGetUniformLocation(g_rcpProg, "uLod");
+        uK = glGetUniformLocation(g_rcpProg, "uK");
         const uint32_t white = 0xFFFFFFFFu;
         glActiveTexture(GL_TEXTURE0);
         glGenTextures(1, &s_whiteTex); glBindTexture(GL_TEXTURE_2D, s_whiteTex);
@@ -2752,6 +2762,7 @@ void main(){
         if (!prev || s.fog != prev->fog) glUniform1i(uFog, s.fog);
         if (!prev || s.fogColor != prev->fogColor) color(uFogColor, s.fogColor);
         if (!prev || s.primLod != prev->primLod) glUniform1f(uLod, s.primLod / 255.f);
+        if (!prev || s.convert != prev->convert) glUniform4f(uK, convertK4(s.convert), convertK5(s.convert), 0.f, 0.f);
         glDrawArrays(GL_TRIANGLES, b.first, b.count);
         prev = &s;
     }
