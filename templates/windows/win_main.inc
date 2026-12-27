@@ -674,22 +674,23 @@ static void autoplayTick() {
     static const uint64_t s_start = perfNowNs();
     static uint16_t s_last = 0;
     const uint64_t ms = (perfNowNs() - s_start) / 1000000ull;
-    const uint16_t A = 0x8000, B = 0x4000, Z = 0x2000, START = 0x1000;
+    const uint16_t A = 0x8000, B = 0x4000, Z = 0x2000, START = 0x1000, R = 0x0010;
     uint16_t buttons = 0; int x = 0, y = 0;
     static const std::vector<PasoGuion> s_guion = cargarGuion();
     if (!s_guion.empty()) {
         for (const auto& p : s_guion) if (ms >= p.desde && ms < p.hasta) { buttons = p.botones; x = p.x; y = p.y; }
     }
     else if (ms < 8000) {}                                   // logotipos: sin tocar nada
-    else if (ms < 60000) {                                   // menus: Start, A, A
+    else if (ms < 60000) {                                   // menus: Start, A, R, A (Mischief Makers pasa el texto con L o R)
         const uint64_t t = ms % 4500;
-        if (t < 150) buttons = START; else if ((t >= 1500 && t < 1650) || (t >= 3000 && t < 3150)) buttons = A;
+        if (t < 150) buttons = START; else if ((t >= 1500 && t < 1650) || (t >= 3000 && t < 3150)) buttons = A; else if (t >= 2250 && t < 2400) buttons = R;
     } else {                                                 // juego
         static const int kStick[8][2] = { {0,80}, {0,80}, {60,55}, {0,80}, {-60,55}, {0,80}, {80,0}, {-80,0} };
         const int* d = kStick[(ms / 2500) % 8]; x = d[0]; y = d[1];
         if (ms % 2000 < 1400) buttons |= A;
         if (ms % 5000 < 150) buttons |= B;
         if (ms % 7000 < 300) buttons |= Z;
+        if (ms % 9000 >= 4500 && ms % 9000 < 4650) buttons |= R;
         if (ms % 60000 < 150) buttons = START;
         // Muchos menus de pausa no responden hasta ver el stick en reposo (WCW Backstage Assault)
         if (ms % 60000 < 6000) { x = 0; y = 0; }

@@ -1559,3 +1559,7 @@ Grupos por firma (pendientes):
 - **Arreglo (`rcp_hle.cpp`):** `queuedTextures` protege lo pendiente; un rectangulo decodifica solo su ventana.
 - Verificado: NSME, NGEE, NFXE, NKTE, NWSE, NISE; sintaxis arm64. Sin repetir la pantalla exacta que fallaba. Pendiente: sombras de los jugadores como cuadrados oscuros en NJPE.
 - Medidas a solas: N9FE, N7IE y NF9E sin silencios (lo de la tanda era carga del PC).
+
+## 2026-12-27 - (156) Mischief Makers: no era un fallo
+- El texto solo pasa con L o R (`pulsado & (L|R)`). La pulsacion de prueba (`win_main.inc`, `N64_AUTOPLAY`) toca ahora tambien R. El juego del usuario no cambia.
+- Verificado: NTME llega al mapa de niveles; SM64 normal. Bajones vistos en GoldenEye y NTME con muchas pruebas abiertas: medir a solas.
