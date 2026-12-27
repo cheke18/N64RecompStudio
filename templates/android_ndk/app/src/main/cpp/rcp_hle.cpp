@@ -102,6 +102,7 @@ static uint8_t g_timgSiz = 0;
 static int g_texTile = 0, g_curTex = 0;
 static bool g_texDirty = true;
 static float g_texW = 1.f, g_texH = 1.f;
+static int g_texFromS = 0, g_texFromT = 0;              // primer texel de la textura resuelta (solo rectangulos)
 static std::vector<TexImage> g_textures;                  // protegido por g_triMutex
 static std::unordered_map<uint64_t, int> g_texCache;      // solo el parser
 static std::vector<int> g_texFree;                       // ranuras libres (solo el parser)
@@ -821,10 +822,22 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
         // con un tile de 609x49: recortados a 26 filas salian como ruido)
         if (!at.mask && !(t.maskt && t.maskt <= 10u && !(t.cmt & 2))) h = srcH;
     }
+    // Un rectangulo solo lee su trozo. ISS 64 pinta letras y casillas de 16x16 con una mascara de 512 en espejo: se
+    // decodificaba 1 MB por cada una. Se toma solo la ventana que se lee, ya repetida o reflejada
+    auto window = [](float c0, float c1, uint8_t wrap, int& from, int& size) {
+        const float lo = std::floor(std::min(c0, c1)) - 1.f, hi = std::ceil(std::max(c0, c1)) + 1.f;
+        if (wrap == 2 || size < 256 || !(hi - lo <= size / 4)) return false;
+        from = (int)lo; size = (int)(hi - lo); return true;
+    };
+    int fromS = 0, fromT = 0;
+    const int periodS = w, periodT = h;
+    const bool cutS = span && window(span->s0, span->s1, as.wrap, fromS, w);
+    const bool cutT = span && window(span->t0, span->t1, at.wrap, fromT, h);
+    g_texFromS = fromS; g_texFromT = fromT;
     g_texW = (float)w; g_texH = (float)h;
-    uint8_t wrapS = as.wrap, wrapT = at.wrap;
-    if (span && std::min(span->s0, span->s1) > -0.5f && std::max(span->s0, span->s1) < w + 0.5f) wrapS = 2;
-    if (span && std::min(span->t0, span->t1) > -0.5f && std::max(span->t0, span->t1) < h + 0.5f) wrapT = 2;
+    uint8_t wrapS = cutS ? 2 : as.wrap, wrapT = cutT ? 2 : at.wrap;
+    if (span && !cutS && std::min(span->s0, span->s1) > -0.5f && std::max(span->s0, span->s1) < w + 0.5f) wrapS = 2;
+    if (span && !cutT && std::min(span->t0, span->t1) > -0.5f && std::max(span->t0, span->t1) < h + 0.5f) wrapT = 2;
 
     const uint8_t linear = (!point && linearFilter() && cycleType() != 2u) ? 1 : 0;
     uint64_t key = 1469598103934665603ull;
@@ -835,11 +848,30 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     // un tile de 39): la clave de la cache cubre todo lo que se decodifica, o se reutilizaba un trozo que empezaba igual
     const uint32_t keyBytes = std::max(rowBytes, std::min((((uint32_t)w << t.siz) + 1u) >> 1, stride));
     const int keyRows = std::max(srcH, std::min(h, (int)(4096u / std::max(1u, stride))));
-    for (int y = 0; !(y >= keyRows); ++y)
-        for (uint32_t x = 0; !(x >= keyBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & g_tmemReadMask]);
+    const bool cut = cutS || cutT;
+    if (!cut)
+        for (int y = 0; !(y >= keyRows); ++y)
+            for (uint32_t x = 0; !(x >= keyBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & g_tmemReadMask]);
     const uint32_t swapped = (t.siz == 3 ? 8u : 4u);
     const bool preSwapped = g_tmemRaw[t.tmem & 511u] != 0;
     if (preSwapped) mix(swapped);
+    std::vector<uint32_t> part;  // la ventana: corta, se decodifica siempre y entra entera en la clave
+    if (cut) {
+        auto fold = [](int i, int n, uint8_t wrap) {  // posicion dentro de la mascara, repetida (0) o en espejo (1)
+            const int period = wrap == 1 ? 2 * n : n, m = ((i % period) + period) % period;
+            return m < n ? m : period - 1 - m;
+        };
+        part.resize((size_t)w * h);
+        for (int y = 0; !(y >= h); ++y) {
+            const int line = cutT ? fold(fromT + y, periodT, at.wrap) : texIndex(at, y);
+            const uint32_t row = t.tmem * 8u + (uint32_t)line * stride;
+            const uint32_t flip = (preSwapped && (line & 1)) ? swapped : 0u;
+            for (int x = 0; !(x >= w); ++x) {
+                part[(size_t)y * w + x] = decodeTexel(t, row, cutS ? fold(fromS + x, periodS, as.wrap) : texIndex(as, x), flip);
+                mix(part[(size_t)y * w + x]);
+            }
+        }
+    }
     if (t.fmt == 2) {
         uint32_t first = (t.siz == 0) ? t.palette * 16u : 0u, n = (t.siz == 0) ? 16u : 256u;
         for (uint32_t i = 0; !(i >= n); ++i) mix(g_tlut[(first + i) & 255u]);
@@ -893,7 +925,8 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
         hashes.push_back(riceCrc32Raw(palBE.data(), palBE.size(), false));
     }
 
-    if (!tryLoadHdTexture(hashes, img)) {
+    if (cut) img.rgba = std::move(part);  // un paquete HD sustituye texturas enteras, no ventanas
+    else if (!tryLoadHdTexture(hashes, img)) {
         for (int y = 0; !(y >= h); ++y) {
             const int line = texIndex(at, y);
             const uint32_t row = t.tmem * 8u + (uint32_t)line * stride;
@@ -911,6 +944,24 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     g_texCache[key] = id;
     return id;
 }
+static std::vector<GlVertex> g_listVerts;     // lo dibujado por la ultima lista del RDP: se antepone a la tarea grafica siguiente
+static std::vector<DrawBatch> g_listBatches;
+
+// Ranuras de textura que usa algo aun sin pintar: la entrega que el hilo GL no ha recogido, los cuadros que el VI no ha
+// mostrado y la lista del RDP pendiente. Un cuadro repartido en muchas tareas (alineacion de ISS 64) usa texturas de hace
+// mas de dos tareas; descartadas, sus rectangulos salian como cajas blancas. Con g_triMutex tomado
+static std::vector<bool> queuedTextures() {
+    std::vector<bool> used(g_textures.size() + 1u, false);
+    auto mark = [&used](const std::vector<DrawBatch>& batches) {
+        for (const DrawBatch& b : batches)
+            for (int slot : { b.st.tex, b.st.tex1 }) if (slot > 0 && (size_t)slot < used.size()) used[slot] = true;
+    };
+    if (g_takenSeq != g_submitSeq) mark(g_submittedBatches);
+    for (const MemoryFrame& m : g_memFrames) if (m.pending) mark(m.batches);
+    mark(g_listBatches);
+    return used;
+}
+
 static void trimTextureCache() {
     const bool forced = g_trimRequested.exchange(false);
     if (!forced && g_texBytes <= TEXTURE_BUDGET && g_texCache.size() < MAX_TEXTURES - 256) return;
@@ -923,8 +974,10 @@ static void trimTextureCache() {
     std::sort(old.begin(), old.end());
     size_t freed = 0;
     std::lock_guard<std::mutex> lk(g_triMutex);
+    const std::vector<bool> queued = queuedTextures();
     for (const auto& candidate : old) {
         if (g_texBytes <= targetBytes && g_texCache.size() <= targetCount) break;
+        if (queued[candidate.second]) continue;
         TexImage& im = g_textures[candidate.second - 1];
         g_texBytes -= im.rgba.size() * 4u;
         g_texCache.erase(im.key);
@@ -1515,6 +1568,7 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
     const TexSpan span{ s0 * ss - t.uls / 4.f, (s0 + dsdx * alongEnd) * ss - t.uls / 4.f,
                         t0 * ts - t.ult / 4.f, (t0 + dtdy * acrossEnd) * ts - t.ult / 4.f };
     const int slot = resolveTexture(tile, true, &span);
+    const int fromS = g_texFromS, fromT = g_texFromT;
     g_texDirty = true;
     if (!slot) return;
     const TexImage& im = g_textures[slot - 1];
@@ -1528,8 +1582,8 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
     for (int y = top; y < bottom; ++y)
         for (int x = left; x < right; ++x) {
             const float along = flip ? y - y0 : x - x0, across = flip ? x - x0 : y - y0;
-            const int u = wrapAt((int)std::floor((s0 + dsdx * along) * ss - t.uls / 4.f), im.w, im.wrapS);
-            const int v = wrapAt((int)std::floor((t0 + dtdy * across) * ts - t.ult / 4.f), im.h, im.wrapT);
+            const int u = wrapAt((int)std::floor((s0 + dsdx * along) * ss - t.uls / 4.f) - fromS, im.w, im.wrapS);
+            const int v = wrapAt((int)std::floor((t0 + dtdy * across) * ts - t.ult / 4.f) - fromT, im.h, im.wrapT);
             const uint32_t texel = im.rgba[(size_t)v * im.w + u];
             const float tex[4] = { (texel & 255u) / 255.f, ((texel >> 8) & 255u) / 255.f, ((texel >> 16) & 255u) / 255.f, (texel >> 24) / 255.f };
             writeCombined(ram, (uint32_t)x, (uint32_t)y, tex);
@@ -1628,6 +1682,7 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     const float ss = shiftScale(t.shifts), ts = shiftScale(t.shiftt);
     const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2) && !singleTile(0);
     float tex0W = 1.f, tex0H = 1.f, tex1W = 1.f, tex1H = 1.f;
+    int from0S = 0, from0T = 0;
     if (cyc == 2u || combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
         const float alongEnd = flip ? y1 - y0 : x1 - x0, acrossEnd = flip ? x1 - x0 : y1 - y0;
         if (two) {
@@ -1637,7 +1692,7 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
         const TexSpan span{ s0 * ss - t.uls / 4.f, (s0 + dsdx * alongEnd) * ss - t.uls / 4.f,
                             t0 * ts - t.ult / 4.f, (t0 + dtdy * acrossEnd) * ts - t.ult / 4.f };
         st.tex = resolveTexture(tile, !linear, &span);
-        tex0W = g_texW; tex0H = g_texH;
+        tex0W = g_texW; tex0H = g_texH; from0S = g_texFromS; from0T = g_texFromT;
         g_texDirty = true;                   // los triangulos vuelven a resolver su propio tile
     }
     const TileDesc& t1 = g_tiles[(tile + 1) & 7];
@@ -1649,8 +1704,8 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
         const float along = flip ? y - y0 : x - x0, across = flip ? x - x0 : y - y0;
         float u = 0.f, v = 0.f, u1 = 0.f, v1 = 0.f;
         if (st.tex) {
-            u = ((s0 + dsdx * along) * ss - t.uls / 4.f + offS) / tex0W;
-            v = ((t0 + dtdy * across) * ts - t.ult / 4.f + offT) / tex0H;
+            u = ((s0 + dsdx * along) * ss - t.uls / 4.f - from0S + offS) / tex0W;
+            v = ((t0 + dtdy * across) * ts - t.ult / 4.f - from0T + offT) / tex0H;
         }
         if (st.tex1) {
             u1 = ((s0 + dsdx * along) * ss1 - t1.uls / 4.f + offS) / tex1W;
@@ -2050,8 +2105,6 @@ static uint32_t g_rdpListAddr = 0, g_rdpListBytes = 0;
 static std::atomic<bool> g_taskFullSync{ true };
 extern "C" bool rcp_hle_task_full_sync(void) { return g_taskFullSync.load(); }
 static Ucode g_lastUcode = UCODE_FAST3D;
-static std::vector<GlVertex> g_listVerts;     // lo dibujado por la ultima lista del RDP: se antepone a la tarea grafica siguiente
-static std::vector<DrawBatch> g_listBatches;
 extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize);
 extern "C" void rcp_hle_submit_rdp_list(const uint8_t* rdram, uint32_t physAddr, uint32_t bytes) {
     if (!rdram || physAddr == 0 || bytes < 8u || physAddr + bytes > 0x00800000u) return;

@@ -1553,3 +1553,9 @@ Grupos por firma (pendientes):
 - **Causa:** borra el framebuffer del cuadro siguiente en una lista aparte; publicada, tapaba con negro el cuadro recien dibujado.
 - **Arreglo (`rcp_hle.cpp`):** un borrado (casi) entero de una imagen ya mostrada pero que el VI no lee ahora se retiene hasta que se muestre o se dibuje encima.
 - Verificado: N2VE con menu y partida 240 s; NSME, NGEE, NFXE, NKTE, NCTE, NSWE, NW2E, NVRE, NREE; sintaxis arm64. Pendiente (ya pasaba): N2VE con tramos a ~20 fps y cortes de audio.
+
+## 2026-12-27 - (155) International Superstar Soccer 64: cajas blancas en la alineacion
+- **Causa:** la cache de texturas llena descartaba texturas aun sin pintar (el cuadro se reparte en muchas tareas) y cada casilla de 16x16 decodificaba 1 MB (mascara 512).
+- **Arreglo (`rcp_hle.cpp`):** `queuedTextures` protege lo pendiente; un rectangulo decodifica solo su ventana.
+- Verificado: NSME, NGEE, NFXE, NKTE, NWSE, NISE; sintaxis arm64. Sin repetir la pantalla exacta que fallaba. Pendiente: sombras de los jugadores como cuadrados oscuros en NJPE.
+- Medidas a solas: N9FE, N7IE y NF9E sin silencios (lo de la tanda era carga del PC).
