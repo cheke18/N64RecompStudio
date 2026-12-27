@@ -264,7 +264,7 @@ namespace
                "        for (uint32_t f = s->first; f < s->first + s->count; ++f) {\n"
                "            const RelocFunc* r = &kRelocFuncs[f];\n"
                "            const uint32_t base = vram - r->offset;\n"
-               "            if (base < 0x80000400u || (base & 15u) || !reloc_matches(vram, r->words, r->mask, r->hash) ||\n"
+               "            if (base < 0x80000400u || (base & 7u) || !reloc_matches(vram, r->words, r->mask, r->hash) ||\n"
                "                !reloc_matches(base, s->words, s->mask, s->hash)) continue;\n"
                "            s_loadedAt[i] = base;\n"
                "            s_sectionAddress[s->index] = (int32_t)base;\n"

@@ -1305,6 +1305,128 @@ namespace
         return overlays;
     }
 
+    // Motor de Paradigm (Indy Racing 2000, Beetle Adventure Racing, Duck Dodgers, F-1 World Grand Prix): cada modulo de
+    // codigo es un IFF "FORM....MODU" con COMM {-, -, texto, rodata, datos, bss, reubicaciones}, CODE (texto + rodata +
+    // datos) y RELA; los dos ultimos a veces van en un trozo "GZIP" {marca, tamano, MIO0}. No tiene direccion de
+    // enlace: se le asigna una ficticia, se enlaza aqui y sigue como un overlay reubicable mas
+    void findModuleOverlays(const Bytes& rom, std::vector<RelocOverlay>& overlays)
+    {
+        // Cada modulo empieza en un multiplo de 64 KB: todos sus pares HI16 / LO16 llevan el mismo acarreo
+        uint32_t vram = 0x81000000u;
+        std::set<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>> seen;
+        for (size_t at = 0x1000; at + 12 <= rom.n && vram < 0x8F000000u; at += 2)
+        {
+            if (std::memcmp(rom.d + at, "FORM", 4) != 0 || std::memcmp(rom.d + at + 8, "MODU", 4) != 0) continue;
+            const size_t end = at + 8 + static_cast<size_t>(rom.word(at + 4));
+            if (end > rom.n) continue;
+            std::vector<uint8_t> comm, code, rela;
+            uint32_t packed = 0;
+            for (size_t p = at + 12; p + 8 <= end;)
+            {
+                const size_t length = rom.word(p + 4), body = p + 8;
+                if (length > end - body) break;
+                const uint8_t* tag = rom.d + p;
+                std::vector<uint8_t> chunk;
+                if (std::memcmp(tag, "GZIP", 4) == 0 && length > 24 && std::memcmp(rom.d + body + 8, "MIO0", 4) == 0)
+                {
+                    tag = rom.d + body;
+                    if (!decompressBlock(rom, body + 8, chunk) || chunk.size() < rom.word(body + 4)) break;
+                    if (std::memcmp(tag, "CODE", 4) == 0) packed = static_cast<uint32_t>(body + 8);
+                }
+                else chunk.assign(rom.d + body, rom.d + body + length);
+                if (std::memcmp(tag, "COMM", 4) == 0) comm = std::move(chunk);
+                else if (std::memcmp(tag, "CODE", 4) == 0) code = std::move(chunk);
+                else if (std::memcmp(tag, "RELA", 4) == 0) rela = std::move(chunk);
+                p = body + ((length + 1) & ~static_cast<size_t>(1));
+            }
+            if (comm.size() < 28 || code.empty()) continue;
+            const Bytes c{ comm.data(), comm.size() };
+            const uint64_t text = c.word(8), rodata = c.word(12), data = c.word(16), bss = c.word(20), count = c.word(24);
+            const uint64_t length = text + rodata + data;
+            if (!text || (text & 3u) || (length & 3u) || length > code.size() || bss > 0x100000u || count * 4 > rela.size()) continue;
+            code.resize(static_cast<size_t>(length));
+            if (!seen.emplace(code, rela).second) continue;
+
+            const Bytes original{ code.data(), code.size() };
+            std::vector<uint8_t> linked = code;
+            auto patch = [&](size_t off, uint32_t value) {
+                for (int k = 0; k < 4; ++k) linked[off + k] = static_cast<uint8_t>(value >> (24 - 8 * k));
+            };
+            // Secciones a las que apunta una reubicacion (texto, rodata, datos, bss) y en las que puede estar
+            const uint64_t targets[4] = { 0, text, text + rodata, length };
+            const uint64_t places[3] = { 0, text + rodata, text };  // texto, datos, rodata
+            const uint32_t textEnd = vram + static_cast<uint32_t>(text);
+            RelocOverlay o;
+            std::set<uint32_t> entries{ vram }, tableTargets;
+            size_t high = 0, highReloc = 0;
+            bool hasHigh = false, highPending = false, highInText = false, valid = true;
+            const Bytes r{ rela.data(), rela.size() };
+            for (uint64_t i = 0; valid && i < count; ++i)
+            {
+                const uint32_t v = r.word(static_cast<size_t>(i) * 4);
+                const uint32_t section = v >> 28, place = (v >> 26) & 3u, type = (v >> 22) & 15u;
+                if (type == 3u || type == 4u) continue;
+                if (section > 3u || place > 2u || (type > 2u && type != 5u && type != 6u)) { valid = false; break; }
+                const uint64_t off = places[place] + (v & 0x3FFFFFu) * 2ull;
+                if ((off & 3u) || off + 4 > length) { valid = false; break; }
+                const uint32_t word = original.word(static_cast<size_t>(off));
+                const uint32_t base = vram + static_cast<uint32_t>(targets[section]);
+                const uint32_t address = vram + static_cast<uint32_t>(off);
+                const bool inText = place == 0 && off < text;
+                if (type == 0u)
+                {
+                    high = static_cast<size_t>(off); hasHigh = highPending = true; highInText = inText;
+                    if (inText) { highReloc = o.section.relocs.size(); o.section.relocs.push_back({ address, 0, 5u }); }
+                }
+                else if (type == 1u)
+                {
+                    if (!hasHigh) { valid = false; break; }
+                    const uint32_t target = base + (original.word(high) << 16) +
+                        static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(word & 0xFFFFu)));
+                    patch(static_cast<size_t>(off), (word & 0xFFFF0000u) | (target & 0xFFFFu));
+                    if (highPending)
+                    {
+                        patch(high, (original.word(high) & 0xFFFF0000u) | (((target + 0x8000u) >> 16) & 0xFFFFu));
+                        if (highInText) o.section.relocs[highReloc].target = target;
+                        highPending = false;
+                    }
+                    if (target >= vram && target < textEnd && !(target & 3u)) entries.insert(target);
+                    if (inText) o.section.relocs.push_back({ address, target, 6u });
+                }
+                else if (type == 2u)
+                {
+                    const uint32_t target = base + ((word & 0x03FFFFFFu) << 2);
+                    patch(static_cast<size_t>(off), (word & 0xFC000000u) | ((target >> 2) & 0x03FFFFFFu));
+                    if (target >= vram && target < textEnd) entries.insert(target);
+                    if (inText) o.section.relocs.push_back({ address, target, 4u });
+                }
+                else
+                {
+                    const uint32_t target = base + word;
+                    patch(static_cast<size_t>(off), target);
+                    if (target < vram || target >= textEnd || (target & 3u)) continue;
+                    // Desde .rodata un puntero sin prologo es una entrada de tabla de saltos
+                    const bool function = place != 2u || (original.word(target - vram) >> 16) == 0x27BDu;
+                    (function ? entries : tableTargets).insert(target);
+                }
+            }
+            if (!valid) continue;
+            o.section.vram = vram;
+            o.section.textEnd = textEnd;
+            o.section.size = static_cast<uint32_t>(length);
+            o.section.packedRom = packed;
+            auto& relocs = o.section.relocs;
+            relocs.erase(std::remove_if(relocs.begin(), relocs.end(), [](const SectionReloc& x) { return x.type == 5u && !x.target; }), relocs.end());
+            std::sort(relocs.begin(), relocs.end(), [](const SectionReloc& x, const SectionReloc& y) { return x.vram < y.vram; });
+            for (uint32_t t : tableTargets) entries.erase(t);
+            o.section.entries.assign(entries.begin(), entries.end());
+            o.section.tableTargets.assign(tableTargets.begin(), tableTargets.end());
+            o.bytes = std::move(linked);
+            overlays.push_back(std::move(o));
+            vram += static_cast<uint32_t>((length + bss + 0xFFFFu) & ~static_cast<uint64_t>(0xFFFFu));
+        }
+    }
+
     // Funciones de un overlay: de cada comienzo probado a su retorno; el codigo que queda entre una y la
     // siguiente es otra funcion (a la que nadie llama por su direccion)
     std::vector<std::pair<uint32_t, uint32_t>> overlayFunctions(const std::vector<uint8_t>& image, const CodeSection& s)
@@ -1674,6 +1796,7 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     if (taskCancelled(task_)) return;
     taskStep(task_, "Buscando overlays reubicables", 0.38f, 0.42f);
     std::vector<RelocOverlay> overlays = findRelocatableOverlays(rom);
+    findModuleOverlays(rom, overlays);
     std::vector<uint32_t> overlayRoms;
     for (const RelocOverlay& o : overlays) overlayRoms.push_back(o.section.packedRom);
     std::sort(overlayRoms.begin(), overlayRoms.end());

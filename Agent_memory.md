@@ -1578,3 +1578,9 @@ Grupos por firma (pendientes):
 - **Causa:** la silueta solo escribe Z y encima va un cuadrado translucido en modo calcomania, que en la consola solo pasa donde hay Z escrita.
 - **Arreglo (`rcp_hle.cpp`):** bit 1 de la plantilla marca donde se ha escrito Z; la calcomania translucida sin escritura exige esa marca (no con `g_keepSurface`).
 - Verificado: sombras con forma de jugador y alineacion sin cajas blancas; NSME, NGEE, NFXE, NKTE, Zelda, Mario Golf; sintaxis arm64. Cambio general: vigilar sombras en otros juegos.
+
+## 2026-12-27 - (160) Indy Racing 2000: negro 1 de cada 10 arranques, y modulos en el interprete
+- **Causa del cuelgue:** el juego libera la memoria de su audio con una tarea pendiente; la reverberacion la pisaba y la siguiente carga se quedaba sin memoria.
+- **Arreglo (`audio_hle.cpp`, `loadBlock/saveBlock`):** no escribir la linea de retardo si el juego ya ha cambiado esa memoria. Riesgo a vigilar: juegos que modifiquen por CPU un bufer que el audio lee y escribe.
+- **Modulos (`RomAnalyzer.cpp`, `findModuleOverlays`; `AndroidExporter.cpp` base a 8 bytes):** los `FORM....MODU` de Paradigm se recompilan (NNSE aun interpreta 718 funciones; NF2P sin probar).
+- Verificado: NICE carrera 240 s y 28 arranques; NSME, NGEE, NFXE, NKTE; NNSE, NDUE, NFWE con imagen. Pendiente: medir a solas NDUE y NFWE (cortes en la ultima ventana con el PC cargado).

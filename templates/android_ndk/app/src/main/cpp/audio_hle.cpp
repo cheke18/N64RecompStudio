@@ -70,13 +70,43 @@ void clearBuffer(uint32_t dmem, uint32_t count) {
     for (uint32_t i = 0; i < alignUp(count, 16); ++i) g_dmem[(dmem + i) & kDmemMask] = 0;
 }
 
-void loadBuffer(const uint8_t* r, uint32_t address) {
-    for (uint32_t i = 0; i < alignUp(g_au.count, 8); ++i) g_dmem[(g_au.in + i) & kDmemMask] = ramRead8(r, address + i);
+// La linea de retardo de la reverberacion solo la escribe y la lee el audio. Un juego puede liberarla con una tarea de
+// audio aun pendiente (Indy Racing 2000 al cambiar de escena): al escribirla despues pisaba la cabecera de un bloque libre
+// y la siguiente carga no encontraba memoria. Si ya no contiene lo que el audio dejo alli, es de otro y no se escribe
+uint8_t g_saved[0x00800000];       // lo ultimo que escribio el audio
+uint8_t g_blocks[0x00800000 / 8];  // por cada 8 bytes: 1 escrito, 2 leido
+
+// Lee un bloque de la RDRAM a la memoria de trabajo (A_LOADBUFF). Direcciones y tamanos van de 8 en 8 bytes
+void loadBlock(const uint8_t* r, uint32_t address, uint32_t dmem, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        g_dmem[(dmem + i) & kDmemMask] = ramRead8(r, address + i);
+        g_blocks[((address + i) & kRdramMask) >> 3] |= 2;
+    }
 }
 
-void saveBuffer(uint8_t* r, uint32_t address) {
-    for (uint32_t i = 0; i < alignUp(g_au.count, 8); ++i) ramWrite8(r, address + i, g_dmem[(g_au.out + i) & kDmemMask]);
+// Escribe un bloque de la memoria de trabajo en la RDRAM (A_SAVEBUFF)
+void saveBlock(uint8_t* r, uint32_t address, uint32_t dmem, uint32_t count) {
+    bool delayLine = !(address & 7u), changed = false, used = false;
+    for (uint32_t i = 0; i < count && delayLine; ++i) {
+        const uint32_t at = (address + i) & kRdramMask;
+        delayLine = g_blocks[at >> 3] == 3;
+        const uint8_t now = ramRead8(r, at);
+        changed |= now != g_saved[at];
+        used |= now != 0;  // todo a cero: el juego la ha vaciado, sigue siendo del audio
+    }
+    const bool reused = delayLine && changed && used;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = (address + i) & kRdramMask;
+        if (reused) { g_blocks[at >> 3] = 0; continue; }
+        const uint8_t value = g_dmem[(dmem + i) & kDmemMask];
+        ramWrite8(r, at, value);
+        g_saved[at] = value;
+        g_blocks[at >> 3] |= 1;
+    }
 }
+
+void loadBuffer(const uint8_t* r, uint32_t address) { loadBlock(r, address, g_au.in, alignUp(g_au.count, 8)); }
+void saveBuffer(uint8_t* r, uint32_t address) { saveBlock(r, address, g_au.out, alignUp(g_au.count, 8)); }
 
 void dmemMove(uint32_t from, uint32_t to, uint32_t count) {
     for (uint32_t i = 0; i < alignUp(count, 4); ++i) g_dmem[(to + i) & kDmemMask] = g_dmem[(from + i) & kDmemMask];
@@ -385,10 +415,8 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
         case 0x13: envMixerNead(w0, w1); break;
         case 0x14: case 0x15: {                                                          // LOADBUFF / SAVEBUFF
             const uint32_t count = alignUp((w0 >> 12) & 0xFFFu, 8), dmem = w0 & 0xFFFu;
-            for (uint32_t i = 0; i < count; ++i) {
-                if ((w0 >> 24) == 0x14) g_dmem[(dmem + i) & kDmemMask] = ramRead8(r, address + i);
-                else ramWrite8(r, address + i, g_dmem[(dmem + i) & kDmemMask]);
-            }
+            if ((w0 >> 24) == 0x14) loadBlock(r, address, dmem, count);
+            else saveBlock(r, address, dmem, count);
             break;
         }
         case 0x16: g_au.envValue[0] = (uint16_t)(w1 >> 16); g_au.envValue[1] = (uint16_t)w1; break;  // ENVSETUP2
@@ -575,10 +603,8 @@ void runNAudioCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
         case 0x04: case 0x06: {                                                            // LOADBUFF / SAVEBUFF
             const uint32_t count = alignUp((w0 >> 12) & 0xFFFu, 8), dmem = ((w0 & 0xFFFu) + kNaMain) & ~3u;
             const uint32_t address = w1 & kRdramMask & ~7u;
-            for (uint32_t i = 0; i < count; ++i) {
-                if (op == 0x04) g_dmem[(dmem + i) & kDmemMask] = ramRead8(r, address + i);
-                else ramWrite8(r, address + i, g_dmem[(dmem + i) & kDmemMask]);
-            }
+            if (op == 0x04) loadBlock(r, address, dmem, count);
+            else saveBlock(r, address, dmem, count);
             break;
         }
         case 0x05:                                                                         // RESAMPLE
