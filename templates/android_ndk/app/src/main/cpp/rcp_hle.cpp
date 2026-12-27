@@ -1495,6 +1495,11 @@ static void rasterScratch(const DrawState& st, const GlVertex* v) {
     uint8_t* ram = const_cast<uint8_t*>(g_taskRdram);
     static std::vector<float> s_depth;
     const int width = (int)g_colorWidth, maxRows = 256;
+    // El RSP recorta al volumen de vision ensanchado por la razon de recorte (como clipToViewport en la GPU), ademas de la
+    // tijera del RDP. Knockout Kings 2000 dibuja cada retrato en un bufer de 73x66 con la tijera de la pantalla entera y razon 1:
+    // sin esto el torso seguia mas abajo y pisaba el monticulo del juego (ya no podia reservar memoria y se colgaba)
+    const Scissor view = clipToViewport(SCISSOR_FULL);
+    auto pixel = [](uint16_t fraction, float size) { return (int)std::lround(fraction * size / 65535.f); };
     if (g_scratchClearDepth) { g_scratchClearDepth = false; s_depth.assign((size_t)width * maxRows, 2.f); }
     if (s_depth.size() < (size_t)width * maxRows) return;
     // Recorte contra el plano cercano (w > 0)
@@ -1525,10 +1530,10 @@ static void rasterScratch(const DrawState& st, const GlVertex* v) {
         if (std::fabs(area) < 1e-6f || (st.cull == 1 && area < 0.f) || (st.cull == 2 && area > 0.f)) continue;  // cara delantera: antihoraria
         const float lowX = std::min({ sx[0], sx[1], sx[2] }), highX = std::max({ sx[0], sx[1], sx[2] });
         const float lowY = std::min({ sy[0], sy[1], sy[2] }), highY = std::max({ sy[0], sy[1], sy[2] });
-        const int left = std::max({ (int)std::floor(std::max(lowX, 0.f)), g_scissorPx.x0, 0 });
-        const int right = std::min({ (int)std::ceil(std::min(highX, 4096.f)), width, g_scissorPx.x1 });
-        const int top = std::max({ (int)std::floor(std::max(lowY, 0.f)), g_scissorPx.y0, 0 });
-        const int bottom = std::min({ (int)std::ceil(std::min(highY, 4096.f)), maxRows, g_scissorPx.y1 });
+        const int left = std::max({ (int)std::floor(std::max(lowX, 0.f)), g_scissorPx.x0, pixel(view.x0, g_screenW) });
+        const int right = std::min({ (int)std::ceil(std::min(highX, 4096.f)), width, g_scissorPx.x1, pixel(view.x1, g_screenW) });
+        const int top = std::max({ (int)std::floor(std::max(lowY, 0.f)), g_scissorPx.y0, pixel(view.y0, g_screenH) });
+        const int bottom = std::min({ (int)std::ceil(std::min(highY, 4096.f)), maxRows, g_scissorPx.y1, pixel(view.y1, g_screenH) });
         if (left >= right || top >= bottom) continue;
         flushOffFill(ram);
         for (int y = top; y < bottom; ++y)

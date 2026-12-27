@@ -1568,3 +1568,8 @@ Grupos por firma (pendientes):
 - **Causa:** lineas de 640 en memoria de las que el VI solo saca 320 (escala horizontal 0x200); se tomaba 640 como pantalla.
 - **Arreglo (`rcp_hle.cpp/.h`, `main.cpp`):** con el 60 % de la linea o menos a la vista, ese trozo es la pantalla (`visibleColumns`).
 - Verificado: NLRE menu y seleccion a todo el ancho (sin jugar un nivel); NSME, NGEE, NFXE, NKTE; sintaxis arm64.
+
+## 2026-12-27 - (158) Knockout Kings 2000: negro tras elegir boxeadores
+- **Causa:** el retrato se dibuja en un bufer de 73x66 en RDRAM; sin el recorte del volumen de vision, el torso pisaba el monticulo del juego. Regresion de e349fe7 (cabezas de Pokemon Stadium).
+- **Arreglo (`rcp_hle.cpp`, `rasterScratch`):** recortar al volumen de vision ensanchado, como la consola.
+- Verificado: NKKE pelea 240 s a 60 fps; NSME, NGEE, NFXE, NKTE, Pokemon Stadium, Conker; sintaxis arm64. Sin probar "Create File". Pendiente: ruido de un instante en algunas cargas.
