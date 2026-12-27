@@ -1485,3 +1485,8 @@ Grupos por firma (pendientes):
 - **Causa:** el juego dibuja el volumen de sombra con la imagen Z como destino; `rcp_hle` lo pintaba en pantalla.
 - **Arreglo (`rcp_hle.cpp`, `windows/compat/GLES3/gl3.h`):** esos triangulos mezclados con prueba de profundidad solo marcan la plantilla (stencil); ahi las siguientes pruebas fallan. La superficie pasa a `GL_DEPTH24_STENCIL8`.
 - Verificado: NPWE sin bloque negro en ala delta y girocoptero; NSME, NGEE, NFXE, NKTE bien; sintaxis arm64. Sin ver la sombra en vuelo alto ni probar Android/Quest.
+
+## 2026-12-26 - (142) Mario Golf: campo y cielo en negro al preparar el golpe y en la pausa
+- **Causa:** el juego pinta el campo una vez, lo copia con el RDP desde un framebuffer a otra imagen y lo repone como fondo; la GPU no escribe en la RDRAM y la copia salia negra.
+- **Arreglo (`rcp_hle.cpp`):** la reposicion de triangulos de (131, Triple Play) vale tambien para copias de pantalla entera desde un framebuffer y copias de copias; las copias a la imagen Z ya no se pintan.
+- Verificado: NMFE con campo en golpe y pausa, 30 fps; NSME, NGEE, NFXE, NKTE, N3PE, NVGE bien; sintaxis arm64. Sin cubrir: una transicion que lee la copia como imagen de 304 de ancho; sin probar en tablet ni Quest.

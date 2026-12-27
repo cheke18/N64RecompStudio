@@ -1011,6 +1011,7 @@ static bool shownImage(uint32_t image) {  // una direccion desde la que el VI ha
 // El juego guarda lo que hay en pantalla en la RDRAM y luego lo repone o lo tine (Vigilante 8 2nd Offense en sus menus). La
 // GPU no lo deja alli, asi que desde la primera vez los rectangulos de las pantallas sin triangulos se escriben ademas en la RDRAM
 static bool g_mirrorScreen = false, g_screenTris = false, g_lastScreenTris = false;
+static uint32_t g_imageTris = 0;  // triangulos 3D (o repuestos) en la imagen de color actual
 
 // Imagen de 8 bits (indices de paleta): el VI no la puede mostrar, solo se escribe en la RDRAM
 static bool g_color8 = false;
@@ -1055,7 +1056,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     // Mortal Kombat 4 (Midway) deja G_CULL_BOTH puesto al dibujar todo su 2D (menus, retratos, fondos): en su consola
     // esos triangulos se ven, asi que con las dos caras marcadas no se descarta nada (antes solo salia el texto)
     if (cull == 3) cull = 0;
-    if (!scratchImage()) g_screenTris = true;
+    if (!scratchImage()) { g_screenTris = true; ++g_imageTris; }
     const bool geoZ = (g_geomMode & GEO_ZBUFFER) != 0;
     DrawState st = rdpState();
     st.cull = cull;
@@ -1125,17 +1126,21 @@ static bool g_color16 = false;
 static struct { uint32_t image, word; int x0, y0, x1, y1; bool pending; } g_offFill{};
 
 // ---- Imagenes dibujadas por la GPU y releidas como textura -------------------------------------
-// El juego dibuja una vez un decorado en una imagen del ancho de la pantalla que el VI nunca muestra y despues la copia
-// 1:1 debajo de cada cuadro (Triple Play 2000: el estadio visto desde el bate). La GPU no lo deja en la RDRAM, que conserva
-// lo que hubiera antes (rayas de basura): se guardan sus triangulos y se repiten en lugar de la copia
+// El juego dibuja una vez un decorado en una imagen del ancho de la pantalla y despues la copia 1:1 debajo de cada cuadro
+// (Triple Play 2000: el estadio visto desde el bate, en una imagen que el VI nunca muestra). La GPU no lo deja en la RDRAM,
+// que conserva lo que hubiera antes (rayas de basura o negro): se guardan sus triangulos y se repiten en lugar de la copia.
+// Mario Golf hace lo mismo con un framebuffer: pinta el campo, lo copia a otra imagen y lo repone desde alli
 struct RenderedImage {
-    uint32_t image = 0, width = 0, rows = 0, task = 0, restored = 0;
+    uint32_t image = 0, width = 0, rows = 0, task = 0, used = 0, restored = 0, into = 0;
     uint64_t hash = 0;  // la RDRAM de la imagen al dibujarla: si cambia, la CPU ha puesto ahi otra cosa y manda la memoria
+    bool framebuffer = false;  // un framebuffer o su copia: mostrarlo no lo invalida, volver a dibujar en el si
+    bool unhashed = false;     // copia recien anotada: la suma se toma cuando terminan sus franjas
     FrameBuild build;
     std::vector<std::pair<int, uint32_t>> textures;  // ranura y version de las que usa
 };
-static RenderedImage g_rendered[2];
+static RenderedImage g_rendered[6];
 static size_t g_imageFrom = 0;  // primer vertice dibujado en la imagen de color actual
+static bool g_fbCopies = false;   // el juego copia framebuffers enteros con el RDP: se guarda lo dibujado en ellos
 static const uint8_t* g_taskRdram = nullptr;  // la de la tarea en curso
 
 static bool renderTarget(uint32_t image) {  // el VI no ha leido de ella hace poco
@@ -1149,16 +1154,31 @@ static uint64_t hashRdram(const uint8_t* r, uint32_t at, uint32_t bytes) {
     return h;
 }
 
-// Al dejar una imagen de color: guarda lo dibujado en ella
-static void keepRenderedImage(const FrameBuild& f, const uint8_t* r) {
-    const uint32_t image = g_colorImg, width = g_colorWidth, rows = (uint32_t)std::max(0, std::min(g_scissorPx.y1, 480));
-    if (f.verts.size() <= g_imageFrom + 6u || !g_color16 || !image || image == g_depthImg || image == g_lastDepthImg
-        || width < 320u || width != g_screenWidth.load() || !rows || image + (uint64_t)width * rows * 2u > 0x00800000u
-        || !renderTarget(image)) return;
-    RenderedImage* slot = g_rendered[0].task <= g_rendered[1].task ? &g_rendered[0] : &g_rendered[1];
+static RenderedImage* renderedSlot(uint32_t image) {  // la suya, o la que lleva mas tiempo sin usarse
+    RenderedImage* slot = &g_rendered[0];
+    for (RenderedImage& kept : g_rendered) if (kept.used < slot->used) slot = &kept;
     for (RenderedImage& kept : g_rendered) if (kept.image == image) slot = &kept;
+    return slot;
+}
+
+// Al dejar una imagen de color (`midTask`: la tarea sigue y puede copiarla enseguida): guarda lo dibujado en ella
+static void keepRenderedImage(const FrameBuild& f, const uint8_t* r, bool midTask) {
+    for (RenderedImage& kept : g_rendered)
+        if (kept.unhashed) { kept.hash = hashRdram(r, kept.image, kept.width * kept.rows * 2u); kept.unhashed = false; }
+    const uint32_t image = g_colorImg, width = g_colorWidth, rows = (uint32_t)std::max(0, std::min(g_scissorPx.y1, 480));
+    if (f.verts.size() <= g_imageFrom) return;  // no se ha dibujado nada
+    for (RenderedImage& kept : g_rendered)  // otra tarea dibuja en ella: lo guardado ya no es lo que contiene
+        if (kept.image == image && kept.framebuffer && kept.task != g_parseFrame) kept = {};
+    if (f.verts.size() <= g_imageFrom + 6u || !g_color16 || !image || image == g_depthImg || image == g_lastDepthImg
+        || width < 320u || width != g_screenWidth.load() || !rows || image + (uint64_t)width * rows * 2u > 0x00800000u) return;
+    // Un framebuffer solo si lleva 3D y puede hacer falta. El limite corta una composicion que crece sobre si misma
+    const bool shown = !renderTarget(image);
+    if (shown && (g_imageTris < 64u || !(midTask || g_fbCopies))) return;
+    if ((shown || g_fbCopies) && f.verts.size() - g_imageFrom > 60000u) return;
+    RenderedImage* slot = renderedSlot(image);
     if (slot->image != image || slot->task != g_parseFrame) { slot->build = {}; slot->textures.clear(); slot->rows = 0; }
-    slot->image = image; slot->width = width; slot->rows = std::max(slot->rows, rows); slot->task = g_parseFrame; slot->restored = 0;
+    slot->image = image; slot->width = width; slot->rows = std::max(slot->rows, rows); slot->task = slot->used = g_parseFrame;
+    slot->restored = 0; slot->framebuffer = shown || g_fbCopies;
     slot->hash = hashRdram(r, image, width * slot->rows * 2u);
     for (const DrawBatch& b : f.batches) {
         const size_t first = std::max((size_t)b.first, g_imageFrom), end = (size_t)b.first + (size_t)b.count;
@@ -1171,33 +1191,45 @@ static void keepRenderedImage(const FrameBuild& f, const uint8_t* r) {
     slot->textures.erase(std::unique(slot->textures.begin(), slot->textures.end()), slot->textures.end());
 }
 
-// Que la cache no descarte las texturas de lo guardado. Si el VI ha llegado a mostrar la imagen era un framebuffer: fuera
+// Que la cache no descarte las texturas de lo guardado. Si el VI ha llegado a mostrar una imagen aparte era un framebuffer: fuera
 static void touchRenderedTextures() {
     for (RenderedImage& kept : g_rendered) {
-        if (kept.image && !renderTarget(kept.image)) kept = {};
+        if (kept.image && !kept.framebuffer && !renderTarget(kept.image)) kept = {};
         for (const auto& tex : kept.textures) if (g_textures[tex.first - 1].version == tex.second) g_textures[tex.first - 1].lastFrame = g_parseFrame;
     }
 }
 
-// Un rectangulo que copia 1:1 un trozo de una imagen guardada al mismo sitio de la pantalla: en su lugar se pintan los
-// triangulos de la imagen (una vez por tarea) y la copia se salta
-static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, float s0, float t0) {
+// Un rectangulo que copia 1:1 un trozo de una imagen guardada al mismo sitio: en su lugar se pintan sus triangulos (una vez
+// por tarea) y la copia se salta. Si el destino es una imagen que no se muestra, solo se anota que ahora contiene lo mismo
+static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, float x1, float s0, float t0) {
     const TileDesc& t = g_tiles[tile];
     // Con mezcla contra la memoria (P o M del mezclador = CLR_MEM) no es una copia: ahi la imagen no sustituye a la pantalla
     const uint32_t mux = g_otherL >> (cycleType() == 1u ? 0u : 2u);
     const bool blends = (g_otherL & 0x4000u) && cycleType() < 2u && (((mux >> 28) & 3u) == 1u || ((mux >> 20) & 3u) == 1u);
     if (t.fmt != 0 || t.siz != 2 || g_timgSiz != 2 || g_colorWidth != g_timgWidth || blends) return false;
+    const bool whole = g_timgWidth == g_screenWidth.load() && x1 - x0 >= (float)g_timgWidth - 16.f;  // franjas de la pantalla
+    if (whole && g_colorImg != g_timgAddr && !renderTarget(g_timgAddr)) g_fbCopies = true;
     const int64_t from = (int64_t)g_loadFrom + ((int64_t)(t0 - t.ult / 4.f) * g_timgWidth + (int64_t)(s0 - t.uls / 4.f)) * 2;
     for (RenderedImage& kept : g_rendered) {
         if (!kept.image || kept.width != g_timgWidth || g_colorImg == kept.image || y0 >= (float)kept.rows
             || from != (int64_t)kept.image + ((int64_t)y0 * kept.width + (int64_t)x0) * 2) continue;
-        if (kept.restored == g_parseFrame) return true;
-        bool valid = renderTarget(kept.image) && hashRdram(g_taskRdram, kept.image, kept.width * kept.rows * 2u) == kept.hash;
+        if (kept.framebuffer && !whole) return false;  // un trozo de framebuffer no se puede repetir solo
+        if (kept.restored == g_parseFrame && kept.into == g_colorImg) return true;
+        bool valid = (kept.framebuffer || renderTarget(kept.image))
+            && hashRdram(g_taskRdram, kept.image, kept.width * kept.rows * 2u) == kept.hash;
         for (const auto& tex : kept.textures) valid = valid && g_textures[tex.first - 1].version == tex.second;
         if (!valid) { kept = {}; return false; }
-        kept.restored = g_parseFrame;
+        kept.restored = kept.used = g_parseFrame; kept.into = g_colorImg;
+        if (kept.framebuffer && renderTarget(g_colorImg)) {
+            RenderedImage* to = renderedSlot(g_colorImg);
+            if (to == &kept) return false;
+            *to = kept;
+            to->image = g_colorImg; to->task = g_parseFrame; to->restored = to->into = 0; to->unhashed = true;
+            return true;
+        }
         for (DrawBatch b : kept.build.batches) { b.first += (GLint)f.verts.size(); f.batches.push_back(b); }
         f.verts.insert(f.verts.end(), kept.build.verts.begin(), kept.build.verts.end());
+        g_imageTris += (uint32_t)(kept.build.verts.size() / 3u);
         g_drawImage = g_paintImage = g_colorImg;
         return true;
     }
@@ -1516,7 +1548,6 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     if (cyc == 2u) dsdx /= 4.f;              // en copia avanza 4 texeles por reloj
     if (cyc >= 2u) { x1 += 1.f; y1 += 1.f; }  // en copia y relleno el borde final esta incluido
     if (!(x1 > x0) || !(y1 > y0)) return;
-    if (!flip && cyc != 3u && dsdx == 1.f && dtdy == 1.f && restoreRenderedImage(f, tile, x0, y0, s0, t0)) return;
     DrawState st = rdpState();
     // A escala 1:1 la N64 muestra un texel exacto por pixel: a mayor resolucion el filtrado bilineal
     // mezclaria con los texeles vecinos (lineas bajo las letras), asi que se muestrea sin filtrar.
@@ -1559,6 +1590,16 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
         q.u1 = u1; q.v1 = v1;
         return q;
     });
+}
+
+// G_TEXRECT que copia 1:1 una imagen que la GPU dibujo (ver restoreRenderedImage)
+static bool restoreTexRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint32_t step) {
+    const uint32_t cyc = cycleType();
+    float x1 = ((w0 >> 12) & 0xFFFu) / 4.f, dsdx = (int16_t)(step >> 16) / 1024.f;
+    const float x0 = ((w1 >> 12) & 0xFFFu) / 4.f, y0 = (w1 & 0xFFFu) / 4.f;
+    if (cyc == 2u) { dsdx /= 4.f; x1 += 1.f; }
+    if (cyc == 3u || dsdx != 1.f || (int16_t)(step & 0xFFFFu) != 1024) return false;
+    return restoreRenderedImage(f, (int)((w1 >> 24) & 7u), x0, y0, x1, (int16_t)(st0 >> 16) / 32.f, (int16_t)(st0 & 0xFFFFu) / 32.f);
 }
 
 // S2DEX2 G_BG_COPY / G_BG_1CYC: un fondo (uObjBg) tomado de la RDRAM. Se dibuja por franjas que caben en la TMEM,
@@ -2038,7 +2079,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     if (!rdpList && !g_listVerts.empty()) {  // el borrado que la CPU envio por el RDP antes de esta tarea
         frame.verts = std::move(g_listVerts); frame.batches = std::move(g_listBatches); g_listVerts.clear(); g_listBatches.clear();
     }
-    g_imageFrom = frame.verts.size();
+    g_imageFrom = frame.verts.size(); g_imageTris = 0;
     // Borrado por franjas de otro framebuffer despues de dibujar: [primer vertice, final), filas cubiertas
     uint32_t nextImage = 0; size_t nextFrom = 0, nextEnd = 0; float nextTop = 0.f, nextBottom = 0.f;
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
@@ -2234,8 +2275,12 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (pc + 16 <= 0x00800000u && isHalf(command(pc) >> 24) && isHalf(command(pc + 8) >> 24)) {
                 const bool readback = screenReadback();
                 if (readback && !g_screenTris && !g_lastScreenTris) g_mirrorScreen = true;
+                // Copiar a la imagen de profundidad (el Z guardado de un decorado) no pinta nada en pantalla
+                const bool toDepth = g_depthImg && g_colorImg == g_depthImg && !shownImage(g_colorImg);
                 if (g_color8) indexedTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
-                else if (!sideBuffer() && !readback) texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
+                else if (!toDepth && !sideBuffer()
+                         && !(op == 0xE4u && restoreTexRect(frame, w0, w1, command(pc + 4), command(pc + 12))) && !readback)
+                    texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 if (offscreenImage() || readback || mirrorScreen()) offscreenTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 g_isRect = false;                                  // reset del rastreador despues de dibujar el rectangulo
                 pc += 16;
@@ -2259,7 +2304,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xF0u) loadTlut(rdram, w0, w1);            // G_LOADTLUT
         else if (op == 0xF7u) { g_fillWord = w1; uint16_t c=(uint16_t)(w1&0xFFFFu); g_fillR=((c>>11)&0x1F)/31.f; g_fillG=((c>>6)&0x1F)/31.f; g_fillB=((c>>1)&0x1F)/31.f; }
         else if (op == 0xFFu) {  // G_SETCIMG: el ancho da la resolucion de los rectangulos (320x240 o 640x480)
-            if (resolveAddr(w1) != g_colorImg) { keepRenderedImage(frame, rdram); g_imageFrom = frame.verts.size(); }
+            if (resolveAddr(w1) != g_colorImg) { keepRenderedImage(frame, rdram, true); g_imageFrom = frame.verts.size(); g_imageTris = 0; }
             g_colorImg = resolveAddr(w1);
             g_scratchClearDepth = true;
             const uint32_t width = (w0 & 0xFFFu) + 1u;
@@ -2308,7 +2353,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (cycleType() >= 2u) g_paintImage = painted;  // un relleno liso no cuenta como dibujo
         }
     }
-    keepRenderedImage(frame, rdram);
+    keepRenderedImage(frame, rdram, false);
     if (!rdpList) g_taskFullSync = sawFullSync || !cleanEnd;
     if (rdpList) { g_listVerts = std::move(frame.verts); g_listBatches = std::move(frame.batches); return; }  // se dibuja con la tarea siguiente
     // La tarea termina borrando el framebuffer del cuadro siguiente (WCW-nWo Revenge): aqui solo hay una superficie y
