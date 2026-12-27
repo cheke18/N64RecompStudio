@@ -1592,3 +1592,8 @@ Grupos por firma (pendientes):
 
 ## 2026-12-27 - Majora's Mask (NZSE, USA), primera prueba
 - 720 s a solas: titulo, archivo, introduccion y primer bosque; 20 fps, silencio 0, sin avisos; 17138 de 17156 funciones compiladas. La pulsacion automatica no sale del bosque: seguir con guiones.
+
+## 2026-12-27 - (162) Multi Racing Championship: la carrera encogida en una esquina
+- **Causa:** en carrera el VI amplia 271x201 de la imagen de 320x240 a toda la pantalla (X_SCALE 0x1B3, Y_SCALE 0x366) y se mostraba la imagen entera, con franjas negras desiguales.
+- **Arreglo (`main.cpp`, `rcp_hle.cpp/.h`):** si el VI amplia mas de un 5 %, se muestran solo esas columnas y lineas (`visibleColumns`/`visibleRows`); el caso de Lode Runner sigue igual.
+- Verificado: NMRE a pantalla completa, 30 fps sin cortes; NSME, NGEE, NFXE, NKTE, NLRE, NKKE; NREE solo menus; sintaxis arm64. Cambio general sin barrer en todo el catalogo.

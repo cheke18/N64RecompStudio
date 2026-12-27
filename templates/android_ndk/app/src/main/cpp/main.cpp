@@ -108,12 +108,13 @@ static void updateViHeight() {
     const uint32_t start = (v >> 16) & 0x3FFu, end = v & 0x3FFu;
     const uint32_t lines = end > start ? ((end - start) / 2u * scale) >> 10 : 0u;
     rcp_hle_set_vi_half_height(g_viRawWidth.load() == 640u && lines > 0u && lines <= 300u);
+    if (lines > 0u) rcp_hle_set_vi_rows(lines, scale);
 }
 // Columnas del framebuffer que saca el VI. Con la imagen en negro (H_VIDEO a 0) vale la ultima
 static void updateViColumns() {
     const uint32_t h = g_viHStart.load(), scale = g_viXScale.load() & 0xFFFu;
     const uint32_t start = (h >> 16) & 0x3FFu, end = h & 0x3FFu;
-    if (end > start && scale) rcp_hle_set_vi_columns(((end - start) * scale) >> 10);
+    if (end > start && scale) rcp_hle_set_vi_columns(((end - start) * scale) >> 10, scale);
 }
 static std::atomic<uint32_t> g_dmaCount{ 0 };
 static std::atomic<uint32_t> g_mmioOps{ 0 };
