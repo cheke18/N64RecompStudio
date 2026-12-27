@@ -2107,7 +2107,10 @@ namespace
         {
             // Un destino que empieza por `syscall` no es una funcion: Banjo-Tooie salta a una tabla de ellos y su
             // manejador de excepciones carga el overlay. La llamada se resuelve en ejecucion
-            if (known.count(p) || word(p) == 0 || (word(p) & 0xFC00003Fu) == 0x0000000Cu) continue;
+            // Un `nop` de alineacion seguido del prologo es parte de la funcion si la llaman ahi mismo (el descompresor RNC de
+            // A Bug's Life: sin simbolo quedaba como rutina vacia y las texturas de los personajes seguian comprimidas)
+            const bool padded = word(p) == 0 && calls.count(p) != 0 && p + 8 <= hi && (word(p + 4) >> 16) == 0x27BDu && (word(p + 4) & 0x8000u) != 0;
+            if (known.count(p) || (word(p) == 0 && !padded) || (word(p) & 0xFC00003Fu) == 0x0000000Cu) continue;
             // Ni el hueco de retardo de un `jr ra`: es el final de la funcion anterior
             if (p >= lo + 4 && word(p - 4) == kJrRa) continue;
             const bool called = calls.count(p) != 0;

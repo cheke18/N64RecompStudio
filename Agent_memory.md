@@ -1538,3 +1538,8 @@ Grupos por firma (pendientes):
 - **Causa:** borra la Z con un rectangulo de dos triangulos usando `G_ZS_PRIM`; se usaba la Z de sus vertices y quedaba a media distancia, tapando la pista.
 - **Arreglo (`rcp_hle.cpp`):** con `G_ZS_PRIM` la profundidad es la de `G_SETPRIMDEPTH`.
 - Verificado: NG2E en carrera a 30 fps; NEGE bien (el sol queda detras de las rocas); NSME, NGEE, NFXE, NKTE; sintaxis arm64. Cambio general: vigilar el resto del catalogo.
+
+## 2026-12-27 - (152) A Bug's Life: solo una franja de terreno (el nivel se reiniciaba cada 0,8 s)
+- **Causa:** el descompresor RNC de texturas empieza con un `nop` de alineacion; sin simbolo quedaba como rutina vacia.
+- **Arreglo (`RomAnalyzer.cpp`):** `nop` + prologo se admite como funcion si la llaman ahi mismo.
+- Verificado: NBYE con nivel y texturas; NSME, NGEE y 15 juegos alcanzados por la regla se ven bien. Pendiente: bajones puntuales a 10 fps con cortes de audio y unas laminas finas flotando. El exportador aun puede dejar vacia sin avisar una rutina con k0/k1 sin simbolo.
