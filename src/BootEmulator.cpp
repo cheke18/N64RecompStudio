@@ -91,7 +91,7 @@ namespace
             write32Ram(0x310, cic >= 6000 ? static_cast<uint32_t>(cic - 6100) : 0);
             write32Ram(0x314, 0);
             write32Ram(0x318, kRamSize);
-            if (cic == 6105) { write32Ram(0x2E8, 0xC86E2000u); write32Ram(0x2FE1C0, 0xAD170014u); }
+            if (cic == 6105) { write32Ram(0x2E8, 0xC86E2000u); write32Ram(0x2FE1C0, 0xAD170014u); write32Ram(0x2FB1F4, 0xAD090010u); }
             const uint32_t seed = cic == 6103 ? 0x78u : cic == 6105 ? 0x91u : cic == 6106 ? 0x85u : 0x3Fu;
             r_[11] = sext32(0xA4000040u);
             r_[19] = 0;                      // osRomType: cartucho

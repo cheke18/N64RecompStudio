@@ -1505,3 +1505,8 @@ Grupos por firma (pendientes):
 - **Causa:** microcodigo propio F3DAM: escala de textura s1.15 y escala T aparte en `G_MOVEWORD(G_MW_FOG, 0x10)`, que se leia como niebla.
 - **Arreglo (`rcp_hle.cpp`, `g_fam`):** por microcodigo; la niebla solo se acepta con desplazamiento 0.
 - Verificado: coincide con la referencia LLE; regresion conjunta con 142-144 (NSME, NGEE, NFXE, NKTE, NPGE) bien en imagen; sintaxis arm64. FPS de NFXE (una ventana a 6,7) medido con otra tanda corriendo: repetir a solas.
+
+## 2026-12-26 - (146) Banjo-Tooie parado en el primer plano de la introduccion (pendiente desde noviembre)
+- **Causa:** el IPL3 del CIC-6105 deja en la RDRAM 0x2FB1F4 = 0xAD090010 ademas de 0x2FE1C0; el juego compara ambas y, si falta una, no coloca personajes ni camara.
+- **Arreglo (`main.cpp`, `BootEmulator.cpp`):** se escribe tambien esa palabra para los 6105.
+- Verificado: NB7E con cinematicas y juego hasta 180 s, 30 fps; NSME, NGEE, NFXE, NKTE, DK64, Conker y Zelda bien; sintaxis arm64. Aparte (ya pasaba antes): la pausa de Conker sale con fondo de ruido.

@@ -2414,8 +2414,10 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         // (el IPL3 del 6106 escribe 6104: Yoshi's Story lo comprueba)
         if (cic >= 6101 && cic <= 6106) setWord(0x310u, cic == 6106 ? 6104u : (uint32_t)cic);
         // El IPL3 del CIC 6105 deja estas marcas. Donkey Kong 64 las comprueba: sin la primera se cuelga al arrancar
-        // y sin la segunda deja de liberar memoria y se queda en un bucle a los pocos segundos
-        if (cic == 6105) { setWord(0x2FE1C0u, 0xAD170014u); setWord(0x2E8u, 0xC86E2000u); }
+        // y sin la segunda deja de liberar memoria y se queda en un bucle a los pocos segundos. Banjo-Tooie compara ademas
+        // la primera con su pareja 0x802FB1F4 (dos instrucciones que quedan del propio IPL3): sin ambas no coloca los
+        // personajes ni la camara y se queda en el primer plano de la introduccion
+        if (cic == 6105) { setWord(0x2FE1C0u, 0xAD170014u); setWord(0x2E8u, 0xC86E2000u); setWord(0x2FB1F4u, 0xAD090010u); }
         // El IPL3 del 6106 (F-Zero X, Yoshi's Story, Cruis'n World) descifra su ultima rutina al principio de la RAM y la
         // deja ahi. Cruis'n World mira su ultima palabra (0x800002B8) y, si no esta, se borra a si mismo
         if (readBE32(buf + 0x458) == 0x3C010260u && readBE32(buf + 0x45C) == 0x3421BCD5u && readBE32(buf + 0x460) == 0x02C10019u) {
