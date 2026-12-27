@@ -1530,3 +1530,6 @@ Grupos por firma (pendientes):
 - **Causa:** (1) las paredes se multiplican por la escala de la clave de croma (`G_SETKEYR/GB`), que se ignoraba; (2) el marcador se compone en una tira de 416x50 que se trataba como pantalla y al copiarla se leian ceros.
 - **Arreglo (`rcp_hle.cpp`):** se leen centro y escala de clave; `sideBuffer` admite tiras del ancho de la pantalla (alto <= ancho/4, sin triangulos) que el VI no ha mostrado.
 - Verificado: NGXE con paredes y marcador; NSME, NGEE, NFXE, NKTE bien; sintaxis arm64. Ambos cambios son generales: vigilar el resto del catalogo. Una vez salio un recuadro negro sobre la barra del marcador (no se repitio).
+
+## 2026-12-27 - Sonido repetido a solas
+- NEGE, NFXE, NMVE, NTQE: silencio 0; NCUE 2998; NCTE 6776 (pequeno, se repite a solas; salida 47600/s). Los cortes grandes de las tandas eran carga del PC.
