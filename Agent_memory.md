@@ -1589,3 +1589,6 @@ Grupos por firma (pendientes):
 - **Causa:** los brillos mezclan la propia pantalla (cargada en TMEM) con un lienzo en la imagen Z; se leia basura de la RDRAM.
 - **Arreglo (`rcp_hle.cpp`):** `ScreenLoad` toma esas texturas de una copia de la superficie; los rectangulos pequenos en la imagen Z se escriben en RDRAM; las sumas HD solo si hay paquete (ventana tambien con recorte >= 1024).
 - Verificado: NM8E sin bloques, 30 fps sin cortes; NSME, NGEE, NFXE, NKTE; sintaxis arm64. Pendiente: imagen fantasma en los cambios de plano de la repeticion.
+
+## 2026-12-27 - Majora's Mask (NZSE, USA), primera prueba
+- 720 s a solas: titulo, archivo, introduccion y primer bosque; 20 fps, silencio 0, sin avisos; 17138 de 17156 funciones compiladas. La pulsacion automatica no sale del bosque: seguir con guiones.
