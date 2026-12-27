@@ -41,6 +41,7 @@ struct DrawState {
                             // 3 = sin niebla: el alfa del color de niebla es el factor de la mezcla con la memoria
     uint8_t primLod;        // PRIM_LOD_FRAC de G_SETPRIMCOLOR
     uint8_t zMask;          // triangulos translucidos cuyo destino es la imagen Z: solo marcan la plantilla (stencil)
+    uint32_t keyScale, keyCenter;  // G_SETKEYR/GB como 0xRRGGBB00 (0 si el combinador no los lee)
     uint32_t convert;       // K4 y K5 de G_SETCONVERT, solo si el combinador los lee
     bool operator==(const DrawState&) const = default;
 };
@@ -83,6 +84,7 @@ static float g_fillR = 0.f, g_fillG = 0.f, g_fillB = 0.f;
 static uint32_t g_fillWord = 0;    // el color de relleno entero: con imagen de 32 bits es RGBA8888
 static bool g_color32 = false;
 static uint32_t g_primColor = 0xFFFFFFFFu, g_envColor = 0xFFFFFFFFu;
+static uint32_t g_keyScale = 0, g_keyCenter = 0;   // G_SETKEYR/GB, 0xRRGGBB00
 static uint32_t g_cc0 = CC_SHADE0, g_cc1 = CC_SHADE1, g_otherL = 0, g_otherH = OTHERH_DEFAULT;
 static float g_screenW = 320.f, g_screenH = 240.f;  // resolucion segun la imagen de color (rectangulos 2D)
 // Texturas: TMEM de 4 KB, paleta (mitad alta de TMEM), 8 tiles
@@ -998,6 +1000,9 @@ static DrawState rdpState() {
     }
     const CombinerInputs first = combinerInputs(g_cc0, g_cc1, 0), second = combinerInputs(g_cc0, g_cc1, 1);
     if (first.c == 14u || first.ac == 6u || (cycles == 2 && (second.c == 14u || second.ac == 6u))) st.primLod = g_primLod;
+    // Gauntlet Legends multiplica paredes y decorado por la escala de la clave de croma (entrada C 6): sin ella, negros
+    if (first.c == 6u || (cycles == 2 && second.c == 6u)) st.keyScale = g_keyScale;
+    if (first.b == 6u || (cycles == 2 && second.b == 6u)) st.keyCenter = g_keyCenter;
     if (first.b == 7u || first.c == 15u || (cycles == 2 && (second.b == 7u || second.c == 15u))) st.convert = g_convert & 0x3FFFFu;
     return st;
 }
@@ -1280,12 +1285,15 @@ static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, fl
     return false;
 }
 
-// Bufer de 320 en una pantalla de 640 que el VI nunca ha mostrado: Vigilante 8 compone ahi "PRESS START" y despues lo
-// copia. Tratado como pantalla, la copia leia basura y el titulo dibujado en la misma tarea no se presentaba nunca
+// Imagen que el VI nunca ha mostrado y donde el juego compone algo que despues copia a la pantalla; se escribe solo en la RDRAM.
+// Vigilante 8 compone "PRESS START" en un bufer de 320 con pantalla de 640. Gauntlet Legends compone su marcador en una tira
+// del ancho de la pantalla (416x50) cada vez que cambia: tratada como pantalla, la copia leia ceros y no habia marcador
 static bool sideBuffer() {
-    if (!g_color16 || g_colorWidth != 320u || g_screenWidth.load() != 640u || !g_colorImg
-        || g_colorImg == g_depthImg || g_colorImg == g_lastDepthImg) return false;
-    return !shownImage(g_colorImg);
+    if (!g_color16 || !g_colorImg || g_colorImg == g_depthImg || g_colorImg == g_lastDepthImg) return false;
+    const uint32_t screen = g_screenWidth.load();
+    const bool half = g_colorWidth == 320u && screen == 640u;
+    const bool strip = g_colorWidth == screen && g_scissorPx.y1 > 0 && (uint32_t)g_scissorPx.y1 * 4u <= screen && g_imageTris == 0;
+    return (half || strip) && !shownImage(g_colorImg);
 }
 static bool offscreenImage() {
     if (sideBuffer()) return true;
@@ -1316,6 +1324,8 @@ static bool writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[
     const float prim[4] = { (g_primColor >> 24) / 255.f, ((g_primColor >> 16) & 255u) / 255.f, ((g_primColor >> 8) & 255u) / 255.f, (g_primColor & 255u) / 255.f };
     const float env[4] = { (g_envColor >> 24) / 255.f, ((g_envColor >> 16) & 255u) / 255.f, ((g_envColor >> 8) & 255u) / 255.f, (g_envColor & 255u) / 255.f };
     const float lod = g_primLod / 255.f;
+    const float keyScale[3] = { (g_keyScale >> 24) / 255.f, ((g_keyScale >> 16) & 255u) / 255.f, ((g_keyScale >> 8) & 255u) / 255.f };
+    const float keyCenter[3] = { (g_keyCenter >> 24) / 255.f, ((g_keyCenter >> 16) & 255u) / 255.f, ((g_keyCenter >> 8) & 255u) / 255.f };
     // Los dos ciclos del combinador: (A - B) * C + D de color y de alfa
     const uint32_t cc[2][4] = { { (g_cc0 >> 20) & 15u, (g_cc1 >> 28) & 15u, (g_cc0 >> 15) & 31u, (g_cc1 >> 15) & 7u },
                                 { (g_cc0 >> 5) & 15u, (g_cc1 >> 24) & 15u, g_cc0 & 31u, (g_cc1 >> 6) & 7u } };
@@ -1338,12 +1348,12 @@ static bool writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[
             };
             auto factor = [&](uint32_t i, int ch) {
                 if (i < 6u) return color(i, ch);
-                switch (i) { case 7: return comb[3]; case 8: return t0[3]; case 9: return t1[3]; case 10: return prim[3]; case 11: return shade[3]; case 12: return env[3]; case 14: return lod; case 15: return convertK5(g_convert); default: return 0.f; }
+                switch (i) { case 6: return keyScale[ch]; case 7: return comb[3]; case 8: return t0[3]; case 9: return t1[3]; case 10: return prim[3]; case 11: return shade[3]; case 12: return env[3]; case 14: return lod; case 15: return convertK5(g_convert); default: return 0.f; }
             };
             float next[4];
             for (int ch = 0; ch < 3; ++ch) {
                 const float a = cc[pass][0] == 6u ? 1.f : color(cc[pass][0], ch);
-                const float b = cc[pass][1] == 6u ? 0.f : (cc[pass][1] == 7u ? convertK4(g_convert) : color(cc[pass][1], ch));
+                const float b = cc[pass][1] == 6u ? keyCenter[ch] : (cc[pass][1] == 7u ? convertK4(g_convert) : color(cc[pass][1], ch));
                 const float d = cc[pass][3] == 6u ? 1.f : color(cc[pass][3], ch);
                 next[ch] = std::min(1.f, std::max(0.f, (a - b) * factor(cc[pass][2], ch) + d));
             }
@@ -2319,6 +2329,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         if (op == 0xFAu) { g_primColor = w1; g_primLod = (uint8_t)(w0 & 0xFFu); }  // G_SETPRIMCOLOR (RGBA, LOD)
         else if (op == 0xF8u) g_fogColor = w1;                    // G_SETFOGCOLOR
         else if (op == 0xFBu) g_envColor = w1;                    // G_SETENVCOLOR
+        else if (op == 0xEBu) {                                    // G_SETKEYR: centro y escala del rojo
+            g_keyScale = (g_keyScale & 0x00FFFFFFu) | (w1 << 24); g_keyCenter = (g_keyCenter & 0x00FFFFFFu) | ((w1 & 0xFF00u) << 16); }
+        else if (op == 0xEAu) {                                    // G_SETKEYGB: centro y escala de verde y azul
+            g_keyScale = (g_keyScale & 0xFF000000u) | (w1 & 0x00FF0000u) | ((w1 & 0xFFu) << 8);
+            g_keyCenter = (g_keyCenter & 0xFF000000u) | ((w1 >> 8) & 0x00FF0000u) | (w1 & 0xFF00u); }
         else if (op == 0xECu) g_convert = w1;                     // G_SETCONVERT (K0..K3, de YUV, no se usan)
         else if (op == 0xFCu) { g_cc0 = w0 & 0x00FFFFFFu; g_cc1 = w1; g_texDirty = true; }  // G_SETCOMBINE
         else if (op == 0xEFu) { g_otherH = rspH = w0 & 0x00FFFFFFu; g_otherL = rspL = w1; g_texDirty = true; }  // G_RDPSETOTHERMODE
@@ -2544,7 +2559,7 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static GLuint s_drawFbo = 0, s_colorRbo = 0, s_depthRbo = 0, s_resFbo = 0, s_resTex = 0;
     static int s_fboW = 0; static uint32_t s_fboRenderedSeq = 0;
     static GLint uTex = -1, uCc = -1, uAc = -1, uCc2 = -1, uAc2 = -1, uCycle = -1, uPrim = -1, uEnv = -1, uAlphaTest = -1;
-    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1, uK = -1;
+    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1, uK = -1, uKeyScale = -1, uKeyCenter = -1;
     if (g_glLost.exchange(false)) {  // contexto EGL nuevo: los objetos anteriores ya no existen
         g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
         s_glTex.clear(); s_glVersion.clear(); s_whiteTex = 0;
@@ -2558,14 +2573,14 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
 precision mediump float;
 in vec4 vC; in highp vec2 vUV; in highp vec2 vUV1; out vec4 fC;
 uniform sampler2D uTex; uniform sampler2D uTex1; uniform int uTwo; uniform int uFog; uniform vec4 uFogColor; uniform float uLod; uniform vec4 uK; uniform ivec4 uCc; uniform ivec4 uAc; uniform ivec4 uCc2; uniform ivec4 uAc2; uniform int uCycle;
-uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest;
+uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest; uniform vec4 uKeyScale; uniform vec4 uKeyCenter;
 vec4 t; vec4 t1; vec4 comb;
 vec3 src(int i){ if(i==0) return comb.rgb; if(i==1) return t.rgb; if(i==2) return t1.rgb; if(i==3) return uPrim.rgb; if(i==4) return vC.rgb; if(i==5) return uEnv.rgb; return vec3(0.0); }
-vec3 mulSrc(int i){ if(i<6) return src(i); if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==13||i==14) return vec3(uLod); if(i==15) return vec3(uK.y); return vec3(0.0); }
+vec3 mulSrc(int i){ if(i<6) return src(i); if(i==6) return uKeyScale.rgb; if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==13||i==14) return vec3(uLod); if(i==15) return vec3(uK.y); return vec3(0.0); }
 float asrc(int i){ if(i==0) return comb.a; if(i==1) return t.a; if(i==2) return t1.a; if(i==3) return uPrim.a; if(i==4) return vC.a; if(i==5) return uEnv.a; if(i==6) return 1.0; return 0.0; }
 vec4 combine(ivec4 cc, ivec4 ac){
   vec3 a = cc.x==6 ? vec3(1.0) : (cc.x<6 ? src(cc.x) : vec3(0.0));
-  vec3 b = cc.y<6 ? src(cc.y) : (cc.y==7 ? vec3(uK.x) : vec3(0.0));
+  vec3 b = cc.y==6 ? uKeyCenter.rgb : (cc.y<6 ? src(cc.y) : (cc.y==7 ? vec3(uK.x) : vec3(0.0)));
   vec3 c = mulSrc(cc.z);
   vec3 d = cc.w==6 ? vec3(1.0) : (cc.w<6 ? src(cc.w) : vec3(0.0));
   float m = ac.z==0 ? 0.0 : (ac.z==6 ? uLod : asrc(ac.z));  // C de alfa: 0 = LOD_FRAC, 6 = PRIM_LOD_FRAC
@@ -2599,6 +2614,7 @@ void main(){
         glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(GlVertex), (void*)(10 * sizeof(float)));
         uTex1 = glGetUniformLocation(g_rcpProg, "uTex1"); uTwo = glGetUniformLocation(g_rcpProg, "uTwo"); uFog = glGetUniformLocation(g_rcpProg, "uFog");
         uFogColor = glGetUniformLocation(g_rcpProg, "uFogColor"); uLod = glGetUniformLocation(g_rcpProg, "uLod");
+        uKeyScale = glGetUniformLocation(g_rcpProg, "uKeyScale"); uKeyCenter = glGetUniformLocation(g_rcpProg, "uKeyCenter");
         uK = glGetUniformLocation(g_rcpProg, "uK");
         const uint32_t white = 0xFFFFFFFFu;
         glActiveTexture(GL_TEXTURE0);
@@ -2749,6 +2765,8 @@ void main(){
         if (!prev || s.cycle != prev->cycle) glUniform1i(uCycle, s.cycle);
         if (!prev || s.prim != prev->prim) color(uPrim, s.prim);
         if (!prev || s.env != prev->env) color(uEnv, s.env);
+        if (!prev || s.keyScale != prev->keyScale) color(uKeyScale, s.keyScale);
+        if (!prev || s.keyCenter != prev->keyCenter) color(uKeyCenter, s.keyCenter);
         if (!prev || s.alphaTest != prev->alphaTest) glUniform1i(uAlphaTest, s.alphaTest);
         const int idx = s.tex - 1;
         const GLuint tex = (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex;

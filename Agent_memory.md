@@ -1525,3 +1525,8 @@ Grupos por firma (pendientes):
 - **Causa:** las partes sin textura se colorean con K5 de `G_SETCONVERT`, que se ignoraba (valia 0).
 - **Arreglo (`rcp_hle.cpp`):** se leen K4/K5 y entran en el combinador (GPU y software).
 - Verificado: hocico claro en NFUE; NSME, NGEE, NFXE, NKTE bien; sintaxis arm64. Pendiente: las luces propias de Conker no se calculan (se ve mas plano) y con `N64_LLE=1` la pantalla queda negra desde ~50 s.
+
+## 2026-12-27 - (150) Gauntlet Legends: sin paredes ni marcador
+- **Causa:** (1) las paredes se multiplican por la escala de la clave de croma (`G_SETKEYR/GB`), que se ignoraba; (2) el marcador se compone en una tira de 416x50 que se trataba como pantalla y al copiarla se leian ceros.
+- **Arreglo (`rcp_hle.cpp`):** se leen centro y escala de clave; `sideBuffer` admite tiras del ancho de la pantalla (alto <= ancho/4, sin triangulos) que el VI no ha mostrado.
+- Verificado: NGXE con paredes y marcador; NSME, NGEE, NFXE, NKTE bien; sintaxis arm64. Ambos cambios son generales: vigilar el resto del catalogo. Una vez salio un recuadro negro sobre la barra del marcador (no se repitio).
