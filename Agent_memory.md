@@ -1510,3 +1510,8 @@ Grupos por firma (pendientes):
 - **Causa:** el IPL3 del CIC-6105 deja en la RDRAM 0x2FB1F4 = 0xAD090010 ademas de 0x2FE1C0; el juego compara ambas y, si falta una, no coloca personajes ni camara.
 - **Arreglo (`main.cpp`, `BootEmulator.cpp`):** se escribe tambien esa palabra para los 6105.
 - Verificado: NB7E con cinematicas y juego hasta 180 s, 30 fps; NSME, NGEE, NFXE, NKTE, DK64, Conker y Zelda bien; sintaxis arm64. Aparte (ya pasaba antes): la pausa de Conker sale con fondo de ruido.
+
+## 2026-12-26 - (147) Donald Duck Goin Quackers: sin personajes ni muebles (poligonos lisos)
+- **Causa:** el juego entrega matrices ya combinadas (`gSPForceMatrix`, `G_MV_MATRIX_1..4`) y en F3DEX 1.x / Fast3D se ignoraban.
+- **Arreglo (`rcp_hle.cpp`):** al llegar el cuarto trozo (0x9C) se carga la matriz entera.
+- Verificado: intro, menus y sala principal como con el microcodigo original; NSME, NGEE, NFXE, NKTE bien; sintaxis arm64. Los silencios de la tanda coincidian con compilaciones en el PC. Sin probar dentro de un nivel ni en Android/Quest.

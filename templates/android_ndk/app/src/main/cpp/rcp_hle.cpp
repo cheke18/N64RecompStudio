@@ -2253,6 +2253,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             else if (op == 0xB4u && ex) g_rdpHalf1 = w1;
             else if (op == 0xB0u && ex) { const uint32_t t = resolveAddr(g_rdpHalf1); if (t > 0) pc = t; }  // G_BRANCH_Z
             else if (op == 0x03u && ((w0>>16)&0xFFu) == 0x80u) loadViewport(rdram, resolveAddr(w1));
+            // gSPForceMatrix: la matriz ya combinada llega en cuatro trozos de 16 bytes seguidos (G_MV_MATRIX_1..4 = 0x9E,
+            // 0x98, 0x9A, 0x9C); con el ultimo esta entera. Sin ella (Donald Duck Goin' Quackers) los personajes y muebles
+            // usaban la matriz anterior y salian como poligonos lisos enormes que tapaban la escena
+            else if (op == 0x03u && ((w0>>16)&0xFFu) == 0x9Cu) {
+                const uint32_t last = resolveAddr(w1); if (last > 48u && last + 16u <= 0x00800000u) { loadN64Matrix(rdram, last - 48u, g_mvp); g_stats.mtx++; } }
             else if (op == 0xB7u) g_geomMode |= w1;    // G_SETGEOMETRYMODE
             else if (op == 0xB6u) g_geomMode &= ~w1;   // G_CLEARGEOMETRYMODE
             else if (op == 0xBBu) { g_texOn = (w0&0xFFu) != 0; g_texTile = (w0>>8)&7u; g_texDirty = true; g_texScaleS = (w1>>16)/65536.f; g_texScaleT = (w1&0xFFFFu)/65536.f; }  // G_TEXTURE
