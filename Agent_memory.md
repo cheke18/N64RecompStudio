@@ -1584,3 +1584,8 @@ Grupos por firma (pendientes):
 - **Arreglo (`audio_hle.cpp`, `loadBlock/saveBlock`):** no escribir la linea de retardo si el juego ya ha cambiado esa memoria. Riesgo a vigilar: juegos que modifiquen por CPU un bufer que el audio lee y escribe.
 - **Modulos (`RomAnalyzer.cpp`, `findModuleOverlays`; `AndroidExporter.cpp` base a 8 bytes):** los `FORM....MODU` de Paradigm se recompilan (NNSE aun interpreta 718 funciones; NF2P sin probar).
 - Verificado: NICE carrera 240 s y 28 arranques; NSME, NGEE, NFXE, NKTE; NNSE, NDUE, NFWE con imagen. Pendiente: medir a solas NDUE y NFWE (cortes en la ultima ventana con el PC cargado).
+
+## 2026-12-27 - (161) Mario Tennis: bloques azules (y tramos lentos)
+- **Causa:** los brillos mezclan la propia pantalla (cargada en TMEM) con un lienzo en la imagen Z; se leia basura de la RDRAM.
+- **Arreglo (`rcp_hle.cpp`):** `ScreenLoad` toma esas texturas de una copia de la superficie; los rectangulos pequenos en la imagen Z se escriben en RDRAM; las sumas HD solo si hay paquete (ventana tambien con recorte >= 1024).
+- Verificado: NM8E sin bloques, 30 fps sin cortes; NSME, NGEE, NFXE, NKTE; sintaxis arm64. Pendiente: imagen fantasma en los cambios de plano de la repeticion.

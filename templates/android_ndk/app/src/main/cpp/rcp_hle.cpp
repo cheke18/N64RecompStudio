@@ -43,6 +43,7 @@ struct DrawState {
     uint8_t zMask;          // triangulos translucidos cuyo destino es la imagen Z: solo marcan la plantilla (stencil)
     uint32_t keyScale, keyCenter;  // G_SETKEYR/GB como 0xRRGGBB00 (0 si el combinador no los lee)
     uint32_t convert;       // K4 y K5 de G_SETCONVERT, solo si el combinador los lee
+    uint8_t screenTex;      // bit 0 = TEXEL0, bit 1 = TEXEL1 salen de lo que ya hay dibujado (ver ScreenLoad)
     bool operator==(const DrawState&) const = default;
 };
 // Transformacion de G_VIEWPORT respecto a la pantalla completa, en espacio de recorte: x' = x*sx + w*tx
@@ -141,6 +142,7 @@ static bool linearFilter() { return ((g_otherH >> 12) & 3u) != 0u; }   // G_TF_P
 static uint32_t tlutType() { return (g_otherH >> 14) & 3u; }           // 3 = paleta IA16; otro = RGBA16
 static uint32_t g_colorImg = 0, g_depthImg = 0;
 static uint32_t g_colorWidth = 0, g_lastDepthImg = 0;  // la ultima imagen de profundidad vale entre tareas
+static bool g_color16 = false;
 static bool g_s2dex = false;                           // microcodigo 2D: otros codigos para 0x01..0x0B
 static bool g_lineUcode = false;
 // F3DAM (Hey You, Pikachu!): F3DEX2 cuya escala de textura es s1.15 (0x8000 = 1) y cuya escala T llega aparte, con
@@ -564,6 +566,30 @@ static void loadLight(const uint8_t* r, uint32_t a, int slot) {
 
 // ---- TMEM y comandos de textura -------------------------------------------------------------
 
+// El juego carga en la TMEM un trozo del framebuffer que esta dibujando y lo vuelve a pintar (Mario Tennis: los brillos de la
+// pelota y de los golpes son rectangulos con la propia pantalla como TEXEL1). La GPU no deja esos pixeles en la RDRAM, de
+// donde salian bloques de basura: esas texturas se toman de una copia de la superficie. Por palabra de TMEM se guarda de que
+// punto de la pantalla viene su primera fila
+struct ScreenLoad { uint32_t image; uint16_t x, y; };
+static ScreenLoad g_tmemScreen[512];  // image = 0: la palabra trae datos de la RDRAM
+static bool shownImage(uint32_t image);
+static void noteTmemLoad(uint32_t word, uint32_t words, bool fromImage) {
+    ScreenLoad load{};
+    const uint32_t width = g_colorWidth;
+    if (fromImage && g_color16 && g_timgSiz == 2u && g_timgWidth == width && (float)width >= g_screenW && g_colorImg != g_depthImg
+        && g_colorImg != g_lastDepthImg && g_loadFrom >= g_colorImg) {
+        const uint32_t pixel = (g_loadFrom - g_colorImg) / 2u;
+        if (pixel % width < (uint32_t)g_screenW && pixel / width < (uint32_t)g_screenH && shownImage(g_colorImg)) load = { g_colorImg, (uint16_t)(pixel % width), (uint16_t)(pixel / width) };
+    }
+    for (uint32_t i = word; i < 512u && i - word < words; ++i) g_tmemScreen[i] = load;
+}
+// La tesela lee de la pantalla que se esta dibujando
+static const ScreenLoad* screenTile(int tile) {
+    const TileDesc& t = g_tiles[tile & 7];
+    const ScreenLoad& load = g_tmemScreen[t.tmem & 511u];
+    return t.fmt == 0 && t.siz == 2 && load.image != 0 && load.image == g_colorImg ? &load : nullptr;
+}
+
 static void tmemCopy(const uint8_t* r, uint32_t src, uint32_t dst, uint32_t bytes) {
     const uint32_t limit = g_tmemBigAt != ~0u ? (uint32_t)sizeof(g_tmem) : 4096u;
     for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= limit); ++i) { g_tmem[dst + i] = rdByte(r, src + i); if (dst + i < 4096u) g_tmemRaw[(dst + i) >> 3] = 0; }
@@ -577,6 +603,7 @@ static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
     g_tmemBigAt = ~0u;
     g_loadFrom = src;
     tmemCopy(r, src, dst, bytes);
+    noteTmemLoad(t.tmem, (bytes + 7u) / 8u, false);
     // El muestreador lee las filas impares con las mitades de 32 bits cambiadas. Con dxt la carga ya las cambia y se
     // anulan; con dxt=0 el juego las trae cambiadas del cartucho (logos de Ridge Racer 64, con una linea si y otra no movida)
     if ((w1 & 0xFFFu) == 0u)
@@ -597,6 +624,7 @@ static void loadTile(const uint8_t* r, uint32_t w0, uint32_t w1) {
     const uint32_t room = g_tmemBigAt != ~0u ? (uint32_t)sizeof(g_tmem) : 4096u;
     for (uint32_t y = ult; !(y > lrt) && !((y - ult) * stride >= room); ++y)
         tmemCopy(r, g_timgAddr + (((y * g_timgWidth + uls) << g_timgSiz) >> 1), t.tmem * 8u + (y - ult) * stride, rowBytes);
+    noteTmemLoad(t.tmem, (lrt - ult + 1u) * stride / 8u, true);
     g_texDirty = true;
 }
 
@@ -606,6 +634,7 @@ static void loadTlut(const uint8_t* r, uint32_t w0, uint32_t w1) {
     const uint32_t src = g_timgAddr + (ult * g_timgWidth + uls) * 2u;
     uint32_t count = ((w1>>14)&0x3FFu) + 1u, base = (t.tmem >= 256u) ? t.tmem - 256u : 0u;
     for (uint32_t i = 0; !(i >= count) && !(i >= 256u); ++i) g_tlut[(base + i) & 255u] = rdBE16U(r, src + i * 2u);
+    noteTmemLoad(t.tmem, count, false);
     g_texDirty = true;
 }
 
@@ -686,6 +715,7 @@ uint32_t riceCrc32Raw(const uint8_t* data, size_t len, bool invertOut) {
     return invertOut ? (crc ^ 0xFFFFFFFFu) : crc;
 }
 
+static bool g_hdPack = true;  // false en cuanto se sabe que no hay paquete: entonces no se calculan las sumas
 bool tryLoadHdTexture(const std::vector<uint32_t>& candidateHashes, TexImage& outImg) {
 #ifdef N64_WINDOWS
     static bool s_indexed = false;
@@ -721,7 +751,7 @@ bool tryLoadHdTexture(const std::vector<uint32_t>& candidateHashes, TexImage& ou
             std::fclose(f);
         }
     }
-    if (s_hdMap.empty()) return false;
+    if (s_hdMap.empty()) { g_hdPack = false; return false; }
 
     const std::wstring* foundPath = nullptr;
     uint32_t matchedHash = 0;
@@ -767,7 +797,7 @@ bool tryLoadHdTexture(const std::vector<uint32_t>& candidateHashes, TexImage& ou
     fac->Release();
     return ok;
 #else
-    (void)candidateHashes; (void)outImg; return false;
+    (void)candidateHashes; (void)outImg; g_hdPack = false; return false;
 #endif
 }
 } // namespace
@@ -834,7 +864,7 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     // decodificaba 1 MB por cada una. Se toma solo la ventana que se lee, ya repetida o reflejada
     auto window = [](float c0, float c1, uint8_t wrap, int& from, int& size) {
         const float lo = std::floor(std::min(c0, c1)) - 1.f, hi = std::ceil(std::max(c0, c1)) + 1.f;
-        if (wrap == 2 || size < 256 || !(hi - lo <= size / 4)) return false;
+        if (size < (wrap == 2 ? 1024 : 256) || !(hi - lo <= size / 4)) return false;
         from = (int)lo; size = (int)(hi - lo); return true;
     };
     int fromS = 0, fromT = 0;
@@ -865,17 +895,19 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     if (preSwapped) mix(swapped);
     std::vector<uint32_t> part;  // la ventana: corta, se decodifica siempre y entra entera en la clave
     if (cut) {
-        auto fold = [](int i, int n, uint8_t wrap) {  // posicion dentro de la mascara, repetida (0) o en espejo (1)
+        auto fold = [](int i, int n, uint8_t wrap) {  // posicion dentro de la mascara: repetida (0), en espejo (1) o recortada (2)
+            if (wrap == 2) return std::min(std::max(i, 0), n - 1);
             const int period = wrap == 1 ? 2 * n : n, m = ((i % period) + period) % period;
             return m < n ? m : period - 1 - m;
         };
         part.resize((size_t)w * h);
         for (int y = 0; !(y >= h); ++y) {
-            const int line = cutT ? fold(fromT + y, periodT, at.wrap) : texIndex(at, y);
+            const int line = cutT ? (at.wrap == 2 ? texIndex(at, fold(fromT + y, periodT, 2)) : fold(fromT + y, periodT, at.wrap)) : texIndex(at, y);
             const uint32_t row = t.tmem * 8u + (uint32_t)line * stride;
             const uint32_t flip = (preSwapped && (line & 1)) ? swapped : 0u;
             for (int x = 0; !(x >= w); ++x) {
-                part[(size_t)y * w + x] = decodeTexel(t, row, cutS ? fold(fromS + x, periodS, as.wrap) : texIndex(as, x), flip);
+                const int column = cutS ? (as.wrap == 2 ? texIndex(as, fold(fromS + x, periodS, 2)) : fold(fromS + x, periodS, as.wrap)) : texIndex(as, x);
+                part[(size_t)y * w + x] = decodeTexel(t, row, column, flip);
                 mix(part[(size_t)y * w + x]);
             }
         }
@@ -891,46 +923,48 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
 
     TexImage img{ w, h, wrapS, wrapT, linear, std::vector<uint32_t>((size_t)w * h), key, ++g_texVersion, g_parseFrame };
 
-    const uint32_t alignedBytes = (rowBytes + 3u) & ~3u;
-    const uint32_t loadBytes = std::max(alignedBytes, stride);
-    std::vector<uint8_t> tmemBE((size_t)srcH * alignedBytes, 0);
-    std::vector<uint8_t> tmemUnswapBE((size_t)srcH * alignedBytes, 0);
-    std::vector<uint8_t> tmemUnswapLE((size_t)srcH * alignedBytes, 0);
-    for (int y = 0; !(y >= srcH); ++y) {
-        const uint32_t rowBase = t.tmem * 8u + (uint32_t)y * stride;
-        for (uint32_t x = 0; !(x >= alignedBytes); ++x) {
-            uint8_t bRaw = (x < rowBytes) ? g_tmem[(rowBase + x) & g_tmemReadMask] : 0;
-            uint32_t sx = (y & 1) ? (x ^ 4u) : x;
-            uint8_t bUnswap = (sx < rowBytes) ? g_tmem[(rowBase + sx) & g_tmemReadMask] : 0;
-            tmemBE[(size_t)y * alignedBytes + x] = bRaw;
-            tmemUnswapBE[(size_t)y * alignedBytes + x] = bUnswap;
-            uint32_t leX = x ^ 3u;
-            uint32_t leSx = (y & 1) ? (leX ^ 4u) : leX;
-            tmemUnswapLE[(size_t)y * alignedBytes + x] = (leSx < rowBytes) ? g_tmem[(rowBase + leSx) & g_tmemReadMask] : 0;
-        }
-    }
-
     std::vector<uint32_t> hashes;
-    hashes.push_back(riceCrc32Raw(tmemUnswapLE.data(), tmemUnswapLE.size(), false));
-    hashes.push_back(riceCrc32Raw(tmemUnswapLE.data(), tmemUnswapLE.size(), true));
-    hashes.push_back(riceCrc32Raw(tmemUnswapBE.data(), tmemUnswapBE.size(), false));
-    hashes.push_back(riceCrc32Raw(tmemUnswapBE.data(), tmemUnswapBE.size(), true));
-    hashes.push_back(riceCrc32Raw(tmemBE.data(), tmemBE.size(), false));
-    hashes.push_back(riceCrc32Raw(tmemBE.data(), tmemBE.size(), true));
-
-    if (t.fmt == 2) {
-        const uint32_t first = (t.siz == 0) ? t.palette * 16u : 0u;
-        const uint32_t n = (t.siz == 0) ? 16u : 256u;
-        std::vector<uint8_t> palBE(n * 2u), palLE(n * 2u);
-        for (uint32_t i = 0; i < n; ++i) {
-            uint16_t c = g_tlut[(first + i) & 255u];
-            palBE[i * 2u] = (uint8_t)(c >> 8);
-            palBE[i * 2u + 1u] = (uint8_t)(c & 0xFFu);
-            palLE[(i * 2u) ^ 2u] = (uint8_t)(c & 0xFFu);
-            palLE[((i * 2u) + 1u) ^ 2u] = (uint8_t)(c >> 8);
+    if (g_hdPack && !cut) {
+        const uint32_t alignedBytes = (rowBytes + 3u) & ~3u;
+        const uint32_t loadBytes = std::max(alignedBytes, stride);
+        std::vector<uint8_t> tmemBE((size_t)srcH * alignedBytes, 0);
+        std::vector<uint8_t> tmemUnswapBE((size_t)srcH * alignedBytes, 0);
+        std::vector<uint8_t> tmemUnswapLE((size_t)srcH * alignedBytes, 0);
+        for (int y = 0; !(y >= srcH); ++y) {
+            const uint32_t rowBase = t.tmem * 8u + (uint32_t)y * stride;
+            for (uint32_t x = 0; !(x >= alignedBytes); ++x) {
+                uint8_t bRaw = (x < rowBytes) ? g_tmem[(rowBase + x) & g_tmemReadMask] : 0;
+                uint32_t sx = (y & 1) ? (x ^ 4u) : x;
+                uint8_t bUnswap = (sx < rowBytes) ? g_tmem[(rowBase + sx) & g_tmemReadMask] : 0;
+                tmemBE[(size_t)y * alignedBytes + x] = bRaw;
+                tmemUnswapBE[(size_t)y * alignedBytes + x] = bUnswap;
+                uint32_t leX = x ^ 3u;
+                uint32_t leSx = (y & 1) ? (leX ^ 4u) : leX;
+                tmemUnswapLE[(size_t)y * alignedBytes + x] = (leSx < rowBytes) ? g_tmem[(rowBase + leSx) & g_tmemReadMask] : 0;
+            }
         }
-        hashes.push_back(riceCrc32Raw(palLE.data(), palLE.size(), false));
-        hashes.push_back(riceCrc32Raw(palBE.data(), palBE.size(), false));
+
+        hashes.push_back(riceCrc32Raw(tmemUnswapLE.data(), tmemUnswapLE.size(), false));
+        hashes.push_back(riceCrc32Raw(tmemUnswapLE.data(), tmemUnswapLE.size(), true));
+        hashes.push_back(riceCrc32Raw(tmemUnswapBE.data(), tmemUnswapBE.size(), false));
+        hashes.push_back(riceCrc32Raw(tmemUnswapBE.data(), tmemUnswapBE.size(), true));
+        hashes.push_back(riceCrc32Raw(tmemBE.data(), tmemBE.size(), false));
+        hashes.push_back(riceCrc32Raw(tmemBE.data(), tmemBE.size(), true));
+
+        if (t.fmt == 2) {
+            const uint32_t first = (t.siz == 0) ? t.palette * 16u : 0u;
+            const uint32_t n = (t.siz == 0) ? 16u : 256u;
+            std::vector<uint8_t> palBE(n * 2u), palLE(n * 2u);
+            for (uint32_t i = 0; i < n; ++i) {
+                uint16_t c = g_tlut[(first + i) & 255u];
+                palBE[i * 2u] = (uint8_t)(c >> 8);
+                palBE[i * 2u + 1u] = (uint8_t)(c & 0xFFu);
+                palLE[(i * 2u) ^ 2u] = (uint8_t)(c & 0xFFu);
+                palLE[((i * 2u) + 1u) ^ 2u] = (uint8_t)(c >> 8);
+            }
+            hashes.push_back(riceCrc32Raw(palLE.data(), palLE.size(), false));
+            hashes.push_back(riceCrc32Raw(palBE.data(), palBE.size(), false));
+        }
     }
 
     if (cut) img.rgba = std::move(part);  // un paquete HD sustituye texturas enteras, no ventanas
@@ -1174,13 +1208,23 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
         for (GlVertex& q : v) { q.u *= 0.5f; q.v *= 0.5f; q.u1 *= 0.5f; q.v1 *= 0.5f; }
     if (g_texOn && combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
         const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2) && !singleTile(g_texLevel);
+        const ScreenLoad* screen0 = screenTile(g_texTile);
+        const ScreenLoad* screen1 = two ? screenTile((g_texTile + 1) & 7) : nullptr;
         if (g_texDirty) {
             g_curTex1 = 0;
-            if (two) { g_curTex1 = resolveTexture((g_texTile + 1) & 7); g_tex1W = g_texW; g_tex1H = g_texH; }
-            g_curTex = resolveTexture(g_texTile); g_texDirty = false;
+            if (two && !screen1) { g_curTex1 = resolveTexture((g_texTile + 1) & 7); g_tex1W = g_texW; g_tex1H = g_texH; }
+            g_curTex = screen0 ? 0 : resolveTexture(g_texTile); g_texDirty = false;
         }
         st.tex = g_curTex; g_stats.texTris++;
-        if (two && g_curTex1) {
+        if (screen1) {
+            st.screenTex |= 2;
+            const TileDesc& t1 = g_tiles[(g_texTile + 1) & 7];
+            const float s1 = shiftScale(t1.shifts), t12 = shiftScale(t1.shiftt), half1 = linearFilter() ? 0.5f : 0.f;
+            for (GlVertex& q : v) {
+                q.u1 = (screen1->x + q.u1 * s1 - t1.uls / 4.f + half1) / g_screenW;
+                q.v1 = 1.f - (screen1->y + q.v1 * t12 - t1.ult / 4.f + half1) / g_screenH;
+            }
+        } else if (two && g_curTex1) {
             st.tex1 = g_curTex1;
             const TileDesc& t1 = g_tiles[(g_texTile + 1) & 7];
             const float s1 = shiftScale(t1.shifts), t12 = shiftScale(t1.shiftt), half1 = linearFilter() ? 0.5f : 0.f;
@@ -1192,7 +1236,12 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
         for (GlVertex& q : v) {  // texeles -> [0,1]
             q.u = (q.u * ss - t.uls / 4.f + half) / g_texW;
             q.v = (q.v * st2 - t.ult / 4.f + half) / g_texH;
+            if (screen0) {
+                q.u = (screen0->x + q.u * g_texW) / g_screenW;
+                q.v = 1.f - (screen0->y + q.v * g_texH) / g_screenH;
+            }
         }
+        if (screen0) st.screenTex |= 1;
     }
     if (scratchImage()) rasterScratch(st, v);
     else appendVerts(f, st, v, 3, clipToViewport(g_scissor));
@@ -1217,7 +1266,6 @@ static void noShade(GlVertex& q) { q.r = q.g = q.b = q.a = 0.f; }
 // El juego compone imagenes con rectangulos en un framebuffer que no es la pantalla y luego las usa como textura (los
 // menus de Pokemon Stadium: textos e iconos sobre un fondo). La GPU solo dibuja la pantalla, asi que esos pixeles se
 // escriben ademas en la RDRAM: solo 16 bits, rectangulos con textura y el relleno que los precede
-static bool g_color16 = false;
 static struct { uint32_t image, word; int x0, y0, x1, y1; bool pending; } g_offFill{};
 
 // ---- Imagenes dibujadas por la GPU y releidas como textura -------------------------------------
@@ -1696,16 +1744,23 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     const bool two = st.cycle == 1 && combinerUsesTexel1(g_cc0, g_cc1, 2) && !singleTile(0);
     float tex0W = 1.f, tex0H = 1.f, tex1W = 1.f, tex1H = 1.f;
     int from0S = 0, from0T = 0;
+    const ScreenLoad* screen0 = nullptr;
+    const ScreenLoad* screen1 = nullptr;
     if (cyc == 2u || combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1)) {
         const float alongEnd = flip ? y1 - y0 : x1 - x0, acrossEnd = flip ? x1 - x0 : y1 - y0;
-        if (two) {
+        screen0 = screenTile(tile);
+        if (two) screen1 = screenTile((tile + 1) & 7);
+        st.screenTex = (uint8_t)((screen0 ? 1 : 0) | (screen1 ? 2 : 0));
+        if (two && !screen1) {
             st.tex1 = resolveTexture((tile + 1) & 7, !linear);
             tex1W = g_texW; tex1H = g_texH;
         }
         const TexSpan span{ s0 * ss - t.uls / 4.f, (s0 + dsdx * alongEnd) * ss - t.uls / 4.f,
                             t0 * ts - t.ult / 4.f, (t0 + dtdy * acrossEnd) * ts - t.ult / 4.f };
-        st.tex = resolveTexture(tile, !linear, &span);
-        tex0W = g_texW; tex0H = g_texH; from0S = g_texFromS; from0T = g_texFromT;
+        if (!screen0) {
+            st.tex = resolveTexture(tile, !linear, &span);
+            tex0W = g_texW; tex0H = g_texH; from0S = g_texFromS; from0T = g_texFromT;
+        }
         g_texDirty = true;                   // los triangulos vuelven a resolver su propio tile
     }
     const TileDesc& t1 = g_tiles[(tile + 1) & 7];
@@ -1726,6 +1781,14 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
         }
         GlVertex q = screenVertex(x, y, 1.f, 1.f, 1.f, u, v);
         noShade(q);
+        if (screen0) {
+            q.u = (screen0->x + (s0 + dsdx * along) * ss - t.uls / 4.f + offS) / g_screenW;
+            q.v = 1.f - (screen0->y + (t0 + dtdy * across) * ts - t.ult / 4.f + offT) / g_screenH;
+        }
+        if (screen1) {
+            u1 = (screen1->x + (s0 + dsdx * along) * ss1 - t1.uls / 4.f + offS) / g_screenW;
+            v1 = 1.f - (screen1->y + (t0 + dtdy * across) * ts1 - t1.ult / 4.f + offT) / g_screenH;
+        }
         q.u1 = u1; q.v1 = v1;
         return q;
     });
@@ -2432,7 +2495,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 else if (!toDepth && !sideBuffer()
                          && !(op == 0xE4u && restoreTexRect(frame, w0, w1, command(pc + 4), command(pc + 12))) && !readback)
                     texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
-                if (offscreenImage() || readback || mirrorScreen()) offscreenTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
+                // Un rectangulo pequeno en la imagen Z es un lienzo auxiliar que luego se lee como textura (los destellos de
+                // Mario Tennis, que mezclan ese lienzo con la pantalla): se escribe en la RDRAM, como hace el RDP
+                const bool zScratch = toDepth && cycleType() < 2u
+                    && ((w0 >> 14) & 0x3FFu) - ((w1 >> 14) & 0x3FFu) <= 128u && ((w0 >> 2) & 0x3FFu) - ((w1 >> 2) & 0x3FFu) <= 128u;
+                if (offscreenImage() || readback || mirrorScreen() || zScratch) offscreenTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 g_isRect = false;                                  // reset del rastreador despues de dibujar el rectangulo
                 pc += 16;
             }
@@ -2457,7 +2524,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xFFu) {  // G_SETCIMG: el ancho da la resolucion de los rectangulos (320x240 o 640x480)
             if (resolveAddr(w1) != g_colorImg) { keepRenderedImage(frame, rdram); g_imageFrom = frame.verts.size(); g_imageTris = 0; g_imageCovered = false; }
             g_colorImg = resolveAddr(w1);
-            g_scratchClearDepth = true;
+            g_scratchClearDepth = true; g_texDirty = true;
             const uint32_t width = (w0 & 0xFFFu) + 1u;
             g_colorWidth = width;
             g_color32 = ((w0 >> 19) & 3u) == 3u;
@@ -2654,9 +2721,10 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static GLuint s_drawFbo = 0, s_colorRbo = 0, s_depthRbo = 0, s_resFbo = 0, s_resTex = 0;
     static int s_fboW = 0; static uint32_t s_fboRenderedSeq = 0;
     static GLint uTex = -1, uCc = -1, uAc = -1, uCc2 = -1, uAc2 = -1, uCycle = -1, uPrim = -1, uEnv = -1, uAlphaTest = -1;
-    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1, uK = -1, uKeyScale = -1, uKeyCenter = -1;
+    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1, uK = -1, uKeyScale = -1, uKeyCenter = -1, uScreen = -1;
+    static GLuint s_screenFbo = 0, s_screenTex = 0;  // copia de la superficie para las texturas que salen de ella
     if (g_glLost.exchange(false)) {  // contexto EGL nuevo: los objetos anteriores ya no existen
-        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
+        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_screenFbo = s_screenTex = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
         s_glTex.clear(); s_glVersion.clear(); s_whiteTex = 0;
     }
     GLint prevVao = 0; glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
@@ -2668,7 +2736,7 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
 precision mediump float;
 in vec4 vC; in highp vec2 vUV; in highp vec2 vUV1; out vec4 fC;
 uniform sampler2D uTex; uniform sampler2D uTex1; uniform int uTwo; uniform int uFog; uniform vec4 uFogColor; uniform float uLod; uniform vec4 uK; uniform ivec4 uCc; uniform ivec4 uAc; uniform ivec4 uCc2; uniform ivec4 uAc2; uniform int uCycle;
-uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest; uniform vec4 uKeyScale; uniform vec4 uKeyCenter;
+uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest; uniform vec4 uKeyScale; uniform vec4 uKeyCenter; uniform int uScreen;
 vec4 t; vec4 t1; vec4 comb;
 vec3 src(int i){ if(i==0) return comb.rgb; if(i==1) return t.rgb; if(i==2) return t1.rgb; if(i==3) return uPrim.rgb; if(i==4) return vC.rgb; if(i==5) return uEnv.rgb; return vec3(0.0); }
 vec3 mulSrc(int i){ if(i<6) return src(i); if(i==6) return uKeyScale.rgb; if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==13||i==14) return vec3(uLod); if(i==15) return vec3(uK.y); return vec3(0.0); }
@@ -2682,7 +2750,8 @@ vec4 combine(ivec4 cc, ivec4 ac){
   return clamp(vec4((a-b)*c+d, (asrc(ac.x)-asrc(ac.y))*m+asrc(ac.w)), 0.0, 1.0);
 }
 void main(){
-  t = texture(uTex, vUV); t1 = uTwo==1 ? texture(uTex1, vUV1) : t; comb = vec4(0.0);
+  t = texture(uTex, vUV); if((uScreen&1)!=0) t.a = 1.0;
+  t1 = uTwo==1 ? texture(uTex1, vUV1) : t; if((uScreen&2)!=0) t1.a = 1.0; comb = vec4(0.0);
   vec4 col = t;
   if(uCycle!=2){ col = combine(uCc, uAc); if(uCycle==1){ comb = col; vec4 first = t; t = t1; t1 = first; col = combine(uCc2, uAc2); } }  // 2o ciclo: texeles cambiados
   if(uAlphaTest==1 && col.a<0.5) discard;
@@ -2710,7 +2779,7 @@ void main(){
         uTex1 = glGetUniformLocation(g_rcpProg, "uTex1"); uTwo = glGetUniformLocation(g_rcpProg, "uTwo"); uFog = glGetUniformLocation(g_rcpProg, "uFog");
         uFogColor = glGetUniformLocation(g_rcpProg, "uFogColor"); uLod = glGetUniformLocation(g_rcpProg, "uLod");
         uKeyScale = glGetUniformLocation(g_rcpProg, "uKeyScale"); uKeyCenter = glGetUniformLocation(g_rcpProg, "uKeyCenter");
-        uK = glGetUniformLocation(g_rcpProg, "uK");
+        uK = glGetUniformLocation(g_rcpProg, "uK"); uScreen = glGetUniformLocation(g_rcpProg, "uScreen");
         const uint32_t white = 0xFFFFFFFFu;
         glActiveTexture(GL_TEXTURE0);
         glGenTextures(1, &s_whiteTex); glBindTexture(GL_TEXTURE_2D, s_whiteTex);
@@ -2778,6 +2847,8 @@ void main(){
         if (s_depthRbo) { glDeleteRenderbuffers(1, &s_depthRbo); s_depthRbo = 0; }
         if (s_resFbo) { glDeleteFramebuffers(1, &s_resFbo); s_resFbo = 0; }
         if (s_resTex) { glDeleteRenderbuffers(1, &s_resTex); s_resTex = 0; }
+        if (s_screenFbo) { glDeleteFramebuffers(1, &s_screenFbo); s_screenFbo = 0; }
+        if (s_screenTex) { glDeleteTextures(1, &s_screenTex); s_screenTex = 0; }
     }
     if (!s_drawFbo && glGenFramebuffers) {
         glGenFramebuffers(1, &s_drawFbo);
@@ -2825,8 +2896,28 @@ void main(){
     // Plantilla: bit 0 = marca de sombra por volumen (zMask), bit 1 = aqui ya se ha escrito Z
     int stencilMode = -1;
     const bool keepSurface = g_keepSurface.load();
+    bool screenStale = true;  // hay dibujo posterior a la ultima copia de la superficie
     if (redraw) for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
+        // Una copia vale para todos los lotes seguidos que leen de la pantalla
+        if (!s.screenTex) screenStale = true;
+        else if (screenStale && useFbo && glBlitFramebuffer) {
+            if (!s_screenFbo) {
+                glGenTextures(1, &s_screenTex); glBindTexture(GL_TEXTURE_2D, s_screenTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glGenFramebuffers(1, &s_screenFbo); glBindFramebuffer(GL_FRAMEBUFFER, s_screenFbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_screenTex, 0);
+                boundTex = ~0u;
+            }
+            glDisable(GL_SCISSOR_TEST);  // tambien recorta las copias
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, s_drawFbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_screenFbo);
+            glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_FRAMEBUFFER, s_drawFbo);
+            glEnable(GL_SCISSOR_TEST);
+            screenStale = false;
+        }
         if (!prev || !(s.scissor == prev->scissor)) {
             const int x0 = (int)std::lround(s.scissor.x0 / 65535.f * vw), x1 = (int)std::lround(s.scissor.x1 / 65535.f * vw);
             const int y0 = (int)std::lround(s.scissor.y0 / 65535.f * vh), y1 = (int)std::lround(s.scissor.y1 / 65535.f * vh);
@@ -2884,14 +2975,16 @@ void main(){
         if (!prev || s.keyCenter != prev->keyCenter) color(uKeyCenter, s.keyCenter);
         if (!prev || s.alphaTest != prev->alphaTest) glUniform1i(uAlphaTest, s.alphaTest);
         const int idx = s.tex - 1;
-        const GLuint tex = (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex;
+        const GLuint tex = (s.screenTex & 1) && s_screenTex ? s_screenTex
+            : (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex;
         if (tex != boundTex) { glBindTexture(GL_TEXTURE_2D, tex); boundTex = tex; }
-        if (!prev || s.tex1 != prev->tex1) {
+        if (!prev || s.tex1 != prev->tex1 || s.screenTex != prev->screenTex) {
             const int idx1 = s.tex1 - 1;
-            const bool two = idx1 >= 0 && (size_t)idx1 < s_glTex.size() && s_glTex[idx1];
-            glUniform1i(uTwo, two);
-            if (two) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, s_glTex[idx1]); glActiveTexture(GL_TEXTURE0); }
+            const GLuint second = (s.screenTex & 2) ? s_screenTex : (idx1 >= 0 && (size_t)idx1 < s_glTex.size()) ? s_glTex[idx1] : 0u;
+            glUniform1i(uTwo, second != 0);
+            if (second) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, second); glActiveTexture(GL_TEXTURE0); }
         }
+        if (!prev || s.screenTex != prev->screenTex) glUniform1i(uScreen, s.screenTex);
         if (!prev || s.fog != prev->fog) glUniform1i(uFog, s.fog);
         if (!prev || s.fogColor != prev->fogColor) color(uFogColor, s.fogColor);
         if (!prev || s.primLod != prev->primLod) glUniform1f(uLod, s.primLod / 255.f);
