@@ -273,6 +273,14 @@ static uint32_t visibleRows(uint32_t height) {
 }
 static std::atomic<bool> g_viHalfHeight{ false };
 extern "C" void rcp_hle_set_vi_half_height(int half) { g_viHalfHeight.store(half != 0); }
+// Alto de una imagen de 640 de ancho: 240 si el VI solo saca ~237 lineas y 480 si no, salvo que el juego tenga un alto
+// propio que el VI reduce a la pantalla (Rat Attack: 640x320 con Y_SCALE 0x555; como 480, el tercio de abajo salia negro).
+// Se cree al recorte del juego cuando coincide con las lineas que saca el VI
+static uint32_t wideHeight(uint32_t bottom) {
+    if (g_viHalfHeight.load()) return 240u;
+    const uint32_t rows = g_viRows.load();
+    return rows > 300u && rows < 440u && bottom + 8u >= rows && bottom <= rows + 8u ? bottom : 480u;
+}
 static std::atomic<int> g_renderScale{ 3 }, g_msaaSamples{ 2 }, g_shaderCache{ 1 };
 static std::string g_shaderCacheDir;
 static std::mutex g_shaderCacheMutex;
@@ -560,6 +568,8 @@ static void setScissor(uint32_t w0, uint32_t w1) {
 // ultimo pixel): la linea entera del recorte da la pantalla
 static bool customScreen(uint32_t right, uint32_t bottom, bool indexed) {
     const uint32_t last = right + 1u == g_colorWidth ? 1u : 0u;
+    if (!indexed && g_colorWidth == 640u && g_screenWidth.load() == 640u && right + last == 640u && wideHeight(bottom + last) == bottom + last
+        && bottom + last > 300u && bottom + last < 480u) { g_screenW = 640.f; g_screenH = (float)(bottom + last); return true; }
     if (indexed || g_colorWidth == 320u || g_colorWidth == 640u || g_colorWidth < 400u || right + last != g_colorWidth || bottom < 200u) return false;
     g_screenW = (float)g_colorWidth; g_screenH = (float)(bottom + last);
     return true;
@@ -2610,7 +2620,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (g_colorImg != g_lastDepthImg) g_lastColorImg = g_colorImg;
             if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) {
                 const bool onVi = width == g_screenWidth.load();
-                const uint32_t height = (width == 640u && g_viHalfHeight.load()) ? 240u : width * 3u / 4u;
+                const uint32_t height = width == 640u ? wideHeight(g_fullBottom) : width * 3u / 4u;
                 g_screenH = (float)(onVi ? visibleRows(height) : height);
                 g_screenW = (float)(onVi ? visibleColumns(width) : width);
             }
