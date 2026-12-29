@@ -1657,3 +1657,7 @@ Grupos por firma (pendientes):
 - **Causa:** el juego monta en la CPU los triangulos del cielo (0xC8-0xCF) y los manda troceados en `G_RDPHALF_1` + `G_RDPHALF_CONT/2`; en Fast3D se ignoraban. Pendiente desde el 29-nov.
 - **Arreglo (`rcp_hle.cpp`, solo Fast3D):** se juntan los trozos y se dibujan con `rdpTriangle`, sin cambiar la tesela de G_TEXTURE.
 - Verificado: Dam igual que con N64_LLE=1; NSME, NGEE, NFXE, NKTE; sintaxis arm64. Perfect Dark no usa esas ordenes en lo visto. Sin probar otras misiones ni el agua.
+
+## 2026-12-29 - Juegos que cambian con el exportador (166)
+- Jugados 240 s: NRCE (ya no se cierra), NB4E, NXOE, NT4E, NTAE, NHGE, NYWE, NCKE, NSOE, NPXE, NWQE, NFQE, NRKE bien a la vista. NHWE se queda en el aviso del Controller Pak (la autopulsacion no usa la cruceta).
+- NHTE salio en negro una vez tras el titulo y luego aguanto 240 s bien: vigilar. NIJE se atasco en la cinematica del primer nivel en 2 de 3 pasadas; el C generado es identico con los dos exportadores, asi que no es de (166): en estudio.
