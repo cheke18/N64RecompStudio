@@ -1609,3 +1609,8 @@ Grupos por firma (pendientes):
 - Verificado: pausa de Majora con la escena (4 paginas); pausa de Ocarina of Time (CZLE) bien; NSME, NGEE, NFXE, NKTE; sintaxis arm64. La pausa de Conker no se pudo abrir con guion (por codigo la copia simple no cambia).
 - Partida: llega a la charla con Skull Kid; textos, fundidos, mapa, guardado y audio bien a 20 fps. Pendiente: ~10 s en negro durante la caida (mascaras; el combinador da 0, tambien con N64_LLE=1); Deku, reloj y ciudad sin probar.
 - Ojo: NZLE es Master Quest (en su casa no se ve a Link en la vista cenital a los 260 s; sin mirar). El Ocarina normal es CZLE.
+
+## 2026-12-28 - (165) Rugrats Scavenger Hunt: menus y logotipos cortados por la derecha
+- **Causa:** imagen de 512x240 y un solo `G_SETSCISSOR`, anterior al primer `G_SETCIMG`; la resolucion propia solo se miraba al llegar el recorte, y se quedaba en 320x240.
+- **Arreglo (`rcp_hle.cpp`):** se recuerda el ultimo recorte desde (0,0) y `customScreen` se aplica tambien en `G_SETCIMG`.
+- Verificado: NRGE menus y escenas 3D enteros, 20 fps; NSME, NGEE, NFXE, NKTE, NMRE, NLRE, NKKE, NREE (solo menus); sintaxis arm64. La rayita verde de arriba esta en la ROM (la tapaba el overscan). Star Fox se cerro una vez a los 30 s sin error y no se repitio.

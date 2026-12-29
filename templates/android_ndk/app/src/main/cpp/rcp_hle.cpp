@@ -88,6 +88,7 @@ static uint32_t g_primColor = 0xFFFFFFFFu, g_envColor = 0xFFFFFFFFu;
 static uint32_t g_keyScale = 0, g_keyCenter = 0;   // G_SETKEYR/GB, 0xRRGGBB00
 static uint32_t g_cc0 = CC_SHADE0, g_cc1 = CC_SHADE1, g_otherL = 0, g_otherH = OTHERH_DEFAULT;
 static float g_screenW = 320.f, g_screenH = 240.f;  // resolucion segun la imagen de color (rectangulos 2D)
+static uint32_t g_fullRight = 0, g_fullBottom = 0;  // ultimo G_SETSCISSOR que empieza en (0, 0)
 // Texturas: TMEM de 4 KB, paleta (mitad alta de TMEM), 8 tiles
 // Los primeros 4096 bytes son la TMEM. El resto solo lo usa un G_LOADTILE mayor que ella (Shadow Man carga de una vez su
 // rotulo de 160x58 en 32 bits y lo pinta con un solo rectangulo): se guarda entero para muestrear todas sus filas
@@ -553,6 +554,15 @@ static void setScissor(uint32_t w0, uint32_t w1) {
     g_scissor = { fraction((w0>>12)&0xFFFu, g_screenW), fraction(w0&0xFFFu, g_screenH),
                   fraction((w1>>12)&0xFFFu, g_screenW), fraction(w1&0xFFFu, g_screenH) };
     g_scissorPx = { (int)((w0>>12)&0xFFFu) / 4, (int)(w0&0xFFFu) / 4, (int)(((w1>>12)&0xFFFu) + 3u) / 4, (int)((w1&0xFFFu) + 3u) / 4 };
+}
+
+// Resoluciones propias (Resident Evil 2: 512 o 436 de ancho; Knockout Kings 2000: 480x360, con el recorte acabado en el
+// ultimo pixel): la linea entera del recorte da la pantalla
+static bool customScreen(uint32_t right, uint32_t bottom, bool indexed) {
+    const uint32_t last = right + 1u == g_colorWidth ? 1u : 0u;
+    if (indexed || g_colorWidth == 320u || g_colorWidth == 640u || g_colorWidth < 400u || right + last != g_colorWidth || bottom < 200u) return false;
+    g_screenW = (float)g_colorWidth; g_screenH = (float)(bottom + last);
+    return true;
 }
 
 // Solo la direccion de una estructura Light (ejes de reflejo)
@@ -2576,13 +2586,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             }
         }
         else if (op == 0xEDu) {                                   // G_SETSCISSOR
-            // Resoluciones propias (Resident Evil 2: 512 o 436 de ancho; Knockout Kings 2000: 480x360, con el recorte
-            // acabado en el ultimo pixel): el recorte completo da la pantalla
             const uint32_t right = ((w1 >> 12) & 0xFFFu) / 4u, bottom = (w1 & 0xFFFu) / 4u;
-            const uint32_t last = right + 1u == g_colorWidth ? 1u : 0u;
-            if (!g_color8 && g_colorWidth != 320u && g_colorWidth != 640u && g_colorWidth >= 400u && right + last == g_colorWidth && bottom >= 200u) {
-                g_screenW = (float)g_colorWidth; g_screenH = (float)(bottom + last);
-            }
+            if ((w0 & 0x00FFFFFFu) == 0u) { g_fullRight = right; g_fullBottom = bottom; }  // sigue puesto en el RDP
+            customScreen(right, bottom, g_color8);
             setScissor(w0, w1);
         }
         else if (op == 0xFDu) { g_timgSiz = (w0>>19)&3u; g_timgWidth = (w0&0xFFFu)+1u; g_timgAddr = resolveAddr(w1); }  // G_SETTIMG
@@ -2608,6 +2614,9 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 g_screenH = (float)(onVi ? visibleRows(height) : height);
                 g_screenW = (float)(onVi ? visibleColumns(width) : width);
             }
+            // Rugrats: Scavenger Hunt (512x240) pone el recorte una sola vez, antes de la primera imagen, y el RDP lo
+            // conserva. Sin mirarlo aqui la pantalla se quedaba en 320x240 y todo salia cortado por la derecha
+            else if (g_colorImg != g_depthImg && width == g_screenWidth.load()) customScreen(g_fullRight, g_fullBottom, g_color8);
         }
         else if (op == 0xFEu) g_lastDepthImg = g_depthImg = resolveAddr(w1);  // G_SETZIMG
         else if (op == 0xF6u) {
