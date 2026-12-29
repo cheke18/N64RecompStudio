@@ -582,16 +582,23 @@ static void loadLight(const uint8_t* r, uint32_t a, int slot) {
 // punto de la pantalla viene su primera fila
 struct ScreenLoad { uint32_t image; uint16_t x, y; };
 static ScreenLoad g_tmemScreen[512];  // image = 0: la palabra trae datos de la RDRAM
+// De que imagen de la RDRAM viene cada palabra de TMEM: una copia 1:1 puede cargar despues otra textura para TEXEL1
+// (Majora's Mask repone el fondo de la pausa junto a la cobertura guardada)
+struct TmemSource { uint32_t addr; uint16_t width; uint8_t siz; };
+static TmemSource g_tmemSource[512];
 static bool shownImage(uint32_t image);
 static void noteTmemLoad(uint32_t word, uint32_t words, bool fromImage) {
     ScreenLoad load{};
-    const uint32_t width = g_colorWidth;
+    const uint32_t width = g_colorWidth, width_ = g_timgWidth;
     if (fromImage && g_color16 && g_timgSiz == 2u && g_timgWidth == width && (float)width >= g_screenW && g_colorImg != g_depthImg
         && g_colorImg != g_lastDepthImg && g_loadFrom >= g_colorImg) {
         const uint32_t pixel = (g_loadFrom - g_colorImg) / 2u;
         if (pixel % width < (uint32_t)g_screenW && pixel / width < (uint32_t)g_screenH && shownImage(g_colorImg)) load = { g_colorImg, (uint16_t)(pixel % width), (uint16_t)(pixel / width) };
     }
-    for (uint32_t i = word; i < 512u && i - word < words; ++i) g_tmemScreen[i] = load;
+    for (uint32_t i = word; i < 512u && i - word < words; ++i) {
+        g_tmemScreen[i] = load;
+        g_tmemSource[i] = { g_loadFrom, (uint16_t)width_, (uint8_t)g_timgSiz };
+    }
 }
 // La tesela lee de la pantalla que se esta dibujando
 static const ScreenLoad* screenTile(int tile) {
@@ -1371,51 +1378,71 @@ static void clipReplay(FrameBuild& f, const RenderedImage& kept) {
     }
 }
 
-static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, float x1, float y1, float s0, float t0) {
-    const TileDesc& t = g_tiles[tile];
-    // Con mezcla contra la memoria (P o M del mezclador = CLR_MEM) no es una copia: ahi la imagen no sustituye a la pantalla
-    const uint32_t mux = g_otherL >> (cycleType() == 1u ? 0u : 2u);
-    const bool blends = (g_otherL & 0x4000u) && cycleType() < 2u && (((mux >> 28) & 3u) == 1u || ((mux >> 20) & 3u) == 1u);
-    if (t.fmt != 0 || t.siz != 2 || g_timgSiz != 2 || g_colorWidth != g_timgWidth || blends) return false;
-    const bool whole = g_timgWidth == g_screenWidth.load() && x1 - x0 >= (float)g_timgWidth - 16.f;  // franjas de la pantalla
-    if (whole && g_colorImg != g_timgAddr && !renderTarget(g_timgAddr)) g_fbCopies = true;
-    const int64_t from = (int64_t)g_loadFrom + ((int64_t)(t0 - t.ult / 4.f) * g_timgWidth + (int64_t)(s0 - t.uls / 4.f)) * 2;
-    for (RenderedImage& kept : g_rendered) {
-        if (!kept.image || kept.width != g_timgWidth || g_colorImg == kept.image || y0 >= (float)kept.rows
-            || from != (int64_t)kept.image + ((int64_t)y0 * kept.width + (int64_t)x0) * 2) continue;
-        auto fraction = [](float pixel, float size) { return (uint16_t)std::lround(std::max(0.f, std::min(1.f, pixel / size)) * 65535.f); };
-        const Scissor rect = { std::max(g_scissor.x0, fraction(x0, g_screenW)), std::max(g_scissor.y0, fraction(y0, g_screenH)),
-                               std::min(g_scissor.x1, fraction(x1, g_screenW)), std::min(g_scissor.y1, fraction(y1, g_screenH)) };
-        if (kept.restored == g_parseFrame && kept.into == g_colorImg) {
-            if (kept.replay) {
-                kept.copied = { std::min(kept.copied.x0, rect.x0), std::min(kept.copied.y0, rect.y0),
-                                std::max(kept.copied.x1, rect.x1), std::max(kept.copied.y1, rect.y1) };
-                clipReplay(f, kept);
-            }
-            return true;
-        }
-        bool valid = (kept.framebuffer || renderTarget(kept.image))
-            && imageHash(g_taskRdram, kept) == kept.hash;
-        for (const auto& tex : kept.textures) valid = valid && g_textures[tex.first - 1].version == tex.second;
-        if (!valid) { kept = {}; return false; }
-        kept.restored = kept.used = g_parseFrame; kept.into = g_colorImg; kept.replay = 0;
-        if (kept.framebuffer && renderTarget(g_colorImg)) {
-            RenderedImage* to = renderedSlot(g_colorImg);
-            if (to == &kept) return false;
-            *to = kept;
-            to->image = g_colorImg; to->task = g_parseFrame; to->restored = to->into = 0; to->unhashed = true; to->replay = 0;
-            return true;
-        }
-        for (DrawBatch b : kept.build.batches) { b.first += (GLint)f.verts.size(); f.batches.push_back(b); }
-        f.verts.insert(f.verts.end(), kept.build.verts.begin(), kept.build.verts.end());
-        g_imageTris += (uint32_t)(kept.build.verts.size() / 3u);
-        g_imageCovered = g_imageCovered || kept.covered;
-        if (kept.framebuffer) {
-            kept.replay = f.batches.size() - kept.build.batches.size() + 1u; kept.copied = rect;
+// Repone `kept` en la imagen de color actual, dentro del rectangulo dado en pixeles
+static bool replayRenderedImage(FrameBuild& f, RenderedImage& kept, float x0, float y0, float x1, float y1) {
+    auto fraction = [](float pixel, float size) { return (uint16_t)std::lround(std::max(0.f, std::min(1.f, pixel / size)) * 65535.f); };
+    const Scissor rect = { std::max(g_scissor.x0, fraction(x0, g_screenW)), std::max(g_scissor.y0, fraction(y0, g_screenH)),
+                           std::min(g_scissor.x1, fraction(x1, g_screenW)), std::min(g_scissor.y1, fraction(y1, g_screenH)) };
+    if (kept.restored == g_parseFrame && kept.into == g_colorImg) {
+        if (kept.replay) {
+            kept.copied = { std::min(kept.copied.x0, rect.x0), std::min(kept.copied.y0, rect.y0),
+                            std::max(kept.copied.x1, rect.x1), std::max(kept.copied.y1, rect.y1) };
             clipReplay(f, kept);
         }
-        g_drawImage = g_paintImage = g_colorImg;
         return true;
+    }
+    bool valid = (kept.framebuffer || renderTarget(kept.image))
+        && imageHash(g_taskRdram, kept) == kept.hash;
+    for (const auto& tex : kept.textures) valid = valid && g_textures[tex.first - 1].version == tex.second;
+    if (!valid) { kept = {}; return false; }
+    kept.restored = kept.used = g_parseFrame; kept.into = g_colorImg; kept.replay = 0;
+    if (kept.framebuffer && renderTarget(g_colorImg)) {
+        RenderedImage* to = renderedSlot(g_colorImg);
+        if (to == &kept) return false;
+        *to = kept;
+        to->image = g_colorImg; to->task = g_parseFrame; to->restored = to->into = 0; to->unhashed = true; to->replay = 0;
+        return true;
+    }
+    for (DrawBatch b : kept.build.batches) { b.first += (GLint)f.verts.size(); f.batches.push_back(b); }
+    f.verts.insert(f.verts.end(), kept.build.verts.begin(), kept.build.verts.end());
+    g_imageTris += (uint32_t)(kept.build.verts.size() / 3u);
+    g_imageCovered = g_imageCovered || kept.covered;
+    if (kept.framebuffer) {
+        kept.replay = f.batches.size() - kept.build.batches.size() + 1u; kept.copied = rect;
+        clipReplay(f, kept);
+    }
+    g_drawImage = g_paintImage = g_colorImg;
+    return true;
+}
+
+// Con mezcla contra la memoria (P o M del mezclador = CLR_MEM) no es una copia: ahi la imagen no sustituye a la pantalla
+static bool blendsWithMemory() {
+    const uint32_t mux = g_otherL >> (cycleType() == 1u ? 0u : 2u);
+    return (g_otherL & 0x4000u) && cycleType() < 2u && (((mux >> 28) & 3u) == 1u || ((mux >> 20) & 3u) == 1u);
+}
+
+static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, float x1, float y1, float s0, float t0) {
+    const TileDesc& t = g_tiles[tile];
+    const TmemSource& source = g_tmemSource[t.tmem & 511u];
+    if (t.fmt != 0 || t.siz != 2 || source.siz != 2 || g_colorWidth != source.width || blendsWithMemory()) return false;
+    const bool whole = source.width == g_screenWidth.load() && x1 - x0 >= (float)source.width - 16.f;  // franjas de la pantalla
+    if (whole && g_colorImg != g_timgAddr && !renderTarget(g_timgAddr)) g_fbCopies = true;
+    const int64_t from = (int64_t)source.addr + ((int64_t)(t0 - t.ult / 4.f) * source.width + (int64_t)(s0 - t.uls / 4.f)) * 2;
+    for (RenderedImage& kept : g_rendered) {
+        if (!kept.image || kept.width != source.width || g_colorImg == kept.image || y0 >= (float)kept.rows
+            || from != (int64_t)kept.image + ((int64_t)y0 * kept.width + (int64_t)x0) * 2) continue;
+        return replayRenderedImage(f, kept, x0, y0, x1, y1);
+    }
+    return false;
+}
+
+// Lo mismo con un fondo de S2DEX que copia 1:1 la pantalla entera. Majora's Mask guarda asi el framebuffer en la memoria
+// del Z al pausar y lo repone en cada cuadro de la pausa; la GPU no deja esos pixeles en la RDRAM y el fondo salia negro
+static bool restoreBackgroundImage(FrameBuild& f, uint32_t image, uint32_t width, float frameW, float frameH) {
+    if (width != g_screenWidth.load() || g_colorWidth != width || image == g_colorImg || frameW < (float)width - 16.f) return false;
+    for (RenderedImage& kept : g_rendered) {
+        if (kept.image != image || kept.width != width || frameH > (float)kept.rows + 8.f) continue;
+        return replayRenderedImage(f, kept, 0.f, 0.f, frameW, frameH);
     }
     return false;
 }
@@ -1441,6 +1468,22 @@ static bool offscreenImage() {
 static bool screenReadback() {
     if (!g_color16 || !g_colorImg || shownImage(g_colorImg)) return false;  // puede ser la memoria del Z (pausa de Conker)
     return g_timgSiz == 2u && (g_timgWidth == g_screenWidth.load() || g_timgWidth == 320u || g_timgWidth == 640u) && g_timgAddr && shownImage(g_timgAddr);
+}
+// Color de mezcla x cobertura de la memoria (entrada x 0 + CLR_BL x A_MEM, un ciclo): el juego vuelca en el framebuffer la
+// cobertura de cada pixel para suavizar despues los bordes (PreRender de los Zelda al pausar). La GPU no la tiene: es como
+// si todo estuviera cubierto. Sin escribirlo, la CPU filtraba toda la imagen guardada y el fondo de la pausa salia negro
+static bool coverageFetch() {
+    return cycleType() == 0u && (g_otherL & 0x4000u) && ((g_otherL >> 26) & 3u) == 3u && ((g_otherL >> 22) & 3u) == 2u && ((g_otherL >> 18) & 3u) == 1u;
+}
+static void fillFullCoverage(const uint8_t* r, float x0, float y0, float x1, float y1) {
+    if (!g_color16 || !g_colorImg || !g_colorWidth) return;
+    uint8_t* ram = const_cast<uint8_t*>(r);
+    const int right = std::min({ (int)x1, (int)g_colorWidth, g_scissorPx.x1 }), bottom = std::min({ (int)y1, 480, g_scissorPx.y1 });
+    for (int y = std::max((int)y0, g_scissorPx.y0); y < bottom; ++y)
+        for (int x = std::max((int)x0, g_scissorPx.x0); x < right; ++x) {
+            const uint64_t at = g_colorImg + ((uint64_t)y * g_colorWidth + (uint32_t)x) * 2u;
+            if (at + 2u <= 0x00800000u) *reinterpret_cast<uint16_t*>(ram + ((uint32_t)at ^ 2u)) = 0xFFFFu;
+        }
 }
 static bool mirrorScreen() {
     return g_mirrorScreen && !g_screenTris && g_color16 && g_colorImg && g_colorImg != g_depthImg && g_colorImg != g_lastDepthImg;
@@ -1667,7 +1710,10 @@ static void indexedTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_t 
     uint8_t* ram = const_cast<uint8_t*>(r);
     const uint32_t cyc = cycleType();
     const TileDesc& t = g_tiles[(w1 >> 24) & 7u];
-    if (cyc == 3u || t.siz > 1u || !g_colorImg) return;
+    // Con textura de 16 bits es la copia de la cobertura a una imagen de 8 bits (ver coverageFetch): el juego la lee como
+    // IA16 y la escribe como IA8 (I4 A4)
+    const bool intensity = t.siz == 2u && (t.fmt == 0u || t.fmt == 3u);
+    if (cyc == 3u || (t.siz > 1u && !intensity) || !g_colorImg) return;
     float x1 = ((w0 >> 12) & 0xFFFu) / 4.f, y1 = (w0 & 0xFFFu) / 4.f;
     const float x0 = ((w1 >> 12) & 0xFFFu) / 4.f, y0 = (w1 & 0xFFFu) / 4.f;
     if (cyc == 2u) { x1 += 1.f; y1 += 1.f; }
@@ -1692,8 +1738,12 @@ static void indexedTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_t 
             const int u = texel((s0 + dsdx * along) * ss - t.uls / 4.f, width, t.masks, t.cms);
             const int v = texel((t0 + dtdy * across) * ts - t.ult / 4.f, height, t.maskt, t.cmt);
             const uint32_t row = t.tmem * 8u + (uint32_t)v * t.line * 8u, swap = (preSwapped && (v & 1)) ? 4u : 0u;
-            uint32_t value = g_tmem[((row + (uint32_t)(t.siz ? u : u / 2)) ^ swap) & 4095u];
-            if (t.siz == 0) {
+            uint32_t value = g_tmem[((row + (uint32_t)(intensity ? u * 2 : t.siz ? u : u / 2)) ^ swap) & 4095u];
+            if (intensity) {
+                const uint32_t low = g_tmem[((row + (uint32_t)u * 2u + 1u) ^ swap) & 4095u];
+                value = t.fmt == 3u ? ((value & 0xF0u) | (low >> 4)) : ((value & 0xF8u) | (value >> 5));
+            }
+            else if (t.siz == 0) {
                 value = (u & 1) ? (value & 15u) : (value >> 4);
                 value = t.fmt == 2 ? (t.palette * 16u + value) : value * 17u;
             }
@@ -1827,7 +1877,6 @@ static bool restoreTexRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0
 // con la misma decodificacion que el resto de texturas. Resident Evil 2 pinta asi sus escenarios
 static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool copy) {
     if (bg == 0 || bg + 40 > 0x00800000u) return;
-    if (g_lastDepthImg != 0 && g_colorImg == g_lastDepthImg) return;  // copia del fondo de profundidad
     const float imageX = rdBE16U(r, bg) / 32.f, imageW = rdBE16U(r, bg + 2) / 4.f;
     const float frameX = rdBE16S(r, bg + 4) / 4.f, frameW = rdBE16U(r, bg + 6) / 4.f;
     const float imageY = rdBE16U(r, bg + 8) / 32.f, imageH = rdBE16U(r, bg + 10) / 4.f;
@@ -1837,6 +1886,9 @@ static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool co
     const float scaleX = copy ? 1.f : rdBE16U(r, bg + 28) / 1024.f, scaleY = copy ? 1.f : rdBE16U(r, bg + 30) / 1024.f;
     const int width = (int)imageW, height = (int)imageH;
     if (fmt > 4 || siz > 2 || width < 1 || width > 1024 || height < 1 || height > 1024 || !(scaleX > 0.f) || !(scaleY > 0.f)) return;
+    if (fmt == 0 && siz == 2 && imageX == 0.f && imageY == 0.f && frameX == 0.f && frameY == 0.f && scaleX == 1.f && scaleY == 1.f
+        && !(rdBE16U(r, bg + 26) & 1u) && (copy || !blendsWithMemory()) && restoreBackgroundImage(f, image, (uint32_t)width, frameW, frameH)) return;
+    if (g_lastDepthImg != 0 && g_colorImg == g_lastDepthImg) return;  // copia del fondo de profundidad
     const uint32_t rowBytes = (((uint32_t)width << siz) + 1u) >> 1, stride = (rowBytes + 7u) & ~7u;
     // Copia a una imagen que no es de pantalla (otro ancho): el juego usa el RDP para mover datos en memoria
     // (Resident Evil 2 con sus videos), asi que se hace en la RDRAM y no se dibuja
@@ -2567,6 +2619,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 std::max((int)x0, g_scissorPx.x0), std::max((int)y0, g_scissorPx.y0),
                 std::min((int)x1, g_scissorPx.x1 - 1), std::min({ (int)y1, 1023, g_scissorPx.y1 - 1 }), true };
             if (g_color8) { indexedFill(rdram, x0, y0, x1, y1); continue; }
+            if (coverageFetch()) { fillFullCoverage(rdram, x0, y0, x1, y1); continue; }
             if (sideBuffer()) continue;
             if (mirrorScreen()) mirrorFill(rdram, x0, y0, x1, y1);
             if (x0 <= 8.f && y0 <= 8.f && x1 >= (float)g_colorWidth - 9.f && y1 >= (float)g_scissorPx.y1 - 9.f) g_imageCovered = true;

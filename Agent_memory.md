@@ -1602,3 +1602,10 @@ Grupos por firma (pendientes):
 - **Causa:** (1) en modo borde de textura sin suavizado (CVG_X_ALPHA + FORCE_BL, G_RM_TEX_EDGE) la consola pinta desde alfa 1/8 y se descartaba todo bajo 1/2; (2) los rectangulos con paso negativo (imagenes del reves) se muestreaban un texel antes.
 - **Arreglo (`rcp_hle.cpp`, rectangulos con textura):** `alphaTest = 2` (corte en 1/8) en ese modo; `s0`/`t0` corregidos en un paso cuando el paso es negativo y no hay filtrado.
 - Verificado: NHNE "ICING", "PAUSE" y reloj enteros; NSME, NGEE, NFXE, NKTE; sintaxis arm64. GoldenEye bajo a 30-50 fps en dos pasadas con el PC cargado y 60 al repetir.
+
+## 2026-12-28 - (164) Majora's Mask: el menu de pausa salia con el fondo negro
+- **Causa:** guarda la pantalla con fondos S2DEX en la imagen Z y le aplica el filtro de cobertura (PreRender); la GPU no deja pixeles ni cobertura en la RDRAM, y las franjas de reposicion usaban la direccion de la ultima carga.
+- **Arreglo (`rcp_hle.cpp`):** origen de carga por palabra de TMEM (`TmemSource`), reposicion de fondos S2DEX (`restoreBackgroundImage`), `coverageFetch`/`fillFullCoverage` y copia de cobertura IA16.
+- Verificado: pausa de Majora con la escena (4 paginas); pausa de Ocarina of Time (CZLE) bien; NSME, NGEE, NFXE, NKTE; sintaxis arm64. La pausa de Conker no se pudo abrir con guion (por codigo la copia simple no cambia).
+- Partida: llega a la charla con Skull Kid; textos, fundidos, mapa, guardado y audio bien a 20 fps. Pendiente: ~10 s en negro durante la caida (mascaras; el combinador da 0, tambien con N64_LLE=1); Deku, reloj y ciudad sin probar.
+- Ojo: NZLE es Master Quest (en su casa no se ve a Link en la vista cenital a los 260 s; sin mirar). El Ocarina normal es CZLE.
