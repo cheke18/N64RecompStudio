@@ -1619,3 +1619,10 @@ Grupos por firma (pendientes):
 - Jugados 240 s: NMGE..NBZE, NSZE..NPUE, NPXE..NSCE. Arreglados de ahi: NMRE (162), NHNE (163), NRGE (165). El titulo al reves de Nuclear Strike era (163).
 - A solas, sin silencios y a su velocidad: NM6E 30, NDUE 60, NFWE 30, N9ME 44, NKGE 60, NM8E 30, NB2E 20, NRPE 60, N22E 30 (los silencios anteriores eran carga del PC).
 - En estudio: NRTE (imagen quieta y tercio inferior negro) y NS6E (huecos de audio constantes, ~1 %).
+
+## 2026-12-28 - (166) Rat Attack: la partida se quedaba quieta y el tercio de abajo salia negro
+- **Causa 1:** `classifyStatic` tomaba cualquier `lui` en 0xA3..0xA8 por acceso a un periferico. `lui 0xA7A3` era la constante de 60 s en ciclos, y la rutina que dibuja el aviso y lee la A (0x80055024) salia vacia: el juego quedaba en pausa esperando.
+- **Causa 2:** imagen de 640x320 que el VI reduce a toda la pantalla (Y_SCALE 0x555); se suponia 640x480.
+- **Arreglo:** `AndroidExporter.cpp` (`devicePage`: solo las paginas con registros o memoria) y `rcp_hle.cpp` (`wideHeight`: el alto del recorte cuando coincide con las lineas que saca el VI).
+- Verificado: NRTE 240 s a pantalla completa, los avisos se cierran; NSME 30, NGEE 60, NFXE 30, NKTE igual; N3PE, NLRE, NRSE bien; sintaxis arm64.
+- El exportador cambia otros 23 juegos que tenian rutinas vacias por el mismo error (lista en `build/tmp/trabajo/ag_rat/afectados.json`); falta jugar 20.
