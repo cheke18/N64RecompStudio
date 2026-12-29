@@ -1666,3 +1666,6 @@ Grupos por firma (pendientes):
 - NCSE, NRUE, NNAE y NO7E llegan a la partida y se ven bien.
 - NIJE se atasca si A llega unos 0,3 s despues de aparecer el nivel, antes de que la cinematica quite el mando: Indy actua y la cinematica no termina. Sin pulsar ahi acaba bien. Se toma por logica del juego (inferencia: no probado en consola ni emulador); sin cambios. Guion que lo provoca: `build/tmp/trabajo/ag_nij/g84.txt` (no siempre: ventana de pocos fotogramas).
 - Con esto todo el catalogo se ha jugado al menos una vez.
+
+## 2026-12-29 - Audio medido a solas tras (170)
+- 240 s cada uno, un solo juego abierto: NXFE 30,1 fps, NTAE 30,1, NS6E 30, NSME 30; silencio 0 y descartadas 0 en los cuatro. Los cortes vistos en lotes (Xena, Tarzan, arranque de NSME) eran del PC cargado.
