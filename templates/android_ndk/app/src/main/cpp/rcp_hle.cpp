@@ -2396,6 +2396,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     uint32_t nextImage = 0; size_t nextFrom = 0, nextEnd = 0; float nextTop = 0.f, nextBottom = 0.f;
     uint32_t stk[18] = {0}; int sp = 0, steps = 0; uint32_t pc = dlAddr;
     bool sawFullSync = false, cleanEnd = false;
+    uint32_t sentTri[44], sentWords = 0;  // triangulo del RDP que llega a trozos en G_RDPHALF_*
     int limit = rdpList ? (int)(g_rdpListBytes / 8u) : -1, stkLimit[18] = {0};  // ordenes que quedan de una lista llamada por longitud (G_DMA_DL de Rare)
     while (!(pc + 8 > 0x00800000u) && !(steps++ >= 32768 && !stream)) {
         if (stream && pc + 8u > streamBytes) { cleanEnd = true; break; }
@@ -2556,7 +2557,18 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                 }
             }
             else if (op == 0xB2u && ex) modifyVertex((w0>>16)&0xFFu, (w0&0xFFFFu)/2u, w1);   // G_MODIFYVTX
-            else if (op == 0xB4u && ex) g_rdpHalf1 = w1;
+            else if (op == 0xB4u) g_rdpHalf1 = w1;
+            // Fast3D pasa al RDP lo que llega en G_RDPHALF_1 + G_RDPHALF_CONT/2 (cada par, una palabra de 64 bits). GoldenEye
+            // pinta asi el cielo y el agua: triangulos del RDP que monta la CPU (0xC8-0xCF). Sin esto el cielo salia negro
+            else if ((op == 0xB2u || op == 0xB3u) && !ex && (sentWords != 0 || (g_rdpHalf1 >> 27) == 0x19u)) {
+                sentTri[sentWords++] = g_rdpHalf1; sentTri[sentWords++] = w1;
+                if (sentWords >= rdpTriangleWords((sentTri[0] >> 24) & 0x3Fu)) {
+                    const int tile = g_texTile; const bool on = g_texOn; const uint32_t level = g_texLevel;
+                    rdpTriangle(frame, sentTri); sentWords = 0;
+                    // La tesela del triangulo del RDP no cambia la de G_TEXTURE, que es del RSP
+                    if (tile != g_texTile || on != g_texOn || level != g_texLevel) { g_texTile = tile; g_texOn = on; g_texLevel = level; g_texDirty = true; }
+                }
+            }
             else if (op == 0xB0u && ex) { const uint32_t t = resolveAddr(g_rdpHalf1); if (t > 0) pc = t; }  // G_BRANCH_Z
             else if (op == 0x03u && ((w0>>16)&0xFFu) == 0x80u) loadViewport(rdram, resolveAddr(w1));
             // gSPForceMatrix: la matriz ya combinada llega en cuatro trozos de 16 bytes seguidos (G_MV_MATRIX_1..4 = 0x9E,

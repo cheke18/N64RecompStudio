@@ -1652,3 +1652,8 @@ Grupos por firma (pendientes):
 - NWNE no tiene fallo: el aviso del Controller Pak se mueve con la cruceta (no con el stick), la nota de 3 paginas se crea en `controller_pak.bin` y se llega al combate.
 - **Ojo al probar:** `N64_GUION` necesita ruta absoluta (`cygpath -wa`). Con ruta relativa el exe (corre en `out/`) no abre el guion y cae sin avisar en la autopulsacion, que no usa la cruceta. La prueba de la pausa de Conker (164) se hizo asi y no vale: repetir.
 - Conker, pausa repetida con el guion bien cargado (ruta absoluta): se abre a los 443 y 523 s con la escena de fondo. Queda cerrado lo pendiente de (164).
+
+## 2026-12-29 - (171) GoldenEye: el cielo de la presa salia negro
+- **Causa:** el juego monta en la CPU los triangulos del cielo (0xC8-0xCF) y los manda troceados en `G_RDPHALF_1` + `G_RDPHALF_CONT/2`; en Fast3D se ignoraban. Pendiente desde el 29-nov.
+- **Arreglo (`rcp_hle.cpp`, solo Fast3D):** se juntan los trozos y se dibujan con `rdpTriangle`, sin cambiar la tesela de G_TEXTURE.
+- Verificado: Dam igual que con N64_LLE=1; NSME, NGEE, NFXE, NKTE; sintaxis arm64. Perfect Dark no usa esas ordenes en lo visto. Sin probar otras misiones ni el agua.
