@@ -1674,3 +1674,11 @@ Grupos por firma (pendientes):
 - `main.cpp` llevaba 996 bytes de la `.data` del motor de Super Mario 64; ahora `restoreSm64EngineData` los lee de la ROM del usuario (0x108624). Verificado: identicos byte a byte; NSME, NGEE, NFXE, NKTE a su velocidad y sin silencios; sintaxis arm64.
 - Quitados de `CLAUDE.md`, esta memoria y `scripts/probar_apks_tablet.py` los numeros de serie (se ven con `adb devices`) y las rutas con el nombre de usuario. Lo pidio el usuario; es la unica excepcion a no tocar entradas antiguas.
 - El historial de git sigue teniendo todo eso: no se reescribe sin su permiso.
+
+## 2026-12-29 - (173) World Driver Championship: manchas en el coche, velocimetro, rendijas y cerco
+- **Manchas:** el juego suma el reflejo del cielo al 24 % (G_RM_ADD) y se mezclaba por el alfa de la textura, que tapaba el coche. `rcp_hle.cpp`: blend 3 (suma) con factor del combinador, de la niebla o del vertice.
+- **Velocimetro absurdo y coche atascado:** "retorno fingido" en ensamblador a mano (longitud y normalizado de vectores); al recompilar se perdia el `sqrt.s`. `RecompilerEngine.cpp` (`fakeReturnPatches`/`extendFakeReturns`). Hay que reexportar.
+- **Rendijas** en cielo y terreno: cada borde de `rdpTriangle` sigue sus propios coeficientes. **Cerco de 1 px:** mezcla con los colores cambiados de sitio (memoria x alfa de niebla).
+- Verificado: pasada final de 10 min con carrera, 29,9 FPS de media, sin silencios; NSME, NGEE, NFXE, NKTE (un juego cada vez) y Rogue Squadron; sintaxis arm64.
+- **Pendiente:** en 1 de 11 pasadas se cerro a los ~300 s (0xC0000374, memoria dinamica corrupta); no se repitio en las 4 completas siguientes, ni bajo depurador; el volcado solo muestra donde se detecta. Sin probar en Android/Quest, Indiana Jones, Naboo ni Dark Rift.
+- Visto de paso, sin tocar: GoldenEye tiene algun tramo suelto con ~60 ms sin audio (ya estaba antes de este cambio).

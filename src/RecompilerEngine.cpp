@@ -284,6 +284,71 @@ namespace
         return out;
     }
 
+    // Retorno fingido, en ensamblador a mano (World Driver Championship: longitud y normalizado de vectores): `move rd, $ra`,
+    // carga en $ra la direccion que sigue a su `jr $ra` y "vuelve" alli, donde acaba con `jr rd` (con `sqrt.s` en el hueco).
+    // Traducido, el primer `jr $ra` era el retorno y la raiz se perdia: el velocimetro marcaba la velocidad al cuadrado.
+    // Con los tres preparativos y ese salto en `nop` y el `jr rd` como retorno hace lo mismo. La entrada a media rutina, sin
+    // preparativos, es otra funcion y conserva su `jr $ra`. `size` sale con lo que ocupa hasta el final de verdad
+    std::string fakeReturnPatches(const TomlEntry& e, const std::vector<uint8_t>& rom, uint32_t& size)
+    {
+        const size_t start = sectionValue(e.sectionHeader, "rom") + (e.vram - sectionValue(e.sectionHeader, "vram"));
+        auto word = [&](uint32_t i) {
+            const size_t at = start + i * 4u;
+            if (at + 4 > rom.size()) return 0u;
+            return (static_cast<uint32_t>(rom[at]) << 24) | (static_cast<uint32_t>(rom[at + 1]) << 16) |
+                   (static_cast<uint32_t>(rom[at + 2]) << 8) | static_cast<uint32_t>(rom[at + 3]);
+        };
+        auto links = [](uint32_t w) { return (w >> 26) == 3u || (w & 0xFC1F003Fu) == 0x00000009u; };  // jal, jalr
+        std::string out;
+        size = e.size;
+        for (uint32_t i = 0; i + 3 < e.size / 4; ++i)
+        {
+            const uint32_t save = word(i), high = word(i + 1), low = word(i + 2), rd = (save >> 11) & 31u;
+            if (((save & 0xFFFF07FFu) != 0x03E00025u && (save & 0xFFFF07FFu) != 0x03E00021u) || rd == 0u || rd == 31u) continue;
+            if ((high >> 16) != 0x3C1Fu || ((low >> 16) != 0x27FFu && (low >> 16) != 0x37FFu)) continue;
+            const uint32_t target = (high << 16) + ((low >> 16) == 0x27FFu
+                ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(low & 0xFFFFu))) : (low & 0xFFFFu));
+            uint32_t j = i + 3;
+            while (j < e.size / 4 && word(j) != 0x03E00008u && !links(word(j))) ++j;
+            if (j >= e.size / 4 || word(j) != 0x03E00008u || target != e.vram + (j + 2) * 4u) continue;
+            const uint32_t jumpBack = (rd << 21) | 0x08u;
+            uint32_t k = j + 2;
+            while (k < j + 18 && word(k) != jumpBack && word(k) != 0x03E00008u && !links(word(k))) ++k;
+            if (k >= j + 18 || word(k) != jumpBack) continue;
+            const std::pair<uint32_t, uint32_t> patches[] = { { i, 0u }, { i + 1, 0u }, { i + 2, 0u }, { j, 0u }, { k, 0x03E00008u } };
+            for (const auto& [at, value] : patches)
+            {
+                char patch[160];
+                std::snprintf(patch, sizeof(patch), "\n[[patches.instruction]]\nfunc = \"%s\"\nvram = 0x%08X\nvalue = 0x%08X\n",
+                              e.name.c_str(), e.vram + at * 4u, value);
+                out += patch;
+            }
+            size = (std::max)(size, (k + 2) * 4u);
+            break;
+        }
+        return out;
+    }
+
+    // Alarga en symbols.toml las rutinas de retorno fingido hasta su `jr` final
+    void extendFakeReturns(const std::filesystem::path& symbolsFile, const std::vector<uint8_t>& rom)
+    {
+        static const std::regex sizeAt("size = 0x[0-9a-fA-F]+");
+        std::string text = readFile(symbolsFile);
+        bool changed = false;
+        for (const TomlEntry& e : parseSymbols(symbolsFile))
+        {
+            uint32_t size = 0;
+            if (fakeReturnPatches(e, rom, size).empty() || size <= e.size) continue;
+            const size_t at = text.find(e.line);
+            if (at == std::string::npos) continue;
+            char longer[24];
+            std::snprintf(longer, sizeof(longer), "size = 0x%x", size);
+            text.replace(at, e.line.size(), std::regex_replace(e.line, sizeAt, longer));
+            changed = true;
+        }
+        if (changed) std::ofstream(symbolsFile, std::ios::trunc) << text;
+    }
+
     // Escribe symbols.toml/config.toml para compilar solo `target`. Los destinos de sus JAL (y el de su `j` final) se
     // declaran como stubs: asi las llamadas se resuelven por nombre, tambien entre secciones.
     void writeSubset(const TomlEntry& target, const std::vector<TomlEntry>& all, const SectionList& list,
@@ -349,7 +414,8 @@ namespace
             for (const std::string& name : stubs) config << "\"" << name << "\", ";
             config << "]\n";
         }
-        config << createDirtyPatches(target, rom);
+        uint32_t fakeSize = 0;
+        config << createDirtyPatches(target, rom) << fakeReturnPatches(target, rom, fakeSize);
     }
 
     // Llamadas (jal) y saltos de cola (j) a direcciones de otra seccion donde no hay ninguna funcion conocida: codigo
@@ -791,6 +857,7 @@ bool RecompilerEngine::recompileRom(
     const std::vector<std::string> lookups = addLookupTargets(analyzer, absOutDir / "symbols.toml");
     if (!lookups.empty())
         logs.push_back("Llamadas a codigo no recuperado, resueltas en ejecucion: " + std::to_string(lookups.size() / 2) + " direcciones");
+    extendFakeReturns(absOutDir / "symbols.toml", analyzer.getRecompRom());
 
     {
         const std::string romFile = forwardSlashes(recompRomPath(analyzer, absOutDir));
@@ -816,7 +883,11 @@ bool RecompilerEngine::recompileRom(
             for (const std::string& name : lookups) outFile << "\"" << name << "\", ";
             outFile << "]\n";
         }
-        for (const TomlEntry& e : parseSymbols(absOutDir / "symbols.toml")) outFile << createDirtyPatches(e, analyzer.getRecompRom());
+        for (const TomlEntry& e : parseSymbols(absOutDir / "symbols.toml"))
+        {
+            uint32_t fakeSize = 0;
+            outFile << createDirtyPatches(e, analyzer.getRecompRom()) << fakeReturnPatches(e, analyzer.getRecompRom(), fakeSize);
+        }
         outFile.close();
     }
 

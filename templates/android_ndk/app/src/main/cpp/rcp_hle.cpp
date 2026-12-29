@@ -39,6 +39,7 @@ struct DrawState {
     uint32_t fogColor;
     uint8_t fog;            // 0 = sin niebla, 1 = factor en el alfa del vertice, 2 = alfa del color de niebla,
                             // 3 = sin niebla: el alfa del color de niebla es el factor de la mezcla con la memoria
+                            // 4 = lo mismo con el alfa del vertice (solo al sumar, blend 3)
     uint8_t primLod;        // PRIM_LOD_FRAC de G_SETPRIMCOLOR
     uint8_t zMask;          // triangulos translucidos cuyo destino es la imagen Z: solo marcan la plantilla (stencil)
     uint32_t keyScale, keyCenter;  // G_SETKEYR/GB como 0xRRGGBB00 (0 si el combinador no los lee)
@@ -1105,6 +1106,16 @@ static bool combinerUses(uint32_t c0, uint32_t c1, int cycles, uint32_t src, uin
     return false;
 }
 
+// Mezclador "entrada x factor + memoria x 1" (G_RM_ADD): el color se suma a lo que hay. Devuelve de donde sale el factor
+// (0 = alfa del combinador, 1 = alfa del color de niebla, 2 = alfa del vertice) o -1 si la mezcla es otra
+static int addBlendFactor() {
+    if (!(g_otherL & 0x4000u) || cycleType() >= 2u) return -1;
+    const uint32_t k = cycleType() == 1u ? 0u : 2u;  // manda el ultimo ciclo
+    if (((g_otherL >> (28u + k)) & 3u) != 0u || ((g_otherL >> (20u + k)) & 3u) != 1u || ((g_otherL >> (16u + k)) & 3u) != 2u) return -1;
+    const uint32_t a = (g_otherL >> (24u + k)) & 3u;
+    return a == 3u ? -1 : (int)a;
+}
+
 // Estado de dibujo comun (sin profundidad, culling ni textura), con lo que no influye puesto a cero para
 // que las primitivas vecinas compartan lote
 static DrawState rdpState() {
@@ -1120,11 +1131,15 @@ static DrawState rdpState() {
     if (combinerUses(g_cc0, g_cc1, cycles, 3u, 10u)) st.prim = g_primColor;
     if (combinerUses(g_cc0, g_cc1, cycles, 5u, 12u)) st.env = g_envColor;
     st.blend = (g_otherL & 0x4000u) != 0;                                        // FORCE_BL (superficies translucidas)
+    const int add = addBlendFactor();
     if (st.blend) {
         // Mezcla "entrada x 0 + memoria x 1": el color no cambia (como mucho la profundidad). Shadows of the Empire
         // pasa asi un rectangulo por encima de cada linea de texto y salian barras blancas
         const uint32_t k = st.cycle == 1 ? 0u : 2u;  // manda el ultimo ciclo: bits 24/20/16 (2o) o 26/22/18 (1 ciclo)
         if (((g_otherL >> (24u + k)) & 3u) == 3u && ((g_otherL >> (20u + k)) & 3u) == 1u && ((g_otherL >> (16u + k)) & 3u) == 2u) st.blend = 2;
+        // World Driver Championship suma asi el reflejo del cielo sobre los coches, al 24 % (alfa de niebla); mezclado por
+        // el alfa de la textura los tapaba enteros
+        else if (add >= 0) st.blend = 3;
         // Con el color de entrada en las dos ramas (G_RM_OPA_SURF) sale ese color sea cual sea el alfa: es opaco. El cesped
         // de NFL Quarterback Club 2001 va asi con alfa 0 y no se veia. El alfa con ruido (fundidos) sigue mezclando
         else if (((g_otherL >> (28u + k)) & 3u) == 0u && ((g_otherL >> (20u + k)) & 3u) == 0u && (g_otherL & 3u) != 3u) st.blend = 0;
@@ -1135,6 +1150,8 @@ static DrawState rdpState() {
     // alfa 0 en los vertices y no se veia
     const bool threshold = (g_otherL & 3u) == 1u && !(g_otherL & 0x2000u) && (g_blendColor & 255u) != 0;
     st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || threshold);
+    // Sumando con un factor que no es el alfa del combinador, los texeles transparentes solo los quita la prueba de alfa
+    if (add > 0 && ((g_otherL & 0x1000u) != 0 || threshold)) st.alphaTest = 2;
     // Niebla del mezclador (primer ciclo): P = color de niebla, factor = alfa del vertice o de la propia niebla
     const uint32_t p = (g_otherL >> 30) & 3u, a = (g_otherL >> 26) & 3u;
     if (p == 3u && (a == 1u || a == 2u)) { st.fog = a == 2u ? 1 : 2; st.fogColor = g_fogColor; }
@@ -1144,7 +1161,13 @@ static DrawState rdpState() {
         const uint32_t k = st.cycle == 1 ? 0u : 2u;
         if (((g_otherL >> (28u + k)) & 3u) == 0u && ((g_otherL >> (24u + k)) & 3u) == 1u &&
             ((g_otherL >> (20u + k)) & 3u) == 1u && ((g_otherL >> (16u + k)) & 3u) == 0u) { st.fog = 3; st.fogColor = g_fogColor; }
+        // Con los colores cambiados de sitio (memoria x alfa de niebla + entrada x (1 - eso)) manda lo que falta hasta 1.
+        // World Driver Championship repasa asi el marco de la pantalla con alfa 255, que no cambia nada, y salia un cerco
+        // del color de lo ultimo dibujado
+        else if (((g_otherL >> (28u + k)) & 3u) == 1u && ((g_otherL >> (24u + k)) & 3u) == 1u &&
+            ((g_otherL >> (20u + k)) & 3u) == 0u && ((g_otherL >> (16u + k)) & 3u) == 0u) { st.fog = 3; st.fogColor = g_fogColor ^ 0xFFu; }
     }
+    if (st.blend == 3 && add > 0 && !st.fog) { st.fog = add == 1 ? 3 : 4; st.fogColor = g_fogColor; }
     const CombinerInputs first = combinerInputs(g_cc0, g_cc1, 0), second = combinerInputs(g_cc0, g_cc1, 1);
     if (first.c == 14u || first.ac == 6u || (cycles == 2 && (second.c == 14u || second.ac == 6u))) st.primLod = g_primLod;
     // Gauntlet Legends multiplica paredes y decorado por la escala de la clave de croma (entrada C 6): sin ella, negros
@@ -1244,7 +1267,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     // acerca) donde pasa: es la sombra por volumen de Pilotwings 64 (caras traseras en la Z y luego las delanteras en
     // pantalla, que solo quedan donde el volumen corta el suelo). Se emula con la plantilla; sin esto salia todo el volumen negro
     if (g_depthImg != 0 && g_colorImg == g_depthImg) {
-        if (!st.depthCmp || st.blend != 1) return;
+        if (!st.depthCmp || (st.blend != 1 && st.blend != 3)) return;
         st.zMask = 1; st.depthWrite = 0;
     }
     if (st.depthTest) g_stats.zbTris++;
@@ -1588,7 +1611,9 @@ static bool writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[
             const uint64_t at = g_colorImg + ((uint64_t)y * g_colorWidth + x) * 2u;
             if (at + 2u > 0x00800000u) return false;
             const uint32_t old = from5551(*reinterpret_cast<const uint16_t*>(ram + ((uint32_t)at ^ 2u)));
-            for (int ch = 0; ch < 3; ++ch) out[ch] = out[ch] * out[3] + ((old >> (8 * ch)) & 255u) / 255.f * (1.f - out[3]);
+            const int add = addBlendFactor();
+            const float a = add == 1 ? (g_fogColor & 255u) / 255.f : add == 2 ? shade[3] : out[3];
+            for (int ch = 0; ch < 3; ++ch) out[ch] = std::min(1.f, out[ch] * a + ((old >> (8 * ch)) & 255u) / 255.f * (add >= 0 ? 1.f : 1.f - a));
         }
         out[3] = 1.f;
     } else if ((g_otherL & 3u) == 1u && out[3] < 0.5f) return false;
@@ -2209,7 +2234,13 @@ static void rdpTriangle(FrameBuild& f, const uint32_t* w) {
         appendVerts(f, st, v, 3, g_scissor);
     };
     const bool sharpTop = std::fabs(hTop - mTop) < 0.75f, sharpBottom = std::fabs(hBottom - lBottom) < 0.75f;
-    if (middle > yh && middle < yl && sharpTop && sharpBottom) { triangle(hTop, yh, lMid, middle, hBottom, yl); return; }  // lo normal
+    // Lo normal. Cada borde se sigue hasta donde dicen sus coeficientes, no hasta un vertice comun: en los triangulos grandes
+    // las pendientes no llegan exactas, y la cuerda se separaba del borde del vecino (rendijas de un pixel a trazos en el
+    // cielo de World Driver Championship). Las esquinas que coinciden dan triangulos sin area, que `triangle` descarta
+    if (middle > yh && middle < yl && sharpTop && sharpBottom) {
+        triangle(hTop, yh, mMid, middle, lMid, middle); triangle(hTop, yh, lMid, middle, lBottom, yl); triangle(hTop, yh, lBottom, yl, hBottom, yl);
+        return;
+    }
     if (middle > yh) { triangle(hTop, yh, mTop, yh, mMid, middle); triangle(hTop, yh, mMid, middle, hMid, middle); }
     if (yl > middle) { triangle(hMid, middle, lMid, middle, lBottom, yl); triangle(hMid, middle, lBottom, yl, hBottom, yl); }
 }
@@ -2881,7 +2912,7 @@ void main(){
   vec4 col = t;
   if(uCycle!=2){ col = combine(uCc, uAc); if(uCycle==1){ comb = col; vec4 first = t; t = t1; t1 = first; col = combine(uCc2, uAc2); } }  // 2o ciclo: texeles cambiados
   if((uAlphaTest==1 && col.a<0.5) || (uAlphaTest==2 && col.a<0.125)) discard;
-  if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a); else if(uFog==3) col.a = uFogColor.a;
+  if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a); else if(uFog==3) col.a = uFogColor.a; else if(uFog==4) col.a = vC.a;
   fC = col;
 }
 )";
@@ -3053,7 +3084,7 @@ void main(){
         // sombras: siluetas que solo escriben Z sobre un cesped sin Z y encima un cuadrado oscuro en modo calcomania. Los
         // juegos que dibujan poco a poco sobre la misma superficie (g_keepSurface) tienen parte de su Z en entregas
         // anteriores, que aqui ya no esta: a ellos no se les exige
-        const bool onlyOnZ = !keepSurface && s.decal && s.depthCmp && !s.depthWrite && s.blend == 1;
+        const bool onlyOnZ = !keepSurface && s.decal && s.depthCmp && !s.depthWrite && (s.blend == 1 || s.blend == 3);
         const bool clear0 = zMasked && s.depthCmp;  // donde hay marca de sombra la prueba falla
         const int mode = s.zMask ? 1 : onlyOnZ ? 2 : s.depthWrite ? (clear0 ? 3 : 4) : (clear0 ? 5 : 0);
         if (mode != stencilMode) {
@@ -3087,7 +3118,7 @@ void main(){
         if (!prev || s.decal != prev->decal) { if (s.decal) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL); }
         if (!prev || s.cull != prev->cull) { if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE); }
         if (!prev || s.blend != prev->blend) {
-            if (s.blend) { glEnable(GL_BLEND); glBlendFunc(s.blend == 2 ? GL_ZERO : GL_SRC_ALPHA, s.blend == 2 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA); }
+            if (s.blend) { glEnable(GL_BLEND); glBlendFunc(s.blend == 2 ? GL_ZERO : GL_SRC_ALPHA, s.blend >= 2 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA); }
             else glDisable(GL_BLEND);
         }
         if (!prev || s.cc0 != prev->cc0 || s.cc1 != prev->cc1) {
