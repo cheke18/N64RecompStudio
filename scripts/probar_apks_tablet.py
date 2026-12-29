@@ -1,8 +1,8 @@
 """Prueba de arranque por lotes en un dispositivo: instalar el APK, abrirlo, mirar logcat y desinstalar.
 
-    python scripts/probar_apks_tablet.py --serie R52Y504ZK0N              # los APK anotados en lote_apk.jsonl
-    python scripts/probar_apks_tablet.py --serie R52Y504ZK0N --seguir     # a la vez que compilar_catalogo.py
-    python scripts/probar_apks_tablet.py --serie R52Y504ZK0N --informe    # solo regenerar compatibilidad_apk.md
+    python scripts/probar_apks_tablet.py --serie <serie>              # los APK anotados en lote_apk.jsonl
+    python scripts/probar_apks_tablet.py --serie <serie> --seguir     # a la vez que compilar_catalogo.py
+    python scripts/probar_apks_tablet.py --serie <serie> --informe    # solo regenerar compatibilidad_apk.md
 
 Solo toca el dispositivo indicado y los paquetes com.n64recomp.*. No desbloquea la pantalla ni toca nada fuera del
 juego: si la tablet se bloquea, se detiene. Es reanudable (build/Release/lote_tablet.jsonl). Los juegos que ya

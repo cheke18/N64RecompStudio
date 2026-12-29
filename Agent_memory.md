@@ -82,7 +82,7 @@
 - **DK64 audio, segunda ronda:** sigue cortandose (10-30 s). Con el relevo arreglado quedan despertares de hilos de 8-18 ms en el emulador. Se probaron cuatro variantes de retener o descartar el temporizador de ritmo del planificador del juego: ninguna lo arreglo y se retiraron. Falta medirlo en un arm64 real.
 - **DK64 escenas en negro (diagnostico):** no es geometria sin dibujar: los Kong se envian pero quedan bajo el suelo (borrando la profundidad despues del suelo se ven enteros). La proyeccion y el rango Z del viewport son los normales. `func_806195d0_c1` (parece la animacion de personajes, cientos de llamadas por segundo) queda sin recompilar porque el analizador la corta en `0x8061A8AC` y termina en `0x8061ACA0`; recompilada entera, los personajes dejan de verse del todo, asi que no se incluyo. Siguiente paso: comparar sus resultados con un emulador de referencia.
 
-- **Pruebas en hardware arm64 real (29-nov-2026):** tablet Samsung SM-X520, Android 16, serial `R52Y504ZK0N` (usar siempre `adb -s`; el Quest 2 sigue conectado y no se toca). El audio de DK64 no se corta: los cortes eran del emulador. GoldenEye llega a la mision Dam a 53-60 fps con audio continuo.
+- **Pruebas en hardware arm64 real (29-nov-2026):** tablet Samsung SM-X520, Android 16, serial `<serie-tablet>` (usar siempre `adb -s`; el Quest 2 sigue conectado y no se toca). El audio de DK64 no se corta: los cortes eran del emulador. GoldenEye llega a la mision Dam a 53-60 fps con audio continuo.
 - **Registros FPU impares (29-nov-2026):** con FR=0, N64Recomp usa la mitad alta del registro par en `lwc1/swc1/mtc1/mfc1` (`f_odd`) pero en la aritmetica `ctx->fN.fl` con N impar, otra casilla. `fixOddFloatRegisters` (AndroidExporter) lo reescribe a `f(N-1).fh / u32h` en el C copiado; no se toca third_party ni `recomp.h`. Arregla la animacion de personajes de DK64 (los Kong salian bajo el suelo).
 - **Funciones grandes cortadas por `j` (29-nov-2026):** si la recompilacion falla con `Unhandled branch`, `extendToBranchTarget` (RecompilerEngine) alarga la funcion hasta el primer `jr ra` que deja dentro todos sus saltos y reintenta (leer la ROM en binario: `readFile` quita los CR). Recupera `func_806195d0_c1` (animacion de DK64): 189 de 189. Auditadas las 81 ROMs que tenian funciones grandes fallidas: 81/81 compilan y enlazan, ninguna pierde funciones y 32 recuperan 82 funciones.
 - **Un framebuffer nuevo por retrazo (29-nov-2026):** el dibujo acaba al instante y DK64 lanzaba hasta 200 cuadros/s; con la animacion activa sus sonidos llenaban la cola de eventos (64), se perdia el evento periodico y el audio quedaba en bucle a los ~80 s (3 de 4 pasadas). `runRspTask` retiene el aviso DP hasta el siguiente VBlank cuando hay un segundo cambio de framebuffer en el mismo retrazo (varias tareas sobre el mismo no esperan). Despues: 3 de 3 pasadas de 130 s sin cortes, 60 fps. La consola va a ~30: queda por comprobar si algo se ve acelerado.
@@ -143,7 +143,7 @@
 ## Entorno Activo y Flujo Rapido de Compilacion / Prueba
 - **Emulador Android activo:** Hay un emulador Android conectado y listo via `E:\Programs\sdk\platform-tools\adb.exe` (IMPORTANTE: `adb` NO esta en el PATH global; invocar siempre `& "E:\Programs\sdk\platform-tools\adb.exe"` o anteponer `$env:PATH = "E:\Programs\sdk\platform-tools;" + $env:PATH`) (paquetes `com.n64recomp.nsme`, `com.n64recomp.nkte` y `com.n64recomp.nfxe`; AVD `Pixel_7-N64_tests`).
 - **Compilacion rapida sin GUI (~9s):** Tras editar `templates/android_ndk/app/src/main/cpp/main.cpp` o `rcp_hle.cpp` y copiarlo a `build/Release/android_projects/NSME/app/src/main/cpp/`, compilar directamente por CLI sin regenerar ni limpiar nada:
-  `cd E:\Programs\N64RecompStudio\build\Release\android_projects\NSME; & "C:\Users\cheke\.gradle\wrapper\dists\gradle-9.9.1-bin\dol8b552jwt4yhd7ihm3iahwb\gradle-9.9.1\bin\gradle.bat" assembleDebug --offline --build-cache --max-workers=4`
+  `cd E:\Programs\N64RecompStudio\build\Release\android_projects\NSME; & "%USERPROFILE%\.gradle\wrapper\dists\gradle-9.9.1-bin\dol8b552jwt4yhd7ihm3iahwb\gradle-9.9.1\bin\gradle.bat" assembleDebug --offline --build-cache --max-workers=4`
 - **Instalacion y verificacion en emulador activo:**
   - APK generado: `build\Release\android_projects\NSME\app\build\outputs\apk\debug\app-debug.apk`
   - Instalar y leer log: `adb install -r <apk> && adb logcat -c && adb shell monkey -p com.n64recomp.nsme -c android.intent.category.LAUNCHER 1 && adb logcat -s N64RecompPort`
@@ -162,7 +162,7 @@
 - **Render**: escena N64 a FBO -> capa `XR_KHR_composition_layer_cylinder` (pantalla curva, distancia/tamano/curvatura en el menu "Pantalla VR"); rayo laser del mando derecho como capa de proyeccion; menu con boton Menu izquierdo.
 - **Mandos**: Touch -> `osContGetReadData` (A/B/Y, gatillos=Z, grips=L/R, X=Start, stick izq=stick, stick der=C). Apuntado por orientacion con thumbrest/touch, mantener gatillo o desactivado (+ sensibilidad, por GameID).
 - **Exportador/Studio**: `ExportTarget {Android, Quest}`; CLI `--destino quest`; selector en Studio (bilingue, guardado en `studio_config.ini` como `destino=`). Quest: carpeta `<ID>_Quest`, paquete `<id>.quest`, APK `apk_out/<ID>_Quest.apk`.
-- **Estado**: SM64 Quest instalado en el Quest 2 (serial 1WMHHA61G92107) por adb: logcat (tag `N64RecompPort`, lineas "Quest:") muestra runtime Oculus 210.164.0, cadenas sRGB, sesion FOCUSED y mas de 600 cuadros entregados, sin errores GL. **Sin verificar a ojo**: color, orientacion, laser y apuntado (hace falta ponerse el visor).
+- **Estado**: SM64 Quest instalado en el Quest 2 (serial <serie-quest>) por adb: logcat (tag `N64RecompPort`, lineas "Quest:") muestra runtime Oculus 210.164.0, cadenas sRGB, sesion FOCUSED y mas de 600 cuadros entregados, sin errores GL. **Sin verificar a ojo**: color, orientacion, laser y apuntado (hace falta ponerse el visor).
 - **Quest, ajustes tras la primera prueba (1-dic)**: la pantalla se ancla delante de la cabeza (`recenterScreen`: al enfocar, al recentrar con el boton Quest -> evento REFERENCE_SPACE_CHANGE_PENDING, y al abrir el menu si esta a >20 grados de la mirada); al volver del menu del sistema (VISIBLE -> FOCUSED) se abre el menu del juego con el rayo; `XR_EXT_performance_settings` pide CPU/GPU sostenido alto. APKs de prueba: `build/Release/apk_out/{NSME,CZLE,NGEE}_Quest.apk` (no versionados).
 
 ---
@@ -182,7 +182,7 @@
 
 - `findAdbExe` (platform-tools del `sdk.dir` de `templates/android_ndk/local.properties`, ANDROID_HOME o PATH), `listAdbDevices` (`adb devices -l`; modelo legible sin guiones bajos, estado `device` / `unauthorized` / `offline`), `adbInstallApk` (`-s <serial> install -r`, cancelable) y `adbLaunchApp` (`shell monkey -p <paquete> -c android.intent.category.LAUNCHER 1`) viven en `AndroidExporter.cpp`; el paquete es `androidPackageName` (`com.n64recomp.<id>` + `.quest`).
 - UI (`main.cpp`, bajo el paso 5, solo destinos Android y Quest): desplegable de dispositivos con boton Refrescar (sondeo automatico cada 5 s con `g_adbTask`, sin bloquear), aviso en amarillo si el elegido esta `unauthorized`, botones Instalar APK / Instalar y Abrir (habilitados con APK del destino actual y dispositivo listo; progreso y resultado en el Resumen y el registro). Bilingue.
-- Verificado a la vista: el desplegable detecta el Quest 2 (`1WMHHA61G92107`) y los botones salen deshabilitados sin APK. La instalacion desde el boton no se ha ejecutado de punta a punta (las mismas ordenes `adb` si se usaron a mano muchas veces).
+- Verificado a la vista: el desplegable detecta el Quest 2 (`<serie-quest>`) y los botones salen deshabilitados sin APK. La instalacion desde el boton no se ha ejecutado de punta a punta (las mismas ordenes `adb` si se usaron a mano muchas veces).
 
 ---
 ## Windows como entorno de pruebas: bloque A-B (1-dic-2026)
@@ -704,10 +704,10 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 - NPNE pinta sus fondos con un tile de 1x1 y mascara 15 sin clamp: el tamano del tile no recorta nada. resolveTexture toma la extension de las coordenadas del rectangulo en ese caso. Llega al menu y responde.
 - Regresion NSME, NGEE, NFXE, NKTE, NPNE: bien (NKTE dio 27,9 FPS una vez; repetido 30,1 y 29,3 sin huecos). arm64 de rcp_hle.cpp sin errores.
 - El usuario pide instalar y guardar todo en E:. Temporales en build/tmp. Cache de Gradle en E:\Programs\gradle-home (GRADLE_USER_HOME de usuario); findCachedGradleBat lo respeta. APK de SM64 compilado sin conexion desde alli.
-- Pendiente: borrar la cache vieja C:\Users\cheke\.gradle (habia un demonio de Gradle de otro proyecto abierto). NFBE/NSZE siguen en "EXPANSION PAK DETECTED".
+- Pendiente: borrar la cache vieja %USERPROFILE%\.gradle (habia un demonio de Gradle de otro proyecto abierto). NFBE/NSZE siguen en "EXPANSION PAK DETECTED".
 
 ## 2026-12-13 (26) — cache vieja de Gradle borrada
-- C:\Users\cheke\.gradle eliminada (6,5 GB) con permiso del usuario; Gradle usa solo E:\Programs\gradle-home.
+- %USERPROFILE%\.gradle eliminada (6,5 GB) con permiso del usuario; Gradle usa solo E:\Programs\gradle-home.
 
 ## 2026-12-13 (27) — NFL Blitz 2001 y Special Edition atascados en "EXPANSION PAK DETECTED"
 - Sus "procesos" son hilos; el bucle principal solo da uno por terminado si OSThread.state (0x10) quedo en RUNNING (4), como al destruirse a si mismo en la consola. Se quedaba en RUNNABLE (2). Ahora runOsThreadEntry (al volver de la entrada) y n64_os_destroy_thread (sobre si mismo) escriben 4.
@@ -810,7 +810,7 @@ Tres huecos del renderizador (`rcp_hle.cpp`):
 
 ## (41) 15-dic-2026 - GoldenEye en Meta Quest 2: el APK del 14-dic fallaba, el compilado con la plantilla actual funciona
 - Estado encontrado: `com.n64recomp.ngee.quest` (compilado por el Studio el 14-dic a las 20:48, plantilla anterior a (38)-(40)): el runtime arranca y la sesion OpenXR llega a FOCUSED, pero el log tiene `LOOKUP sin funcion: 0x70F0AE00 (tid=3)` justo tras leer la EEPROM y `THREAD 5 CHECK` queda en `draws=4` sin avanzar. En la tablet, el APK de Android del 1-dic y el nuevo funcionan.
-- Prueba: APK Android actual de GoldenEye (`compilar_catalogo.py --solo "GoldenEye 007 (U)" --rehacer`, 86 s) instalado en la tablet R52Y504ZK0N: 60 FPS estables, sin LOOKUP. APK Quest actual (CLI `--destino quest` + `gradle assembleDebug`, PowerShell: `cmd /c` no encuentra gradlew desde bash) instalado en el Quest 1WMHHA61G92107: 59.5-60.1 FPS de juego, 71.8 de pantalla, `draws` creciendo, sin LOOKUP. El Quest queda con la version nueva instalada.
+- Prueba: APK Android actual de GoldenEye (`compilar_catalogo.py --solo "GoldenEye 007 (U)" --rehacer`, 86 s) instalado en la tablet <serie-tablet>: 60 FPS estables, sin LOOKUP. APK Quest actual (CLI `--destino quest` + `gradle assembleDebug`, PowerShell: `cmd /c` no encuentra gradlew desde bash) instalado en el Quest <serie-quest>: 59.5-60.1 FPS de juego, 71.8 de pantalla, `draws` creciendo, sin LOOKUP. El Quest queda con la version nueva instalada.
 - Como probar en el Quest sin llevarlo puesto: `adb -s <serie> shell am broadcast -a com.oculus.vrpowermanager.prox_close` + `input keyevent KEYCODE_WAKEUP` antes de `am start`; al terminar `am broadcast -a com.oculus.vrpowermanager.automation_disable` y `prox_open`. Si aparece un dialogo Guardian, bloquea los lanzamientos hasta que alguien con las gafas puestas lo cierre. Con el cabezal dormido la app pasa a segundo plano ("App en segundo plano") y la emulacion queda en pausa: es normal, no un fallo.
 - Causa del fallo del 14-dic: no confirmada; la unica diferencia entre ambas compilaciones es la plantilla del runtime (los arreglos de colas/hilos/pilas por TLB, `osSetIntMask`, el cambio de proceso con fibras). Si el usuario lo vuelve a ver con el APK nuevo, mirar el log (`adb logcat --pid`, etiqueta `N64RecompPort`).
 
@@ -1669,3 +1669,8 @@ Grupos por firma (pendientes):
 
 ## 2026-12-29 - Audio medido a solas tras (170)
 - 240 s cada uno, un solo juego abierto: NXFE 30,1 fps, NTAE 30,1, NS6E 30, NSME 30; silencio 0 y descartadas 0 en los cuatro. Los cortes vistos en lotes (Xena, Tarzan, arranque de NSME) eran del PC cargado.
+
+## 2026-12-29 - (172) Fuera del repositorio los datos del juego y los personales
+- `main.cpp` llevaba 996 bytes de la `.data` del motor de Super Mario 64; ahora `restoreSm64EngineData` los lee de la ROM del usuario (0x108624). Verificado: identicos byte a byte; NSME, NGEE, NFXE, NKTE a su velocidad y sin silencios; sintaxis arm64.
+- Quitados de `CLAUDE.md`, esta memoria y `scripts/probar_apks_tablet.py` los numeros de serie (se ven con `adb devices`) y las rutas con el nombre de usuario. Lo pidio el usuario; es la unica excepcion a no tocar entradas antiguas.
+- El historial de git sigue teniendo todo eso: no se reescribe sin su permiso.

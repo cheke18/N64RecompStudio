@@ -25,4 +25,4 @@
 - **Compilar estudio/CLI:** `cmake --build build --config Release`
 - **Pruebas Windows:** `python scripts/probar_windows.py` (`--ids <ID1,ID2>`, `--plantilla`, `--limite 1500`). Verifica siempre capturas, `fps_juego` y `draws` (la métrica "imagen" sola puede marcar ruido o pantalla negra).
 - **Depuración (solo en copia `_dbg`, nunca en plantillas):** `python scripts/muestrear_hilos.py --pila`, muestreo de `pc` en `mips_interp.cpp` (>100 M instr/s), o revisión de datos IPL3 (`osCicId`, DMEM, IMEM). Mantener `scheduleDpInterrupt` solo en listas dibujadas, nunca en `rsp_lle.cpp`.
-- **Dispositivos ADB (`E:\Programs\sdk\platform-tools\adb.exe`):** Tablet Samsung `R52Y504ZK0N` | Meta Quest 2 `1WMHHA61G92107` (no tocar salvo indicación explícita).
+- **Dispositivos ADB (`E:\Programs\sdk\platform-tools\adb.exe`):** Tablet Samsung y Meta Quest 2, números de serie con `adb devices` (el Quest no se toca salvo indicación explícita).
