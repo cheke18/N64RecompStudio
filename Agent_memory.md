@@ -1636,3 +1636,9 @@ Grupos por firma (pendientes):
 - **Causa:** repone el campo guardado en una imagen fuera de pantalla con una copia translucida de alfa fijo 255; `blendsWithMemory()` la tomaba por mezcla y se leia la RDRAM sin dibujar.
 - **Arreglo (`rcp_hle.cpp`):** en un ciclo, la mezcla translucida estandar con alfa constante 1 cuenta como copia y se repone.
 - Verificado: NWLE sale limpio a 120-180 s (la base mostraba la franja); NSME, NGEE, NFXE, NKTE, NMFE; sintaxis arm64. Sin probar mas de un hoyo. NSME tuvo cortes de audio al arrancar con el PC cargado: medir a solas.
+
+## 2026-12-29 - (169) Top Gear Rally: cielo invisible y media pantalla vacia contra un muro
+- **Causa:** (1) el cielo va con alfa 0 y comparacion por umbral con alfa de mezcla 0, que en la consola deja pasar todo y aqui se cortaba en 0,5; (2) con microcodigo `.NoN` el RSP no recorta contra el plano cercano.
+- **Arreglo (`rcp_hle.cpp`):** con umbral 0 no hay recorte por alfa; en `.NoN` se activa `GL_DEPTH_CLAMP` (solo Windows; tambien quita el recorte lejano en esos triangulos).
+- Verificado: NGRE igual que con N64_LLE=1; NSME, NGEE, NFXE, NKTE, CZLE; sintaxis arm64. Cambio general sin barrer en el catalogo.
+- Visto de paso: el cielo de la presa de GoldenEye sale negro (ya antes de este cambio).

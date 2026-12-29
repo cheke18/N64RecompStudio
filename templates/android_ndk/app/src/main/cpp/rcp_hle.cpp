@@ -44,6 +44,7 @@ struct DrawState {
     uint32_t keyScale, keyCenter;  // G_SETKEYR/GB como 0xRRGGBB00 (0 si el combinador no los lee)
     uint32_t convert;       // K4 y K5 de G_SETCONVERT, solo si el combinador los lee
     uint8_t screenTex;      // bit 0 = TEXEL0, bit 1 = TEXEL1 salen de lo que ya hay dibujado (ver ScreenLoad)
+    uint8_t noNear;         // microcodigo .NoN: lo que queda por delante del plano cercano tambien se pinta
     bool operator==(const DrawState&) const = default;
 };
 // Transformacion de G_VIEWPORT respecto a la pantalla completa, en espacio de recorte: x' = x*sx + w*tx
@@ -149,6 +150,8 @@ static bool g_lineUcode = false;
 // F3DAM (Hey You, Pikachu!): F3DEX2 cuya escala de textura es s1.15 (0x8000 = 1) y cuya escala T llega aparte, con
 // G_MOVEWORD(G_MW_FOG, 0x10)
 static bool g_fam = false;
+// Microcodigos "NoN" (No Near clipping): el RSP no recorta contra el plano cercano y el RDP satura la profundidad
+static bool g_noNear = false;
 static FrameStats g_stats{};
 static std::mutex g_parseMutex;  // el parser se invoca desde el hilo CPU y desde el bucle principal
 static std::mutex g_triMutex;
@@ -1128,7 +1131,10 @@ static DrawState rdpState() {
     }
     // CVG_X_ALPHA o comparacion de alfa. Con ALPHA_CVG_SEL y sin CVG_X_ALPHA el alfa que se compara es la cobertura, no el
     // del combinador: no recorta. Hot Wheels Turbo Racing pinta pista y coches opacos asi, con el alfa a 0 (es la niebla)
-    st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || ((g_otherL & 3u) == 1u && !(g_otherL & 0x2000u)));
+    // La comparacion con umbral usa el alfa del color de mezcla: con 0 pasa todo. El cielo de Top Gear Rally va asi con
+    // alfa 0 en los vertices y no se veia
+    const bool threshold = (g_otherL & 3u) == 1u && !(g_otherL & 0x2000u) && (g_blendColor & 255u) != 0;
+    st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || threshold);
     // Niebla del mezclador (primer ciclo): P = color de niebla, factor = alfa del vertice o de la propia niebla
     const uint32_t p = (g_otherL >> 30) & 3u, a = (g_otherL >> 26) & 3u;
     if (p == 3u && (a == 1u || a == 2u)) { st.fog = a == 2u ? 1 : 2; st.fogColor = g_fogColor; }
@@ -1224,6 +1230,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     const bool geoZ = (g_geomMode & GEO_ZBUFFER) != 0;
     DrawState st = rdpState();
     st.cull = cull;
+    st.noNear = g_noNear;
     // G_ZS_PRIM: la profundidad es la de G_SETPRIMDEPTH y no la de los vertices. Extreme-G XG2 borra asi la Z (un
     // rectangulo de dos triangulos al fondo, sin comparar); con la Z de sus vertices quedaba a media distancia y
     // tapaba la pista y la moto
@@ -2248,7 +2255,7 @@ extern "C" int rcp_hle_needs_rsp(const uint8_t* rdram) {
 // "RSP Gfx ucode F3DEX 1.23" (F3DEX 1.x) o "RSP Gfx ucode F3DEX fifo 2.08" (F3DEX2). El S2DEX2 de Zelda pone otra cosa en
 // lugar de "ucode" ("RSP Gfx[Safe] S2DEX"), asi que la marca es solo "RSP Gfx": la primera es la del microcodigo cargado
 static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
-    g_s2dex = g_lineUcode = g_cbfd = g_flx = g_fam = false;
+    g_s2dex = g_lineUcode = g_cbfd = g_flx = g_fam = g_noNear = false;
     if (data == 0) return UCODE_FAST3D;
     size = std::min(size ? size : 0x800u, 0x1000u);
     if (data + size > 0x00800000u) return UCODE_FAST3D;
@@ -2268,6 +2275,7 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     g_cbfd = s_conker && name.find("F3DEX") != std::string::npos;
     g_flx = name.find("F3DFLX") != std::string::npos;
     g_fam = name.find("F3DAM") != std::string::npos;
+    g_noNear = name.find(".NoN") != std::string::npos;
     g_lineUcode = name.find("L3DEX") != std::string::npos;  // en el de lineas, 0xB5 dibuja lineas y no cuadrilateros
     const bool v2 = name.find("fifo 2") != std::string::npos || name.find("xbus 2") != std::string::npos ||
                     name.find("F3DEX2") != std::string::npos || name.find("F3DZEX") != std::string::npos;
@@ -3055,12 +3063,14 @@ void main(){
         }
         if (s.zMask) zMasked = true;
         if (!prev || s.depthTest != prev->depthTest) { if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
-        if (!prev || s.depthCmp != prev->depthCmp) {
-            glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
+        if (!prev || s.depthCmp != prev->depthCmp) glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
 #ifdef N64_WINDOWS
-            if (s.depthCmp) glDisable(0x864Fu); else glEnable(0x864Fu);  // GL_DEPTH_CLAMP: evita recortar el cielo lejano sin Z-cmp
-#endif
+        // GL_DEPTH_CLAMP: evita recortar el cielo lejano sin Z-cmp, y lo cercano con los microcodigos .NoN (Top Gear
+        // Rally contra un muro: media pantalla se quedaba sin pintar)
+        if (!prev || s.depthCmp != prev->depthCmp || s.noNear != prev->noNear) {
+            if (s.depthCmp && !s.noNear) glDisable(0x864Fu); else glEnable(0x864Fu);
         }
+#endif
         if (!prev || s.depthWrite != prev->depthWrite) glDepthMask(s.depthWrite ? GL_TRUE : GL_FALSE);
         if (!prev || s.decal != prev->decal) { if (s.decal) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL); }
         if (!prev || s.cull != prev->cull) { if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE); }
