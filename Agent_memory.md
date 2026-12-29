@@ -1647,3 +1647,7 @@ Grupos por firma (pendientes):
 - **Causa:** `AI_LEN` sumaba el bufer recien entregado; la consola solo cuenta el que suena. El juego (pide mas solo si quedan menos de 272 muestras, y entrega antes de preguntar) se creia servido y fabricaba siempre su minimo: 1056 de 1067.
 - **Arreglo:** `main.cpp` (`aiRemaining` descuenta el ultimo entregado) y `audio_hle.cpp` (tras un corte arranca con el colchon y un bufer mas, o a los 100 ms; sin esto se quedaba atascado otra vez).
 - Verificado: NS6E a 30 fps, silencio 2445 -> 0 por tramo y se recupera tras vaciar el audio a proposito; 10 juegos mas sin silencios a plena velocidad (incluidos Mike Piazza, RE2 y Zelda); sintaxis arm64. El sonido llega ~33 ms mas tarde, como en consola. Cambio general: falta medir a solas y el barrido.
+
+## 2026-12-29 - WCW vs. nWo (NWNE) y guiones de mando
+- NWNE no tiene fallo: el aviso del Controller Pak se mueve con la cruceta (no con el stick), la nota de 3 paginas se crea en `controller_pak.bin` y se llega al combate.
+- **Ojo al probar:** `N64_GUION` necesita ruta absoluta (`cygpath -wa`). Con ruta relativa el exe (corre en `out/`) no abre el guion y cae sin avisar en la autopulsacion, que no usa la cruceta. La prueba de la pausa de Conker (164) se hizo asi y no vale: repetir.
