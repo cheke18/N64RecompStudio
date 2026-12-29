@@ -446,6 +446,7 @@ constexpr uint32_t kRingFrames = 1u << 14;     // ~0,5 s a 32 kHz
 constexpr uint32_t kCushionFrames = 768;      // colchon que no se le cuenta al juego (~32 ms)
 uint32_t g_ring[kRingFrames];                  // trama = izquierdo (bajo) | derecho (alto)
 std::atomic<uint32_t> g_head{ 0 }, g_tail{ 0 };
+std::atomic<uint32_t> g_lastPush{ 0 };    // tramas del ultimo bufer entregado
 std::atomic<uint32_t> g_rate{ 32000 }, g_deviceRate{ 0 }, g_peak{ 0 };
 std::atomic<uint64_t> g_clipped{ 0 };
 std::atomic<uint64_t> g_framesIn{ 0 }, g_framesOut{ 0 }, g_silent{ 0 }, g_dropped{ 0 };
@@ -461,13 +462,21 @@ uint64_t g_retryAt = 0;
 aaudio_data_callback_result_t dataCallback(AAudioStream*, void*, void* audio, int32_t frames) {
     static double s_phase = 0.0;   // solo este hilo
     static bool s_started = false;
+    static int32_t s_waited = 0;
     auto* out = static_cast<uint32_t*>(audio);
     const uint32_t device = g_deviceRate.load(std::memory_order_relaxed);
     const double step = device ? (double)g_rate.load(std::memory_order_relaxed) / device : 1.0;
     uint32_t tail = g_tail.load(std::memory_order_relaxed);
     const uint32_t head = g_head.load(std::memory_order_acquire);
     if (g_dropQueued.exchange(false, std::memory_order_relaxed)) { tail = head; s_started = false; }  // solo este hilo mueve tail
-    if (!s_started && head - tail >= kCushionFrames) s_started = true;
+    // Arrancar (o volver tras un corte) con el colchon y un bufer mas: la consola siempre tiene uno sonando y otro
+    // esperando, y AI_LEN solo cuenta el primero. Arrancando con uno solo, Star Soldier se quedaba generando su minimo y
+    // cortando en cada cuadro. Si el segundo no llega en 100 ms (el juego espera a que suene el primero), se arranca igual
+    if (!s_started && head - tail >= kCushionFrames) {
+        s_waited += frames;
+        if (head - tail >= kCushionFrames + g_lastPush.load(std::memory_order_relaxed) || s_waited > (int32_t)(device / 10u)) s_started = true;
+    }
+    if (s_started) s_waited = 0;
     int32_t i = 0;
     for (; i < frames && s_started && head != tail; ++i) {
         const uint32_t a = g_ring[tail & (kRingFrames - 1)];
@@ -767,6 +776,7 @@ void audio_out_push(const uint8_t* rdram, uint32_t paddr, uint32_t bytes) {
         clipped += (l >= 32767 || l <= -32768) + (rr >= 32767 || rr <= -32768);
     }
     g_head.store(head, std::memory_order_release);
+    g_lastPush.store(written, std::memory_order_relaxed);
     g_peak.store(peak, std::memory_order_relaxed);
     g_framesIn += written;
     g_clipped += clipped;

@@ -2003,13 +2003,21 @@ extern "C" void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx) {  
     ctx->r2 = (int32_t)(videoClock() / divider);
 }
 
-// AI_LEN en la consola es lo que queda del bufer que suena: nunca mas que uno. Aqui se mide toda la cola del altavoz, y
-// un juego que la resta al tamano de su cuadro podia quedar en negativo y mudo para siempre (Mike Piazza). Se informa
-// como mucho el bufer mas grande que el juego haya entregado
-static std::atomic<uint32_t> g_aiLargest{ 0 };
-static void noteAiBuffer(uint32_t len) { if (len > g_aiLargest.load(std::memory_order_relaxed)) g_aiLargest.store(len, std::memory_order_relaxed); }
+// AI_LEN en la consola es lo que queda del bufer que suena, sin contar el que espera. Aqui se mide toda la cola del
+// altavoz: se descuenta el ultimo entregado si aun hay algo por delante. Contandolo, Star Soldier (entrega y despues
+// pregunta) se creia siempre servido, generaba su minimo (1056 muestras cada dos retrazos, menos que las 1067 que
+// suenan) y el audio tenia huecos constantes. Nunca mas que el bufer mas grande entregado: un juego que resta esto al
+// tamano de su cuadro podia quedar en negativo y mudo para siempre (Mike Piazza)
+static std::atomic<uint32_t> g_aiLargest{ 0 }, g_aiLast{ 0 };
+static void noteAiBuffer(uint32_t len) {
+    if (!len) return;
+    g_aiLast.store(len, std::memory_order_relaxed);
+    if (len > g_aiLargest.load(std::memory_order_relaxed)) g_aiLargest.store(len, std::memory_order_relaxed);
+}
 static uint32_t aiRemaining() {
-    const uint32_t pending = audio_out_pending_bytes(), largest = g_aiLargest.load(std::memory_order_relaxed);
+    uint32_t pending = audio_out_pending_bytes();
+    const uint32_t largest = g_aiLargest.load(std::memory_order_relaxed), last = g_aiLast.load(std::memory_order_relaxed);
+    if (pending > last) pending -= last;
     return largest && pending > largest ? largest : pending;
 }
 

@@ -1642,3 +1642,8 @@ Grupos por firma (pendientes):
 - **Arreglo (`rcp_hle.cpp`):** con umbral 0 no hay recorte por alfa; en `.NoN` se activa `GL_DEPTH_CLAMP` (solo Windows; tambien quita el recorte lejano en esos triangulos).
 - Verificado: NGRE igual que con N64_LLE=1; NSME, NGEE, NFXE, NKTE, CZLE; sintaxis arm64. Cambio general sin barrer en el catalogo.
 - Visto de paso: el cielo de la presa de GoldenEye sale negro (ya antes de este cambio).
+
+## 2026-12-29 - (170) Star Soldier: audio con huecos constantes (~1 %)
+- **Causa:** `AI_LEN` sumaba el bufer recien entregado; la consola solo cuenta el que suena. El juego (pide mas solo si quedan menos de 272 muestras, y entrega antes de preguntar) se creia servido y fabricaba siempre su minimo: 1056 de 1067.
+- **Arreglo:** `main.cpp` (`aiRemaining` descuenta el ultimo entregado) y `audio_hle.cpp` (tras un corte arranca con el colchon y un bufer mas, o a los 100 ms; sin esto se quedaba atascado otra vez).
+- Verificado: NS6E a 30 fps, silencio 2445 -> 0 por tramo y se recupera tras vaciar el audio a proposito; 10 juegos mas sin silencios a plena velocidad (incluidos Mike Piazza, RE2 y Zelda); sintaxis arm64. El sonido llega ~33 ms mas tarde, como en consola. Cambio general: falta medir a solas y el barrido.
