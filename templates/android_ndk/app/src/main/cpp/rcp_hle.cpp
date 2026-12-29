@@ -555,7 +555,9 @@ static void modifyVertex(uint32_t where, uint32_t index, uint32_t value) {
     }
 }
 
+static uint32_t g_scissorW0 = 0, g_scissorW1 = 0;  // el ultimo G_SETSCISSOR, para rehacerlo si cambia la resolucion
 static void setScissor(uint32_t w0, uint32_t w1) {
+    g_scissorW0 = w0; g_scissorW1 = w1;
     auto fraction = [](uint32_t quarterPixels, float size) {
         return (uint16_t)std::lround(std::max(0.f, std::min(1.f, quarterPixels / 4.f / size)) * 65535.f);
     };
@@ -565,12 +567,16 @@ static void setScissor(uint32_t w0, uint32_t w1) {
 }
 
 // Resoluciones propias (Resident Evil 2: 512 o 436 de ancho; Knockout Kings 2000: 480x360, con el recorte acabado en el
-// ultimo pixel): la linea entera del recorte da la pantalla
+// ultimo pixel): la linea entera del recorte da la pantalla. Por debajo de 400 de ancho (Top Gear Hyper-Bike: menus de
+// 576x416 y carrera de 288x208, que seguia midiendose como los menus y salia en un cuarto) solo si es el ancho del VI y el
+// alto del recorte coincide con las lineas que saca
 static bool customScreen(uint32_t right, uint32_t bottom, bool indexed) {
     const uint32_t last = right + 1u == g_colorWidth ? 1u : 0u;
     if (!indexed && g_colorWidth == 640u && g_screenWidth.load() == 640u && right + last == 640u && wideHeight(bottom + last) == bottom + last
         && bottom + last > 300u && bottom + last < 480u) { g_screenW = 640.f; g_screenH = (float)(bottom + last); return true; }
-    if (indexed || g_colorWidth == 320u || g_colorWidth == 640u || g_colorWidth < 400u || right + last != g_colorWidth || bottom < 200u) return false;
+    if (indexed || g_colorWidth == 320u || g_colorWidth == 640u || right + last != g_colorWidth || bottom < 200u) return false;
+    const uint32_t rows = g_viRows.load();
+    if (g_colorWidth < 400u && (g_colorWidth != g_screenWidth.load() || rows + 8u < bottom + last || rows > bottom + last + 8u)) return false;
     g_screenW = (float)g_colorWidth; g_screenH = (float)(bottom + last);
     return true;
 }
@@ -2626,7 +2632,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             }
             // Rugrats: Scavenger Hunt (512x240) pone el recorte una sola vez, antes de la primera imagen, y el RDP lo
             // conserva. Sin mirarlo aqui la pantalla se quedaba en 320x240 y todo salia cortado por la derecha
-            else if (g_colorImg != g_depthImg && width == g_screenWidth.load()) customScreen(g_fullRight, g_fullBottom, g_color8);
+            else if (g_colorImg != g_depthImg && width == g_screenWidth.load() && customScreen(g_fullRight, g_fullBottom, g_color8))
+                setScissor(g_scissorW0, g_scissorW1);
         }
         else if (op == 0xFEu) g_lastDepthImg = g_depthImg = resolveAddr(w1);  // G_SETZIMG
         else if (op == 0xF6u) {

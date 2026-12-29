@@ -1626,3 +1626,8 @@ Grupos por firma (pendientes):
 - **Arreglo:** `AndroidExporter.cpp` (`devicePage`: solo las paginas con registros o memoria) y `rcp_hle.cpp` (`wideHeight`: el alto del recorte cuando coincide con las lineas que saca el VI).
 - Verificado: NRTE 240 s a pantalla completa, los avisos se cierran; NSME 30, NGEE 60, NFXE 30, NKTE igual; N3PE, NLRE, NRSE bien; sintaxis arm64.
 - El exportador cambia otros 23 juegos que tenian rutinas vacias por el mismo error (lista en `build/tmp/trabajo/ag_rat/afectados.json`); falta jugar 20.
+
+## 2026-12-29 - (167) Top Gear Hyper-Bike: la carrera salia en un cuarto de la pantalla
+- **Causa:** menus de 576x416 y carrera de 288x208; `customScreen` descartaba anchos menores de 400, asi que la carrera se seguia midiendo como los menus. No era reciente.
+- **Arreglo (`rcp_hle.cpp`):** un ancho estrecho se acepta si es el del VI y el alto del recorte coincide (+-8) con sus lineas; el recorte se rehace al cambiar de resolucion en `G_SETCIMG`.
+- Verificado: NGBE carrera a pantalla completa a 30 fps y menus bien; NSME, NGEE, NFXE, NKTE, NMRE, NRGE, NRTE, NLRE; sintaxis arm64. Sin probar la vuelta de la carrera a los menus.
