@@ -1661,3 +1661,8 @@ Grupos por firma (pendientes):
 ## 2026-12-29 - Juegos que cambian con el exportador (166)
 - Jugados 240 s: NRCE (ya no se cierra), NB4E, NXOE, NT4E, NTAE, NHGE, NYWE, NCKE, NSOE, NPXE, NWQE, NFQE, NRKE bien a la vista. NHWE se queda en el aviso del Controller Pak (la autopulsacion no usa la cruceta).
 - NHTE salio en negro una vez tras el titulo y luego aguanto 240 s bien: vigilar. NIJE se atasco en la cinematica del primer nivel en 2 de 3 pasadas; el C generado es identico con los dos exportadores, asi que no es de (166): en estudio.
+
+## 2026-12-29 - Fin de la tanda e Indiana Jones (NIJE) sin arreglo
+- NCSE, NRUE, NNAE y NO7E llegan a la partida y se ven bien.
+- NIJE se atasca si A llega unos 0,3 s despues de aparecer el nivel, antes de que la cinematica quite el mando: Indy actua y la cinematica no termina. Sin pulsar ahi acaba bien. Se toma por logica del juego (inferencia: no probado en consola ni emulador); sin cambios. Guion que lo provoca: `build/tmp/trabajo/ag_nij/g84.txt` (no siempre: ventana de pocos fotogramas).
+- Con esto todo el catalogo se ha jugado al menos una vez.
