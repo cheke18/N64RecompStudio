@@ -1631,3 +1631,8 @@ Grupos por firma (pendientes):
 - **Causa:** menus de 576x416 y carrera de 288x208; `customScreen` descartaba anchos menores de 400, asi que la carrera se seguia midiendo como los menus. No era reciente.
 - **Arreglo (`rcp_hle.cpp`):** un ancho estrecho se acepta si es el del VI y el alto del recorte coincide (+-8) con sus lineas; el recorte se rehace al cambiar de resolucion en `G_SETCIMG`.
 - Verificado: NGBE carrera a pantalla completa a 30 fps y menus bien; NSME, NGEE, NFXE, NKTE, NMRE, NRGE, NRTE, NLRE; sintaxis arm64. Sin probar la vuelta de la carrera a los menus.
+
+## 2026-12-29 - (168) Waialae Country Club: franja de ruido y campo negro al golpear
+- **Causa:** repone el campo guardado en una imagen fuera de pantalla con una copia translucida de alfa fijo 255; `blendsWithMemory()` la tomaba por mezcla y se leia la RDRAM sin dibujar.
+- **Arreglo (`rcp_hle.cpp`):** en un ciclo, la mezcla translucida estandar con alfa constante 1 cuenta como copia y se repone.
+- Verificado: NWLE sale limpio a 120-180 s (la base mostraba la franja); NSME, NGEE, NFXE, NKTE, NMFE; sintaxis arm64. Sin probar mas de un hoyo. NSME tuvo cortes de audio al arrancar con el PC cargado: medir a solas.

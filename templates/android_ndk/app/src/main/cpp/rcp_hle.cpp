@@ -1441,10 +1441,16 @@ static bool replayRenderedImage(FrameBuild& f, RenderedImage& kept, float x0, fl
     return true;
 }
 
-// Con mezcla contra la memoria (P o M del mezclador = CLR_MEM) no es una copia: ahi la imagen no sustituye a la pantalla
+// Con mezcla contra la memoria (P o M del mezclador = CLR_MEM) no es una copia: ahi la imagen no sustituye a la pantalla.
+// Salvo que sea la translucida de siempre (entrada x A_IN + memoria x (1 - A_IN)) en un ciclo con un alfa fijo de 1: Waialae
+// repone asi el campo guardado en la pantalla de golpeo (alfa de la primitiva a 255) y salia negro, con ruido arriba
 static bool blendsWithMemory() {
     const uint32_t mux = g_otherL >> (cycleType() == 1u ? 0u : 2u);
-    return (g_otherL & 0x4000u) && cycleType() < 2u && (((mux >> 28) & 3u) == 1u || ((mux >> 20) & 3u) == 1u);
+    if (!(g_otherL & 0x4000u) || cycleType() >= 2u || (((mux >> 28) & 3u) != 1u && ((mux >> 20) & 3u) != 1u)) return false;
+    // Alfa del combinador (A - B) x C + D: es D si C vale cero (7)
+    const uint32_t c = (g_cc1 >> 18) & 7u, d = g_cc1 & 7u;
+    const bool opaque = c == 7u && (d == 6u || (d == 3u && (g_primColor & 0xFFu) == 0xFFu) || (d == 5u && (g_envColor & 0xFFu) == 0xFFu));
+    return !(opaque && cycleType() == 0u && (g_otherL & 0x2000u) == 0u && (g_otherL >> 16) == 0x0050u);
 }
 
 static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, float x1, float y1, float s0, float t0) {
