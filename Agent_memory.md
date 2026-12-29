@@ -1614,3 +1614,8 @@ Grupos por firma (pendientes):
 - **Causa:** imagen de 512x240 y un solo `G_SETSCISSOR`, anterior al primer `G_SETCIMG`; la resolucion propia solo se miraba al llegar el recorte, y se quedaba en 320x240.
 - **Arreglo (`rcp_hle.cpp`):** se recuerda el ultimo recorte desde (0,0) y `customScreen` se aplica tambien en `G_SETCIMG`.
 - Verificado: NRGE menus y escenas 3D enteros, 20 fps; NSME, NGEE, NFXE, NKTE, NMRE, NLRE, NKKE, NREE (solo menus); sintaxis arm64. La rayita verde de arriba esta en la ROM (la tapaba el overscan). Star Fox se cerro una vez a los 30 s sin error y no se repitio.
+
+## 2026-12-28 - Tandas 11 y 12 y mediciones a solas
+- Jugados 240 s: NMGE..NBZE, NSZE..NPUE, NPXE..NSCE. Arreglados de ahi: NMRE (162), NHNE (163), NRGE (165). El titulo al reves de Nuclear Strike era (163).
+- A solas, sin silencios y a su velocidad: NM6E 30, NDUE 60, NFWE 30, N9ME 44, NKGE 60, NM8E 30, NB2E 20, NRPE 60, N22E 30 (los silencios anteriores eran carga del PC).
+- En estudio: NRTE (imagen quieta y tercio inferior negro) y NS6E (huecos de audio constantes, ~1 %).
