@@ -1651,3 +1651,4 @@ Grupos por firma (pendientes):
 ## 2026-12-29 - WCW vs. nWo (NWNE) y guiones de mando
 - NWNE no tiene fallo: el aviso del Controller Pak se mueve con la cruceta (no con el stick), la nota de 3 paginas se crea en `controller_pak.bin` y se llega al combate.
 - **Ojo al probar:** `N64_GUION` necesita ruta absoluta (`cygpath -wa`). Con ruta relativa el exe (corre en `out/`) no abre el guion y cae sin avisar en la autopulsacion, que no usa la cruceta. La prueba de la pausa de Conker (164) se hizo asi y no vale: repetir.
+- Conker, pausa repetida con el guion bien cargado (ruta absoluta): se abre a los 443 y 523 s con la escena de fondo. Queda cerrado lo pendiente de (164).
