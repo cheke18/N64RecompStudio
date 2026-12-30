@@ -2181,6 +2181,10 @@ extern "C" void n64_mmio_write32(uint32_t paddr, uint32_t val) {
         setAudioRate(videoClock() / ((val & 0x3FFFu) + 1u)); return;
     }
     if (paddr == 0x04400008u) g_viRawWidth = val;
+    // Los modos entrelazados de alta resolucion ponen el doble del ancho (1280: lineas de 640, una si y otra no en cada
+    // campo). Sin partirlo se quedaba el ancho del modo anterior: en Vigilante 8 2nd Offense, 320, y la pantalla de carga
+    // salia cortada por la mitad y los coches de los menus no se dibujaban
+    if (paddr == 0x04400008u && val > 640u && val <= 1280u) val /= 2u;
     if (paddr == 0x04400008u && val > 0 && val <= 640) { g_viWidth = val; rcp_hle_set_vi_width(val); updateViHeight(); return; }
     if (paddr == 0x04400000u) { g_viStatus = val; return; }
     if (paddr == 0x04400024u) { g_viHStart = val; updateViColumns(); return; }

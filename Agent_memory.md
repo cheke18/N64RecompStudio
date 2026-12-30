@@ -1722,3 +1722,11 @@ Grupos por firma (pendientes):
 - Volcados de A Bug s Life y Majora detectan dentro de la lista de dispositivos de dinput (`joyGetPosEx`); Mario Tennis en `trimTextureCache` y World Driver en el thread pool. Los volcados de Windows no guardan la memoria dinamica. NFXE es otro fallo (0xC0000005).
 - El sondeo de mandos queda descartado (miles de reconstrucciones forzadas sin corrupcion). No se reprodujo en 16 pasadas (cdb, paginas guarda y normal) en Mario Tennis y A Bug s Life.
 - Nuevo `scripts/capturar_monton.ps1`: ejecuta un port bajo cdb y, si se rompe, guarda volcado completo (no subir: lleva memoria del juego). Usarlo en las pruebas hasta cazarlo.
+
+## 2026-12-30 - (180) Vigilante 8 2nd Offense: cuadros negros, personaje a rayas, menus vacios y carga cortada
+- **Explosiones negras:** mezcla "memoria x alfa + entrada" dibujada como transparencia normal (`memoryFirstBlend`, blend 4/5).
+- **Rayas en Select Player:** la mascara de alfa pisaba la textura YUV en TMEM; el YUV se guarda aparte (`g_yuv`).
+- **Coches vacios y carga cortada:** `VI_WIDTH` 1280 (entrelazado) sin atender (`main.cpp`), recorte no rehecho al cambiar de resolucion y lienzos de menos de media pantalla dibujados ahora en RDRAM (`scratchImage`).
+- Pasada final de 2 min: 60 fps, sin silencios ni cierres; el Controller Pak se escribe y se carga. Sintaxis arm64. Sin regresion (orden del usuario).
+- Codigo compartido: esa mezcla, texturas YUV, imagenes fuera de pantalla pequenas, VI de 641 a 1280. Revisar en su grupo.
+- **Sin verificar:** guardar desde el menu; en explosiones pegadas a la camara quedan bordes rectos tenues (no comparado con consola).

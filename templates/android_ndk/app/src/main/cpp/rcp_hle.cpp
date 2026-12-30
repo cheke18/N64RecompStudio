@@ -105,6 +105,13 @@ static uint32_t g_tmemReadMask = 4095u;  // lo que se lee al decodificar la text
 static uint8_t g_tmemRaw[512];  // palabra cargada con LoadBlock dxt=0: sus filas impares siguen intercambiadas
 static uint16_t g_tmemDxt[512];  // palabra cargada con LoadBlock: su dxt (0 = no) y si le toco linea impar al cargar
 static uint8_t g_tmemOdd[512];
+// En YUV la consola deja U y V en la mitad baja de TMEM y la Y en la alta: la carga ocupa la mitad de palabras bajas que
+// aqui, donde va seguida. Se guarda aparte para que lo que se carga detras en la mitad libre no la pise (Vigilante 8 2nd
+// Offense pone ahi la mascara de alfa de sus personajes, que salian a rayas). Por palabra: 0 = no es YUV, 1 = YUV, 2 = YUV
+// cargado con dxt=0
+static uint8_t g_yuv[sizeof(g_tmem)];
+static uint8_t g_yuvAt[512];
+static const uint8_t* g_tmemRead = g_tmem;  // de donde decodifica la textura en curso
 static uint16_t g_tlut[256];
 static TileDesc g_tiles[8];
 static uint32_t g_timgAddr = 0, g_timgWidth = 1;
@@ -753,9 +760,15 @@ static uint8_t screenBits(const ScreenLoad* load, int unit) {
     return kBits[load->source][unit];
 }
 
-static void tmemCopy(const uint8_t* r, uint32_t src, uint32_t dst, uint32_t bytes) {
+static void tmemCopy(const uint8_t* r, uint32_t src, uint32_t dst, uint32_t bytes, uint8_t yuv = 0) {
     const uint32_t limit = g_tmemBigAt != ~0u ? (uint32_t)sizeof(g_tmem) : 4096u;
-    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= limit); ++i) { g_tmem[dst + i] = rdByte(r, src + i); if (dst + i < 4096u) { g_tmemRaw[(dst + i) >> 3] = 0; g_tmemDxt[(dst + i) >> 3] = 0; } }
+    uint8_t* to = yuv ? g_yuv : g_tmem;
+    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= limit); ++i) {
+        to[dst + i] = rdByte(r, src + i);
+        if (dst + i >= 4096u) continue;
+        g_yuvAt[(dst + i) >> 3] = yuv;
+        if (!yuv) { g_tmemRaw[(dst + i) >> 3] = 0; g_tmemDxt[(dst + i) >> 3] = 0; }
+    }
 }
 
 static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
@@ -765,8 +778,10 @@ static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
     const uint32_t dst = t.tmem * 8u, bytes = ((lrs + 1u) << g_timgSiz) >> 1;
     g_tmemBigAt = ~0u;
     g_loadFrom = src;
-    tmemCopy(r, src, dst, bytes);
+    const uint8_t yuv = t.fmt == 1u && g_timgSiz == 2u ? ((w1 & 0xFFFu) == 0u ? 2 : 1) : 0;
+    tmemCopy(r, src, dst, bytes, yuv);
     noteTmemLoad(t.tmem, (bytes + 7u) / 8u, false);
+    if (yuv) { g_texDirty = true; return; }
     // El muestreador lee las filas impares con las mitades de 32 bits cambiadas. Con dxt la carga ya las cambia y se
     // anulan; con dxt=0 el juego las trae cambiadas del cartucho (logos de Ridge Racer 64, con una linea si y otra no movida)
     if ((w1 & 0xFFFu) == 0u)
@@ -791,7 +806,8 @@ static void loadTile(const uint8_t* r, uint32_t w0, uint32_t w1) {
     g_tmemBigAt = (end > 4096u && end <= sizeof(g_tmem) && stride >= rowBytes / 2u) ? t.tmem : ~0u;
     const uint32_t room = g_tmemBigAt != ~0u ? (uint32_t)sizeof(g_tmem) : 4096u;
     for (uint32_t y = ult; !(y > lrt) && !((y - ult) * stride >= room); ++y)
-        tmemCopy(r, g_timgAddr + (((y * g_timgWidth + uls) << g_timgSiz) >> 1), t.tmem * 8u + (y - ult) * stride, rowBytes);
+        tmemCopy(r, g_timgAddr + (((y * g_timgWidth + uls) << g_timgSiz) >> 1), t.tmem * 8u + (y - ult) * stride, rowBytes,
+                 t.fmt == 1u && g_timgSiz == 2u ? 1 : 0);
     noteTmemLoad(t.tmem, (lrt - ult + 1u) * stride / 8u, true);
     g_texDirty = true;
 }
@@ -973,7 +989,7 @@ static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x, uint32_t fli
     auto byteAt = [flip](uint32_t p) -> uint32_t {
         uint32_t f = flip;
         if (f & 0x200u) f = g_tmemOdd[(p & 4095u) >> 3] != ((flip >> 8) & 1u) ? (flip & 15u) : 0u;  // ver rowFlip en resolveTexture
-        return g_tmem[(p ^ f) & g_tmemReadMask];
+        return g_tmemRead[(p ^ f) & g_tmemReadMask];
     };
     uint32_t v = 0;
     if (t.siz == 0) { uint32_t b = byteAt(row + x/2); v = (x & 1) ? (b & 15u) : (b >> 4); }
@@ -1026,6 +1042,8 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     uint32_t stride = t.line * (t.siz == 3 || (t.fmt == 1u && t.siz == 2u) ? 16u : 8u);
     if (stride == 0) stride = (rowBytes + 7u) & ~7u;
     g_tmemReadMask = g_tmemBigAt == t.tmem ? (uint32_t)sizeof(g_tmem) - 1u : 4095u;
+    const uint8_t yuv = t.fmt == 1u && t.siz == 2u ? g_yuvAt[t.tmem & 511u] : 0;
+    g_tmemRead = yuv ? g_yuv : g_tmem;
     if (srcW * srcH > 128 * 128) {
         srcH = std::max(1, std::min(srcH, (int)((g_tmemReadMask + 1u) / std::max(1u, stride))));
         // Con mascara y sin clamp el alto lo da la mascara, no el tile (rotulos de World Driver, en espejo cada 64 filas
@@ -1061,15 +1079,15 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     const bool cut = cutS || cutT;
     if (!cut)
         for (int y = 0; !(y >= keyRows); ++y)
-            for (uint32_t x = 0; !(x >= keyBytes); ++x) mix(g_tmem[(t.tmem * 8u + y * stride + x) & g_tmemReadMask]);
+            for (uint32_t x = 0; !(x >= keyBytes); ++x) mix(g_tmemRead[(t.tmem * 8u + y * stride + x) & g_tmemReadMask]);
     const uint32_t swapped = (t.siz == 3 ? 8u : 4u);
-    const bool preSwapped = g_tmemRaw[t.tmem & 511u] != 0;
+    const bool preSwapped = yuv ? yuv == 2 : g_tmemRaw[t.tmem & 511u] != 0;
     if (preSwapped) mix(swapped);
     // Los cambios de la carga y los de la lectura solo se anulan si las lineas del LoadBlock son las del tile. Conker carga
     // en un bloque el color y detras su mascara I4, de linea cuatro veces mas corta: la mascara salia a rayas. Ahi el
     // cambio va palabra a palabra: la linea en que se cargo contra la fila que se lee
     const uint32_t loadDxt = g_tmemDxt[t.tmem & 511u], lineWords = t.line * (t.siz == 3u ? 2u : 1u);
-    const bool relined = loadDxt != 0u && lineWords != 0u && (uint32_t)std::abs((int)(lineWords * loadDxt) - 2048) >= lineWords;
+    const bool relined = !yuv && loadDxt != 0u && lineWords != 0u && (uint32_t)std::abs((int)(lineWords * loadDxt) - 2048) >= lineWords;
     if (relined)
         for (uint32_t y = 0; y * stride < 4096u && y < 256u; ++y) mix(0x200u + g_tmemOdd[(t.tmem + y * stride / 8u) & 511u]);
     auto rowFlip = [&](int line) -> uint32_t {  // para decodeTexel
@@ -1252,6 +1270,17 @@ static int addBlendFactor() {
     return a == 3u ? -1 : (int)a;
 }
 
+// Mezclador con los colores cambiados de sitio y el alfa del combinador (memoria x A_IN + entrada x B): la memoria es la
+// que se multiplica por el alfa. Devuelve 4 (B = 1 - A_IN), 5 (B = 1) o 0 si la mezcla es otra. Vigilante 8 2nd Offense
+// abre asi el hueco de sus explosiones con una textura de color cero y alfa 1 en el fondo; al reves salian cuadros negros
+static int memoryFirstBlend() {
+    if (!(g_otherL & 0x4000u) || cycleType() >= 2u) return 0;
+    const uint32_t k = cycleType() == 1u ? 0u : 2u;  // manda el ultimo ciclo
+    if (((g_otherL >> (28u + k)) & 3u) != 1u || ((g_otherL >> (24u + k)) & 3u) != 0u || ((g_otherL >> (20u + k)) & 3u) != 0u) return 0;
+    const uint32_t b = (g_otherL >> (16u + k)) & 3u;
+    return b == 0u ? 4 : b == 2u ? 5 : 0;
+}
+
 // Estado de dibujo comun (sin profundidad, culling ni textura), con lo que no influye puesto a cero para
 // que las primitivas vecinas compartan lote
 static DrawState rdpState() {
@@ -1276,6 +1305,7 @@ static DrawState rdpState() {
         // World Driver Championship suma asi el reflejo del cielo sobre los coches, al 24 % (alfa de niebla); mezclado por
         // el alfa de la textura los tapaba enteros
         else if (add >= 0) st.blend = 3;
+        else if (const int first = memoryFirstBlend()) st.blend = first;
         // Con el color de entrada en las dos ramas (G_RM_OPA_SURF) sale ese color sea cual sea el alfa: es opaco. El cesped
         // de NFL Quarterback Club 2001 va asi con alfa 0 y no se veia. El alfa con ruido (fundidos) sigue mezclando
         else if (((g_otherL >> (28u + k)) & 3u) == 0u && ((g_otherL >> (20u + k)) & 3u) == 0u && (g_otherL & 3u) != 3u) st.blend = 0;
@@ -1349,9 +1379,11 @@ static bool g_scratchClearDepth = true;  // imagen de color o Z nueva: la profun
 
 // Imagen diminuta que el VI nunca muestra (una textura que el juego prepara: Conker usa 64x64): aqui solo hay una
 // superficie y lo dibujado alli salia como un recuadro en la esquina de la pantalla. Sus triangulos se rasterizan en la
-// RDRAM (rasterScratch)
+// RDRAM (rasterScratch). Tambien las de menos de media pantalla: Vigilante 8 2nd Offense dibuja en una de 300x140, con
+// pantalla de 640, los coches de sus menus, y los cuadros salian vacios
 static bool scratchImage() {
-    if (!g_colorImg || !g_colorWidth || g_colorWidth > 128u || g_colorWidth >= g_screenWidth.load()) return false;
+    const uint32_t screen = g_screenWidth.load();
+    if (!g_colorImg || !g_colorWidth || g_colorWidth >= screen || (g_colorWidth > 128u && g_colorWidth * 2u >= screen)) return false;
     return !shownImage(g_colorImg);
 }
 
@@ -1403,7 +1435,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     // acerca) donde pasa: es la sombra por volumen de Pilotwings 64 (caras traseras en la Z y luego las delanteras en
     // pantalla, que solo quedan donde el volumen corta el suelo). Se emula con la plantilla; sin esto salia todo el volumen negro
     if (g_depthImg != 0 && g_colorImg == g_depthImg) {
-        if (!st.depthCmp || (st.blend != 1 && st.blend != 3)) return;
+        if (!st.depthCmp || !st.blend || st.blend == 2) return;
         st.zMask = 1; st.depthWrite = 0;
     }
     if (st.depthTest) g_stats.zbTris++;
@@ -1783,7 +1815,9 @@ static bool writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[
             const uint32_t old = from5551(*reinterpret_cast<const uint16_t*>(ram + ((uint32_t)at ^ 2u)));
             const int add = addBlendFactor();
             const float a = add == 1 ? (g_fogColor & 255u) / 255.f : add == 2 ? shade[3] : out[3];
-            for (int ch = 0; ch < 3; ++ch) out[ch] = std::min(1.f, out[ch] * a + ((old >> (8 * ch)) & 255u) / 255.f * (add >= 0 ? 1.f : 1.f - a));
+            float in = a, memory = add >= 0 ? 1.f : 1.f - a;
+            if (const int first = memoryFirstBlend()) { in = first == 4 ? 1.f - a : 1.f; memory = a; }
+            for (int ch = 0; ch < 3; ++ch) out[ch] = std::min(1.f, out[ch] * in + ((old >> (8 * ch)) & 255u) / 255.f * memory);
         }
         out[3] = 1.f;
     } else if ((g_otherL & 3u) == 1u && out[3] < 0.5f) return false;
@@ -2952,8 +2986,12 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             if (g_colorImg != g_depthImg && (width == 320u || width == 640u)) {
                 const bool onVi = width == g_screenWidth.load();
                 const uint32_t height = width == 640u ? wideHeight(g_fullBottom) : width * 3u / 4u;
+                const float oldW = g_screenW, oldH = g_screenH;
                 g_screenH = (float)(onVi ? visibleRows(height) : height);
                 g_screenW = (float)(onVi ? visibleColumns(width) : width);
+                // El recorte puesto en esta tarea antes de la imagen esta en fracciones de la resolucion anterior (Vigilante 8
+                // 2nd Offense pasa de 640 a 320 en la pantalla de carga y salia cortada por la mitad)
+                if ((oldW != g_screenW || oldH != g_screenH) && g_scissorPx.x1 < 1024) setScissor(g_scissorW0, g_scissorW1);
             }
             // Rugrats: Scavenger Hunt (512x240) pone el recorte una sola vez, antes de la primera imagen, y el RDP lo
             // conserva. Sin mirarlo aqui la pantalla se quedaba en 320x240 y todo salia cortado por la derecha
@@ -3406,7 +3444,7 @@ void main(){
         // sombras: siluetas que solo escriben Z sobre un cesped sin Z y encima un cuadrado oscuro en modo calcomania. Los
         // juegos que dibujan poco a poco sobre la misma superficie (g_keepSurface) tienen parte de su Z en entregas
         // anteriores, que aqui ya no esta: a ellos no se les exige
-        const bool onlyOnZ = !keepSurface && s.decal && s.depthCmp && !s.depthWrite && (s.blend == 1 || s.blend == 3);
+        const bool onlyOnZ = !keepSurface && s.decal && s.depthCmp && !s.depthWrite && s.blend && s.blend != 2;
         const bool clear0 = zMasked && s.depthCmp;  // donde hay marca de sombra la prueba falla
         const int mode = s.zClear ? 6 : s.zMask ? 1 : onlyOnZ ? 2 : s.depthWrite ? (clear0 ? 3 : 4) : (clear0 ? 5 : 0);
         if (mode != stencilMode) {
@@ -3443,7 +3481,11 @@ void main(){
         if (!prev || s.decal != prev->decal) { if (s.decal) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL); }
         if (!prev || s.cull != prev->cull) { if (s.cull) { glEnable(GL_CULL_FACE); glCullFace(s.cull == 1 ? GL_FRONT : GL_BACK); } else glDisable(GL_CULL_FACE); }
         if (!prev || s.blend != prev->blend) {
-            if (s.blend) { glEnable(GL_BLEND); glBlendFunc(s.blend == 2 ? GL_ZERO : GL_SRC_ALPHA, s.blend >= 2 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA); }
+            if (s.blend) {
+                static const GLenum kSource[] = { GL_SRC_ALPHA, GL_ZERO, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE };
+                static const GLenum kMemory[] = { GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE, GL_SRC_ALPHA, GL_SRC_ALPHA };
+                glEnable(GL_BLEND); glBlendFunc(kSource[s.blend - 1], kMemory[s.blend - 1]);
+            }
             else glDisable(GL_BLEND);
         }
         if (!prev || s.cc0 != prev->cc0 || s.cc1 != prev->cc1) {
