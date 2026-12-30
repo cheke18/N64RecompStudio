@@ -1682,3 +1682,12 @@ Grupos por firma (pendientes):
 - Verificado: pasada final de 10 min con carrera, 29,9 FPS de media, sin silencios; NSME, NGEE, NFXE, NKTE (un juego cada vez) y Rogue Squadron; sintaxis arm64.
 - **Pendiente:** en 1 de 11 pasadas se cerro a los ~300 s (0xC0000374, memoria dinamica corrupta); no se repitio en las 4 completas siguientes, ni bajo depurador; el volcado solo muestra donde se detecta. Sin probar en Android/Quest, Indiana Jones, Naboo ni Dark Rift.
 - Visto de paso, sin tocar: GoldenEye tiene algun tramo suelto con ~60 ms sin audio (ya estaba antes de este cambio).
+
+## 2026-12-29 - (174) Majora's Mask: sonido de "alarma", bloques blancos y caida en negro
+- **Alarma:** ordenes NEAD de `audio_hle.cpp` distintas del microcodigo original (`A_FILTER` con la ganancia doblada dentro del bucle de reverberacion, `DMEMMOVE`, `MIXER`, envmixer, ganancia 0x0E). OoT usa las mismas y saturaba desde el minuto 3. La version del microcodigo se reconoce por la palabra +0x10 de sus datos, no por GameID.
+- **Bloques blancos al encoger la pantalla:** esos pixeles solo estan en la GPU; `rcp_hle.cpp` guarda la superficie y pinta esa copia (`ScreenCopy`). **Caida de la introduccion en negro:** la entrada NOISE del combinador daba 0.
+- Comparado orden por orden con el microcodigo original en Mario Kart 64, Star Fox 64, OoT, F-Zero X, Yoshi, 1080 y Majora; sintaxis arm64. No escuchado. Sin regresion de 4 juegos (orden del usuario).
+- **Pendiente:** filtro de 1080 (27 de 624 ordenes aun difieren); cortes al crear partida (guardado en el hilo del retrazo; en `ag_mm10/fix_5archivos.diff` hay un hilo aparte que no lo quito); un cuelgue en el driver AMD y un cierre 0xC0000374, una vez cada uno.
+
+## 2026-12-29 - Forma de trabajo: sin regresiones por ahora (usuario)
+- Primero reparar todos los juegos, de uno en uno; las pruebas de cada uno se hacen despues. No correr la regresion de 4 juegos tras cada arreglo. No borrar ni deshacer las soluciones ya hechas para otros juegos.

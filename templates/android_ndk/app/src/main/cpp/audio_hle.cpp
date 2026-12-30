@@ -1,4 +1,5 @@
 #include "audio_hle.h"
+#include "rcp_hle.h"
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <algorithm>
@@ -268,12 +269,19 @@ void poleFilter(uint8_t* r, uint32_t flags, int32_t gain, uint32_t stateAddr) {
 }
 
 // ---- Comandos propios de la familia NEAD -----------------------------------------------------
+// Cada version del microcodigo se reconoce por una palabra de sus datos (la misma que usan otros emuladores del RSP)
+uint32_t g_neadSig = 0;
+constexpr uint32_t kNeadMarioKart = 0x11181350u;
+constexpr uint32_t kNeadMoveDeDos = 0x1F801250u;  // el ultimo de la familia (Majora's Mask): DMEMMOVE de 2 en 2 bytes
+
 // Mezclador de envolvente: rampas lineales de volumen cada 8 muestras; `invert` cambia la fase de un canal
 void envMixerNead(uint32_t w0, uint32_t w1) {
     const uint32_t in = (w0 >> 12) & 0xFF0u;
-    const uint32_t count = alignUp((w0 >> 8) & 0xFFu, 8);  // muestras
-    const bool swapWet = (w0 >> 4) & 1u;
-    const int32_t invert[4] = { -(int32_t)((w0 >> 1) & 1u), -(int32_t)(w0 & 1u), -(int32_t)((w0 >> 3) & 1u), -(int32_t)((w0 >> 2) & 1u) };
+    // Muestras: de 16 en 16, menos en el de Mario Kart 64 (de 8 en 8), que ademas no tiene intercambio ni fase del eco
+    const bool early = g_neadSig == kNeadMarioKart;
+    const uint32_t count = alignUp((w0 >> 8) & 0xFFu, early ? 8 : 16);
+    const bool swapWet = !early && ((w0 >> 4) & 1u);
+    const int32_t invert[4] = { -(int32_t)((w0 >> 1) & 1u), -(int32_t)(w0 & 1u), early ? 0 : -(int32_t)((w0 >> 3) & 1u), early ? 0 : -(int32_t)((w0 >> 2) & 1u) };
     const uint32_t dryLeft = (w1 >> 20) & 0xFF0u, dryRight = (w1 >> 12) & 0xFF0u;
     uint32_t wetLeft = (w1 >> 4) & 0xFF0u, wetRight = (w1 << 4) & 0xFF0u;
     if (swapWet) std::swap(wetLeft, wetRight);
@@ -315,27 +323,31 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
     const uint32_t flags = (w0 >> 16) & 0xFFu, address = w1 & kRdramMask;
     switch (w0 >> 24) {
         case 0x00: break;                                                                // sin efecto
-        case 0x07: {                                                                     // A_FILTER (NEAD FIR 7-tap)
-            static int16_t s_fTap[8] = {};
-            static uint32_t s_fCount = 0;
-            if (flags == 2) {
-                s_fCount = w0 & 0xFFFFu;
-                for (int i = 0; i < 8; ++i) s_fTap[i] = ramRead16(r, address + i * 2u);
-            } else if (flags == 0 && s_fCount > 0) {
-                const uint32_t dmem = w0 & 0xFFFFu;
-                const uint32_t samples = alignUp(s_fCount, 16) / 2u;
-                int32_t h[6] = {};
-                if (address) for (int i = 0; i < 6; ++i) h[i] = ramRead16(r, address + i * 2u);
-                for (uint32_t n = 0; n < samples; ++n) {
-                    const int32_t x = dmemRead(dmem + n * 2u);
-                    const int64_t acc = (int64_t)s_fTap[0] * h[0] + (int64_t)s_fTap[1] * h[1] + (int64_t)s_fTap[2] * h[2]
-                                      + (int64_t)s_fTap[3] * h[3] + (int64_t)s_fTap[4] * h[4] + (int64_t)s_fTap[5] * h[5]
-                                      + (int64_t)s_fTap[6] * x;
-                    dmemWrite(dmem + n * 2u, clamp16(acc >> 14));
-                    h[0] = h[1]; h[1] = h[2]; h[2] = h[3]; h[3] = h[4]; h[4] = h[5]; h[5] = x;
-                }
-                if (address) for (int i = 0; i < 6; ++i) ramWrite16(r, address + i * 2u, (int16_t)h[i]);
+        // A_FILTER, el filtro de la reverberacion: FIR de 8 coeficientes. El estado son las 8 ultimas muestras de entrada
+        // y la tabla anterior, y se filtra con la media de esa tabla y la nueva. Zelda: Majora's Mask lo aplica dentro del
+        // bucle de reverberacion de las cuevas: con la ganancia doblada el bucle se desbocaba y sonaba como una alarma
+        case 0x07: {
+            static uint32_t s_count = 0, s_table = 0;
+            if (flags > 1u) { s_count = w0 & 0xFFFFu; s_table = address; break; }
+            if (!s_count) break;  // en las versiones sin filtro este codigo es otra orden (G_SEGMENT en Mario Kart 64)
+            const uint32_t dmem = w0 & 0xFFFFu;
+            int32_t tap[8], x[16];
+            for (int i = 0; i < 8; ++i) {
+                x[i] = (flags & A_INIT) ? 0 : ramRead16(r, address + i * 2u);
+                const int32_t old = (flags & A_INIT) ? 0 : ramRead16(r, address + 16u + i * 2u);
+                tap[i] = (old + ramRead16(r, s_table + i * 2u) + 1) >> 1;
+                ramWrite16(r, address + 16u + i * 2u, (int16_t)tap[i]);
             }
+            for (uint32_t done = 0; done < s_count; done += 16) {
+                for (int i = 0; i < 8; ++i) x[8 + i] = dmemRead(dmem + done + i * 2u);
+                for (int n = 0; n < 8; ++n) {
+                    int64_t acc = 0x4000;
+                    for (int k = 0; k < 8; ++k) acc += (int64_t)tap[k] * x[8 + n - k];
+                    dmemWrite(dmem + done + n * 2u, clamp16(acc >> 15));
+                }
+                for (int i = 0; i < 8; ++i) x[i] = x[8 + i];
+            }
+            for (int i = 0; i < 8; ++i) ramWrite16(r, address + i * 2u, (int16_t)x[i]);
             break;
         }
         case 0x01: adpcm(r, flags, address, (flags & 0x04u) != 0); break;
@@ -348,16 +360,19 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
         case 0x05: resample(r, flags, w0 & 0xFFFFu, address); break;
         case 0x06: resampleHold(w0 & 0xFFFFu, w1 & 0xFFFFu); break;
         case 0x08: g_au.in = (uint16_t)w0; g_au.out = (uint16_t)(w1 >> 16); g_au.count = (uint16_t)w1; break;
-        case 0x0A: if (w1 & 0xFFFFu) dmemMove(w0 & 0xFFFFu, w1 >> 16, w1 & 0xFFFFu); break;
+        case 0x0A:                                                                       // DMEMMOVE: de 16 en 16 bytes (o de 2 en 2)
+            for (uint32_t i = 0; i < alignUp(w1 & 0xFFFFu, g_neadSig == kNeadMoveDeDos ? 2 : 16); ++i) g_dmem[((w1 >> 16) + i) & kDmemMask] = g_dmem[((w0 & 0xFFFFu) + i) & kDmemMask];
+            break;
         case 0x0B: {                                                                     // LOADADPCM
             const uint32_t bytes = std::min<uint32_t>(w0 & 0xFFFFu, sizeof(g_au.book));
             for (uint32_t i = 0; i < bytes / 2; ++i) g_au.book[i] = ramRead16(r, address + i * 2u);
             break;
         }
-        case 0x0C: {                                                                     // MIXER
-            const uint32_t count = (w0 >> 12) & 0xFF0u, from = w1 >> 16, to = w1 & 0xFFFFu;
+        case 0x0C: {                                                                     // MIXER (de 32 en 32 bytes)
+            const uint32_t count = alignUp((w0 >> 12) & 0xFF0u, 32), from = w1 >> 16, to = w1 & 0xFFFFu;
             const int32_t gain = (int16_t)w0;
-            for (uint32_t i = 0; i < count; i += 2) dmemWrite(to + i, clamp16(dmemRead(to + i) + ((dmemRead(from + i) * gain) >> 15)));
+            for (uint32_t i = 0; i < count; i += 2)
+                dmemWrite(to + i, clamp16(((int64_t)dmemRead(to + i) * 0x7FFF + (int64_t)dmemRead(from + i) * gain + 0x4000) >> 15));
             break;
         }
         case 0x0D:                                                                       // INTERLEAVE
@@ -368,7 +383,15 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
                 g_au.out = out; g_au.count = count;
             } else if (g_au.count) interleave(w1 >> 16, w1 & 0xFFFFu);
             break;
-        case 0x0E: {                                                                     // A_FILTER (NEAD)
+        case 0x0E: {                                                                     // HILOGAIN o filtro de polos
+            // Majora's Mask lo usa como ganancia Q4.4: la segunda palabra es un bufer de la memoria de trabajo en la
+            // mitad alta (queda fuera de la RDRAM), no una direccion. Como filtro escribia ademas en el bufer de entrada
+            if (!(w1 & 0xFFFFu) && w1 >= 0x00800000u && w1 < 0x10000000u) {
+                const int32_t gain = (int8_t)(w0 >> 16);
+                const uint32_t count = alignUp(w0 & 0xFFFu, 32), at = w1 >> 16;
+                for (uint32_t i = 0; i < count; i += 2) dmemWrite(at + i, clamp16(((int32_t)dmemRead(at + i) * gain) >> 4));
+                break;
+            }
             static int16_t s_filterTable[8] = {};
             if (flags == 2) {
                 for (int i = 0; i < 8; ++i) s_filterTable[i] = ramRead16(r, address + i * 2u);
@@ -409,7 +432,7 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
             break;
         }
         case 0x12:                                                                       // ENVSETUP1
-            g_au.envValue[2] = (uint16_t)((w0 >> 8) & 0xFF00u); g_au.envStep[2] = (uint16_t)w0;
+            g_au.envValue[2] = (uint16_t)((w0 >> 8) & 0xFF00u); g_au.envStep[2] = g_neadSig == kNeadMarioKart ? (uint16_t)0 : (uint16_t)w0;
             g_au.envStep[0] = (uint16_t)(w1 >> 16); g_au.envStep[1] = (uint16_t)w1;
             break;
         case 0x13: envMixerNead(w0, w1); break;
@@ -695,6 +718,7 @@ void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
     if (!rdram || !dataSize || dataSize > 0x20000u || list + dataSize > 0x00800000u) return;
     ++g_tasks;
     if (isNeadList(rdram, list, dataSize)) {
+        g_neadSig = (uint32_t)ramRead32(rdram, ((rcp_hle_read_dmem(0xFD8u) & kRdramMask) + 0x10u) & kRdramMask);  // datos del microcodigo
         static bool s_logged = false;
         if (!s_logged) { s_logged = true; AUD_LOGI("Audio HLE: microcodigo de segunda generacion (NEAD)"); }
         for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {

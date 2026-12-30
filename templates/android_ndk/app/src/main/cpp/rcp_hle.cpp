@@ -45,6 +45,7 @@ struct DrawState {
     uint32_t keyScale, keyCenter;  // G_SETKEYR/GB como 0xRRGGBB00 (0 si el combinador no los lee)
     uint32_t convert;       // K4 y K5 de G_SETCONVERT, solo si el combinador los lee
     uint8_t screenTex;      // bit 0 = TEXEL0, bit 1 = TEXEL1 salen de lo que ya hay dibujado (ver ScreenLoad)
+                            // 4 = lote vacio que guarda la superficie, 8 = TEXEL0 sale de lo guardado (ver ScreenCopy)
     uint8_t noNear;         // microcodigo .NoN: lo que queda por delante del plano cercano tambien se pinta
     bool operator==(const DrawState&) const = default;
 };
@@ -1937,19 +1938,50 @@ static bool restoreTexRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0
     return restoreRenderedImage(f, (int)((w1 >> 24) & 7u), x0, y0, x1, y1, (int16_t)(st0 >> 16) / 32.f, (int16_t)(st0 & 0xFFFFu) / 32.f);
 }
 
+// El juego copia con un fondo lo que hay en pantalla a otra imagen y despues lo pinta encogido o desplazado (Majora's Mask
+// al amanecer). La GPU no deja esos pixeles en la RDRAM y salian bloques blancos: se guarda la superficie y se pinta esa copia
+static struct { uint32_t image = 0; uint64_t hash = 0; } g_screenCopy;
+
 // S2DEX2 G_BG_COPY / G_BG_1CYC: un fondo (uObjBg) tomado de la RDRAM. Se dibuja por franjas que caben en la TMEM,
 // con la misma decodificacion que el resto de texturas. Resident Evil 2 pinta asi sus escenarios
 static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool copy) {
     if (bg == 0 || bg + 40 > 0x00800000u) return;
     const float imageX = rdBE16U(r, bg) / 32.f, imageW = rdBE16U(r, bg + 2) / 4.f;
-    const float frameX = rdBE16S(r, bg + 4) / 4.f, frameW = rdBE16U(r, bg + 6) / 4.f;
+    const float frameX = rdBE16S(r, bg + 4) / 4.f;
     const float imageY = rdBE16U(r, bg + 8) / 32.f, imageH = rdBE16U(r, bg + 10) / 4.f;
-    const float frameY = rdBE16S(r, bg + 12) / 4.f, frameH = rdBE16U(r, bg + 14) / 4.f;
+    const float frameY = rdBE16S(r, bg + 12) / 4.f;
     const uint32_t image = resolveAddr(rdBE32(r, bg + 16));
     const uint8_t fmt = rdByte(r, bg + 22), siz = rdByte(r, bg + 23);
     const float scaleX = copy ? 1.f : rdBE16U(r, bg + 28) / 1024.f, scaleY = copy ? 1.f : rdBE16U(r, bg + 30) / 1024.f;
     const int width = (int)imageW, height = (int)imageH;
     if (fmt > 4 || siz > 2 || width < 1 || width > 1024 || height < 1 || height > 1024 || !(scaleX > 0.f) || !(scaleY > 0.f)) return;
+    // El microcodigo no pinta, en 1CYC, mas marco que la imagen entre su escala (comprobado con el S2DEX2 original)
+    const float frameW = copy ? rdBE16U(r, bg + 6) / 4.f : std::min(rdBE16U(r, bg + 6) / 4.f, imageW / scaleX);
+    const float frameH = copy ? rdBE16U(r, bg + 14) / 4.f : std::min(rdBE16U(r, bg + 14) / 4.f, imageH / scaleY);
+    const bool flipped = (rdBE16U(r, bg + 26) & 1u) != 0;  // G_BG_FLAG_FLIPS
+    const uint32_t screenWidth = g_screenWidth.load();
+    const bool wholeImage = fmt == 0 && siz == 2 && (uint32_t)width == screenWidth && !flipped && imageX == 0.f && imageY == 0.f;
+    const bool oneToOne = frameX == 0.f && frameY == 0.f && scaleX == 1.f && scaleY == 1.f;
+    const uint32_t imageBytes = (uint32_t)width * (uint32_t)height * 2u;
+    if (wholeImage && image && image + (uint64_t)imageBytes <= 0x00800000u) {
+        if (oneToOne && g_color16 && g_colorWidth == screenWidth && g_colorImg && g_colorImg != image && shownImage(image)
+            && !shownImage(g_colorImg) && g_colorImg + (uint64_t)imageBytes <= 0x00800000u) {
+            DrawState mark{}; mark.screenTex = 4;
+            f.batches.push_back({ (GLint)f.verts.size(), 0, mark });
+            g_screenCopy = { g_colorImg, hashRdram(r, g_colorImg, imageBytes) };
+        } else if (!copy && !oneToOne && image == g_screenCopy.image && image != g_colorImg
+                   && hashRdram(r, image, imageBytes) == g_screenCopy.hash) {
+            DrawState st = rdpState();
+            st.screenTex = 8;
+            pushRect(f, st, frameX, frameY, frameX + frameW, frameY + frameH, [&](float x, float y) {
+                GlVertex q = screenVertex(x, y, 1.f, 1.f, 1.f, (x - frameX) * scaleX / g_screenW, 1.f - (y - frameY) * scaleY / g_screenH);
+                noShade(q);
+                return q;
+            });
+            g_stats.rects++;
+            return;
+        }
+    }
     if (fmt == 0 && siz == 2 && imageX == 0.f && imageY == 0.f && frameX == 0.f && frameY == 0.f && scaleX == 1.f && scaleY == 1.f
         && !(rdBE16U(r, bg + 26) & 1u) && (copy || !blendsWithMemory()) && restoreBackgroundImage(f, image, (uint32_t)width, frameW, frameH)) return;
     if (g_lastDepthImg != 0 && g_colorImg == g_lastDepthImg) return;  // copia del fondo de profundidad
@@ -2878,10 +2910,11 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static GLuint s_drawFbo = 0, s_colorRbo = 0, s_depthRbo = 0, s_resFbo = 0, s_resTex = 0;
     static int s_fboW = 0; static uint32_t s_fboRenderedSeq = 0;
     static GLint uTex = -1, uCc = -1, uAc = -1, uCc2 = -1, uAc2 = -1, uCycle = -1, uPrim = -1, uEnv = -1, uAlphaTest = -1;
-    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1, uK = -1, uKeyScale = -1, uKeyCenter = -1, uScreen = -1;
+    static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1, uK = -1, uKeyScale = -1, uKeyCenter = -1, uScreen = -1, uNoise = -1;
     static GLuint s_screenFbo = 0, s_screenTex = 0;  // copia de la superficie para las texturas que salen de ella
+    static GLuint s_savedFbo = 0, s_savedTex = 0;    // la que el juego guardo para pintarla mas tarde (ScreenCopy)
     if (g_glLost.exchange(false)) {  // contexto EGL nuevo: los objetos anteriores ya no existen
-        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_screenFbo = s_screenTex = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
+        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_screenFbo = s_screenTex = 0; s_savedFbo = s_savedTex = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
         s_glTex.clear(); s_glVersion.clear(); s_whiteTex = 0;
     }
     GLint prevVao = 0; glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
@@ -2894,12 +2927,20 @@ precision mediump float;
 in vec4 vC; in highp vec2 vUV; in highp vec2 vUV1; out vec4 fC;
 uniform sampler2D uTex; uniform sampler2D uTex1; uniform int uTwo; uniform int uFog; uniform vec4 uFogColor; uniform float uLod; uniform vec4 uK; uniform ivec4 uCc; uniform ivec4 uAc; uniform ivec4 uCc2; uniform ivec4 uAc2; uniform int uCycle;
 uniform vec4 uPrim; uniform vec4 uEnv; uniform int uAlphaTest; uniform vec4 uKeyScale; uniform vec4 uKeyCenter; uniform int uScreen;
+uniform highp vec4 uNoise;
 vec4 t; vec4 t1; vec4 comb;
 vec3 src(int i){ if(i==0) return comb.rgb; if(i==1) return t.rgb; if(i==2) return t1.rgb; if(i==3) return uPrim.rgb; if(i==4) return vC.rgb; if(i==5) return uEnv.rgb; return vec3(0.0); }
 vec3 mulSrc(int i){ if(i<6) return src(i); if(i==6) return uKeyScale.rgb; if(i==7) return vec3(comb.a); if(i==8) return vec3(t.a); if(i==9) return vec3(t1.a); if(i==10) return vec3(uPrim.a); if(i==11) return vec3(vC.a); if(i==12) return vec3(uEnv.a); if(i==13||i==14) return vec3(uLod); if(i==15) return vec3(uK.y); return vec3(0.0); }
 float asrc(int i){ if(i==0) return comb.a; if(i==1) return t.a; if(i==2) return t1.a; if(i==3) return uPrim.a; if(i==4) return vC.a; if(i==5) return uEnv.a; if(i==6) return 1.0; return 0.0; }
+// G_CCMUX_NOISE (solo entra en A): un valor de 8 niveles por pixel de consola, k*0.25+0.125 leido como 9 bits con signo
+vec3 noise(){
+  highp vec2 p = floor(gl_FragCoord.xy * uNoise.x) + uNoise.y * vec2(37.0, 17.0);
+  highp vec3 h = fract(vec3(p.xyx) * 0.1031); h += dot(h, h.yzx + 33.33);
+  float n = floor(fract((h.x + h.y) * h.z) * 8.0) * 0.25 + 0.125;
+  return vec3(n >= 1.5 ? n - 2.0 : n);
+}
 vec4 combine(ivec4 cc, ivec4 ac){
-  vec3 a = cc.x==6 ? vec3(1.0) : (cc.x<6 ? src(cc.x) : vec3(0.0));
+  vec3 a = cc.x==6 ? vec3(1.0) : (cc.x<6 ? src(cc.x) : (cc.x==7 ? noise() : vec3(0.0)));
   vec3 b = cc.y==6 ? uKeyCenter.rgb : (cc.y<6 ? src(cc.y) : (cc.y==7 ? vec3(uK.x) : vec3(0.0)));
   vec3 c = mulSrc(cc.z);
   vec3 d = cc.w==6 ? vec3(1.0) : (cc.w<6 ? src(cc.w) : vec3(0.0));
@@ -2937,6 +2978,7 @@ void main(){
         uFogColor = glGetUniformLocation(g_rcpProg, "uFogColor"); uLod = glGetUniformLocation(g_rcpProg, "uLod");
         uKeyScale = glGetUniformLocation(g_rcpProg, "uKeyScale"); uKeyCenter = glGetUniformLocation(g_rcpProg, "uKeyCenter");
         uK = glGetUniformLocation(g_rcpProg, "uK"); uScreen = glGetUniformLocation(g_rcpProg, "uScreen");
+        uNoise = glGetUniformLocation(g_rcpProg, "uNoise");
         const uint32_t white = 0xFFFFFFFFu;
         glActiveTexture(GL_TEXTURE0);
         glGenTextures(1, &s_whiteTex); glBindTexture(GL_TEXTURE_2D, s_whiteTex);
@@ -3006,6 +3048,8 @@ void main(){
         if (s_resTex) { glDeleteRenderbuffers(1, &s_resTex); s_resTex = 0; }
         if (s_screenFbo) { glDeleteFramebuffers(1, &s_screenFbo); s_screenFbo = 0; }
         if (s_screenTex) { glDeleteTextures(1, &s_screenTex); s_screenTex = 0; }
+        if (s_savedFbo) { glDeleteFramebuffers(1, &s_savedFbo); s_savedFbo = 0; }
+        if (s_savedTex) { glDeleteTextures(1, &s_savedTex); s_savedTex = 0; }
     }
     if (!s_drawFbo && glGenFramebuffers) {
         glGenFramebuffers(1, &s_drawFbo);
@@ -3034,6 +3078,8 @@ void main(){
     glBindFramebuffer(GL_FRAMEBUFFER, useFbo ? s_drawFbo : targetFbo);
     glViewport(vx, vy, vw, vh);
     glUseProgram(g_rcpProg);
+    // Ruido del combinador: a la resolucion de la consola y distinto en cada entrega
+    glUniform4f(uNoise, 320.f / (float)vw, (float)(s_uploadedSeq % 61u), 0.f, 0.f);
     glDepthMask(GL_TRUE); glClearDepthf(1.f); glStencilMask(0xFFu); glClearStencil(0);
     // Conservando la superficie, cada entrega se dibuja una sola vez (lo translucido se acumularia) y sin borrar el color
     const bool keep = useFbo && s_retain && s_fboRenderedSeq != 0;
@@ -3056,25 +3102,29 @@ void main(){
     bool screenStale = true;  // hay dibujo posterior a la ultima copia de la superficie
     if (redraw) for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
-        // Una copia vale para todos los lotes seguidos que leen de la pantalla
-        if (!s.screenTex) screenStale = true;
-        else if (screenStale && useFbo && glBlitFramebuffer) {
-            if (!s_screenFbo) {
-                glGenTextures(1, &s_screenTex); glBindTexture(GL_TEXTURE_2D, s_screenTex);
+        auto copySurface = [&](GLuint& fbo, GLuint& copy) {
+            if (!fbo) {
+                glGenTextures(1, &copy); glBindTexture(GL_TEXTURE_2D, copy);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                glGenFramebuffers(1, &s_screenFbo); glBindFramebuffer(GL_FRAMEBUFFER, s_screenFbo);
-                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_screenTex, 0);
+                glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, copy, 0);
                 boundTex = ~0u;
             }
             glDisable(GL_SCISSOR_TEST);  // tambien recorta las copias
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, s_drawFbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_screenFbo);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, s_drawFbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
             glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             glBindFramebuffer(GL_FRAMEBUFFER, s_drawFbo);
             glEnable(GL_SCISSOR_TEST);
-            screenStale = false;
+        };
+        if (s.screenTex & 4) {
+            if (useFbo && glBlitFramebuffer) copySurface(s_savedFbo, s_savedTex);
+            continue;
         }
+        // Una copia vale para todos los lotes seguidos que leen de la pantalla
+        if (!(s.screenTex & 3)) screenStale = true;
+        else if (screenStale && useFbo && glBlitFramebuffer) { copySurface(s_screenFbo, s_screenTex); screenStale = false; }
         if (!prev || !(s.scissor == prev->scissor)) {
             const int x0 = (int)std::lround(s.scissor.x0 / 65535.f * vw), x1 = (int)std::lround(s.scissor.x1 / 65535.f * vw);
             const int y0 = (int)std::lround(s.scissor.y0 / 65535.f * vh), y1 = (int)std::lround(s.scissor.y1 / 65535.f * vh);
@@ -3134,7 +3184,8 @@ void main(){
         if (!prev || s.keyCenter != prev->keyCenter) color(uKeyCenter, s.keyCenter);
         if (!prev || s.alphaTest != prev->alphaTest) glUniform1i(uAlphaTest, s.alphaTest);
         const int idx = s.tex - 1;
-        const GLuint tex = (s.screenTex & 1) && s_screenTex ? s_screenTex
+        const GLuint tex = (s.screenTex & 8) && s_savedTex ? s_savedTex
+            : (s.screenTex & 1) && s_screenTex ? s_screenTex
             : (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex;
         if (tex != boundTex) { glBindTexture(GL_TEXTURE_2D, tex); boundTex = tex; }
         if (!prev || s.tex1 != prev->tex1 || s.screenTex != prev->screenTex) {
@@ -3143,7 +3194,7 @@ void main(){
             glUniform1i(uTwo, second != 0);
             if (second) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, second); glActiveTexture(GL_TEXTURE0); }
         }
-        if (!prev || s.screenTex != prev->screenTex) glUniform1i(uScreen, s.screenTex);
+        if (!prev || s.screenTex != prev->screenTex) glUniform1i(uScreen, (s.screenTex & 3) | (s.screenTex >> 3));  // alfa opaco
         if (!prev || s.fog != prev->fog) glUniform1i(uFog, s.fog);
         if (!prev || s.fogColor != prev->fogColor) color(uFogColor, s.fogColor);
         if (!prev || s.primLod != prev->primLod) glUniform1f(uLod, s.primLod / 255.f);
