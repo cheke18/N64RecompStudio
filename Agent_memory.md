@@ -1705,3 +1705,10 @@ Grupos por firma (pendientes):
 - **Hierba y repollos a rayas:** un LoadBlock con color y mascara de lineas de distinto ancho; el cambio de palabras va ahora palabra a palabra cuando el dxt no cuadra con la linea del tile (`relined`, generico).
 - 4 pasadas de 2 min, la ultima sin fallos: 27,7 fps minimo, 29,9 medio, sin silencios ni cierres; guarda (EEPROM 16 Kbit). Sintaxis arm64. Sin regresion (orden del usuario).
 - **Sin verificar:** mas alla de la primera zona; los dos cambios genericos en otros juegos; Android/Quest. `N64_LLE=1` se queda parado al entrar a jugar.
+
+## 2026-12-30 - (177) A Bug's Life: laminas flotando, personajes sin torso y submenus en negro
+- **Borrado de la Z a mitad de cuadro ignorado:** el fondo lejano tapaba el escenario y los personajes. `rcp_hle.cpp` (`pushDepthClear`).
+- **Load/Save, Challenge y Options en negro:** en capas planas opacas a la misma Z gana lo dibujado primero (`zStrict`), como en el RDP.
+- Pasadas de 2 min limpias: 60 fps en partida, sin silencios; guarda en Controller Pak. Sintaxis arm64. Sin regresion (orden del usuario).
+- Codigo compartido: cualquier juego que borre la Z a mitad de cuadro o apile capas planas opacas a la misma Z; revisar en su grupo.
+- **Pendiente:** las caidas a 10 fps vistas antes no se reprodujeron; un cierre 0xC0000374 a los 23 s detectado en la lectura del mando (`joyGetPosEx`); hay volcados del mismo tipo de Mario Tennis, World Driver y Majora. Investigar aparte.

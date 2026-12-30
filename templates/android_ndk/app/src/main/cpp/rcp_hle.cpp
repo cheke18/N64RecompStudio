@@ -49,6 +49,8 @@ struct DrawState {
                             // 16 = lo mismo con TEXEL1; 32 y 64 = TEXEL0 y TEXEL1 salen del cuadro anterior
                             // 128 = la superficie guardada es la segunda
     uint8_t noNear;         // microcodigo .NoN: lo que queda por delante del plano cercano tambien se pinta
+    uint8_t zClear;         // borrado de la Z a mitad del cuadro: solo escribe la profundidad (ver pushDepthClear)
+    uint8_t zStrict;        // capa plana opaca: a la misma profundidad se queda lo dibujado primero (ver pushTri)
     bool operator==(const DrawState&) const = default;
 };
 // Transformacion de G_VIEWPORT respecto a la pantalla completa, en espacio de recorte: x' = x*sx + w*tx
@@ -1410,6 +1412,13 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
         const float z = std::max(-1.f, std::min(1.f, (float)((g_primDepth >> 16) & 0x7FFFu) / 16383.5f - 1.f));
         for (GlVertex& q : v) q.z = z * q.w;
     }
+    // En modo opaco el RDP no repinta un pixel ya cubierto a la misma Z: gana lo dibujado primero. Solo importa en las
+    // capas planas (los tres vertices a la misma profundidad): A Bug's Life dibuja en los submenus los iconos, despues la
+    // imagen de fondo y por ultimo el negro, todo en el mismo plano
+    st.zStrict = st.depthCmp && ((g_otherL >> 10) & 3u) == 0u &&
+                 (primZ || (v[0].z * v[1].w == v[1].z * v[0].w && v[0].z * v[2].w == v[2].z * v[0].w));
+    // La Z maxima pasa siempre sobre la recien borrada: con la comparacion estricta hay que quedarse justo delante
+    if (st.zStrict) for (GlVertex& q : v) if (q.w > 0.f) q.z = std::min(q.z, q.w * (1.f - 1.f / 8192.f));
     // Sin correccion de perspectiva el RDP lee las coordenadas de textura a la mitad (letras de V-Rally 99)
     if (!(g_otherH & OTHERH_TEXTPERSP))
         for (GlVertex& q : v) { q.u *= 0.5f; q.v *= 0.5f; q.u1 *= 0.5f; q.v1 *= 0.5f; }
@@ -1468,6 +1477,27 @@ static GlVertex screenVertex(float x, float y, float r, float g, float b, float 
 // Los rectangulos del RDP no llevan sombreado: en 1 y 2 ciclos SHADE vale 0 (color y alfa). Con 1, un rectangulo
 // translucido con G_CC_SHADE salia como un bloque blanco que tapaba los rotulos (Wave Race 64, Duke Nukem 64, Quake 64)
 static void noShade(GlVertex& q) { q.r = q.g = q.b = q.a = 0.f; }
+
+// Borrado de la Z despues de haber dibujado con ella: el glClear del principio no basta. A Bug's Life pinta el fondo lejano
+// con un plano cercano de 200 unidades, borra la Z y dibuja encima el escenario y los personajes con otra proyeccion; sin
+// este borrado el fondo quedaba delante (laminas flotando y personajes sin cabeza)
+static void pushDepthClear(FrameBuild& f, float x0, float y0, float x1, float y1) {
+    bool written = false;
+    for (size_t i = f.batches.size(); i > 0 && !written && !f.batches[i - 1].st.zClear; --i)
+        written = f.batches[i - 1].st.depthWrite || f.batches[i - 1].st.zMask;
+    if (!written) return;  // nada que borrar: basta con el glClear del cuadro
+    DrawState st{};
+    st.cc0 = CC_SHADE0; st.cc1 = CC_SHADE1; st.cycle = 2; st.depthTest = st.depthWrite = st.zClear = 1; st.scissor = g_scissor;
+    auto vertex = [](float x, float y) {
+        GlVertex q = screenVertex(x, y, 0.f, 0.f, 0.f, 0.f, 0.f);
+        q.z = q.w;  // el plano lejano
+        return q;
+    };
+    const GlVertex quad[6] = { vertex(x0, y0), vertex(x1, y0), vertex(x0, y1), vertex(x1, y0), vertex(x1, y1), vertex(x0, y1) };
+    // Sin appendVerts: no cuenta como dibujo en la imagen
+    f.batches.push_back({ (GLint)f.verts.size(), 6, st });
+    f.verts.insert(f.verts.end(), quad, quad + 6);
+}
 
 // ---- Imagenes fuera de pantalla ---------------------------------------------------------------
 // El juego compone imagenes con rectangulos en un framebuffer que no es la pantalla y luego las usa como textura (los
@@ -1542,7 +1572,7 @@ static void keepRenderedImage(const FrameBuild& f, const uint8_t* r) {
     slot->hash = imageHash(r, *slot);
     for (const DrawBatch& b : f.batches) {
         const size_t first = std::max((size_t)b.first, g_imageFrom), end = (size_t)b.first + (size_t)b.count;
-        if (end <= first) continue;
+        if (end <= first || b.st.zClear) continue;
         slot->build.batches.push_back({ (GLint)slot->build.verts.size(), (GLsizei)(end - first), b.st });
         slot->build.verts.insert(slot->build.verts.end(), f.verts.begin() + first, f.verts.begin() + end);
         for (int tex : { b.st.tex, b.st.tex1 }) if (tex) slot->textures.push_back({ tex, g_textures[tex - 1].version });
@@ -2404,6 +2434,7 @@ static void rdpTriangle(FrameBuild& f, const uint32_t* w) {
     st.depthCmp = st.depthTest && (g_otherL & 0x10u) != 0;
     st.depthWrite = st.depthTest && (g_otherL & 0x20u) != 0;
     st.decal = st.depthTest && ((g_otherL >> 10) & 3u) == ZMODE_DECAL;
+    st.zStrict = primZ && st.depthCmp && ((g_otherL >> 10) & 3u) == 0u;  // como en pushTri
     if (st.depthTest) g_stats.zbTris++;
     const bool useTexture = textured && cyc != 3u && (cyc == 2u || combinerUsesTexel(g_cc0, g_cc1, st.cycle == 1 ? 2 : 1));
     bool two = false;
@@ -2427,7 +2458,7 @@ static void rdpTriangle(FrameBuild& f, const uint32_t* w) {
         auto color = [&](int k) { return shaded ? std::max(0.f, std::min(1.f, at(shade[k]) / 255.f)) : fill[k]; };
         GlVertex q{ x / (g_screenW * 0.5f) - 1.f, 1.f - y / (g_screenH * 0.5f), 0.f, 1.f, color(0), color(1), color(2), color(3), 0.f, 0.f, 0.f, 0.f };
         const float z = primZ ? (float)(g_primDepth >> 16) : at(depth);
-        q.z = std::max(-1.f, std::min(1.f, z / 16383.5f - 1.f));
+        q.z = std::max(-1.f, std::min(st.zStrict ? 1.f - 1.f / 8192.f : 1.f, z / 16383.5f - 1.f));
         if (useTexture) {
             float s = at(tex[0]) / 32.f, t = at(tex[1]) / 32.f;
             if (persp) {
@@ -2942,6 +2973,8 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                     for (int y = y0; y <= y1; ++y)
                         for (int x = x0; x <= x1; ++x)
                             writePixel16(const_cast<uint8_t*>(rdram), (uint32_t)x, (uint32_t)y, (uint16_t)((x & 1) ? g_fillWord : g_fillWord >> 16));
+                else if (cycleType() == 3u && g_fillWord == 0xFFFCFFFCu && g_colorWidth == g_screenWidth.load() && x1 >= x0 && y1 >= y0)
+                    pushDepthClear(frame, (float)x0, (float)y0, (float)x1 + 1.f, (float)y1 + 1.f);
                 continue;
             }
             g_stats.rects++;
@@ -2979,6 +3012,11 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             });
             if (cycleType() >= 2u) g_paintImage = painted;  // un relleno liso no cuenta como dibujo
         }
+    }
+    // Un borrado de la Z al final de la tarea no separa nada, y detras de el ya no se reconocia el borrado del
+    // framebuffer siguiente (abajo)
+    while (!rdpList && !frame.batches.empty() && frame.batches.back().st.zClear) {
+        frame.verts.resize((size_t)frame.batches.back().first); frame.batches.pop_back();
     }
     keepRenderedImage(frame, rdram);
     if (!rdpList) g_taskFullSync = sawFullSync || !cleanEnd;
@@ -3370,27 +3408,30 @@ void main(){
         // anteriores, que aqui ya no esta: a ellos no se les exige
         const bool onlyOnZ = !keepSurface && s.decal && s.depthCmp && !s.depthWrite && (s.blend == 1 || s.blend == 3);
         const bool clear0 = zMasked && s.depthCmp;  // donde hay marca de sombra la prueba falla
-        const int mode = s.zMask ? 1 : onlyOnZ ? 2 : s.depthWrite ? (clear0 ? 3 : 4) : (clear0 ? 5 : 0);
+        const int mode = s.zClear ? 6 : s.zMask ? 1 : onlyOnZ ? 2 : s.depthWrite ? (clear0 ? 3 : 4) : (clear0 ? 5 : 0);
         if (mode != stencilMode) {
             if (mode == 0) glDisable(GL_STENCIL_TEST);
             else {
                 glEnable(GL_STENCIL_TEST);
-                glStencilMask(mode == 1 ? 0x01u : 0x02u);
+                glStencilMask(mode == 1 ? 0x01u : mode == 6 ? 0x03u : 0x02u);
                 if (mode == 1) glStencilFunc(GL_ALWAYS, 1, 0xFFu);
+                else if (mode == 6) glStencilFunc(GL_ALWAYS, 0, 0xFFu);  // la Z recien borrada no tiene marcas
                 else if (mode == 2) glStencilFunc(GL_EQUAL, 2, 0x03u);
                 else if (mode == 3) glStencilFunc(GL_EQUAL, 2, 0x01u);
                 else if (mode == 4) glStencilFunc(GL_ALWAYS, 2, 0xFFu);
                 else glStencilFunc(GL_EQUAL, 0, 0x01u);
-                glStencilOp(GL_KEEP, GL_KEEP, mode == 1 || mode == 3 || mode == 4 ? GL_REPLACE : GL_KEEP);
+                glStencilOp(GL_KEEP, GL_KEEP, mode == 1 || mode == 3 || mode == 4 || mode == 6 ? GL_REPLACE : GL_KEEP);
             }
-            const bool wasMask = stencilMode == 1;
+            const bool wasMask = stencilMode == 1 || stencilMode == 6;
             stencilMode = mode;
-            if (mode == 1) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            if (mode == 1 || mode == 6) glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
             else if (wasMask) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         }
         if (s.zMask) zMasked = true;
+        else if (s.zClear) zMasked = false;
         if (!prev || s.depthTest != prev->depthTest) { if (s.depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); }
-        if (!prev || s.depthCmp != prev->depthCmp) glDepthFunc(s.depthCmp ? GL_LEQUAL : GL_ALWAYS);
+        if (!prev || s.depthCmp != prev->depthCmp || s.zStrict != prev->zStrict)
+            glDepthFunc(!s.depthCmp ? GL_ALWAYS : s.zStrict ? GL_LESS : GL_LEQUAL);
 #ifdef N64_WINDOWS
         // GL_DEPTH_CLAMP: evita recortar el cielo lejano sin Z-cmp, y lo cercano con los microcodigos .NoN (Top Gear
         // Rally contra un muro: media pantalla se quedaba sin pintar)
