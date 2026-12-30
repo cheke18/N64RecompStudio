@@ -46,6 +46,8 @@ struct DrawState {
     uint32_t convert;       // K4 y K5 de G_SETCONVERT, solo si el combinador los lee
     uint8_t screenTex;      // bit 0 = TEXEL0, bit 1 = TEXEL1 salen de lo que ya hay dibujado (ver ScreenLoad)
                             // 4 = lote vacio que guarda la superficie, 8 = TEXEL0 sale de lo guardado (ver ScreenCopy)
+                            // 16 = lo mismo con TEXEL1; 32 y 64 = TEXEL0 y TEXEL1 salen del cuadro anterior
+                            // 128 = la superficie guardada es la segunda
     uint8_t noNear;         // microcodigo .NoN: lo que queda por delante del plano cercano tambien se pinta
     bool operator==(const DrawState&) const = default;
 };
@@ -582,7 +584,10 @@ static bool customScreen(uint32_t right, uint32_t bottom, bool indexed) {
     if (indexed || g_colorWidth == 320u || g_colorWidth == 640u || right + last != g_colorWidth || bottom < 200u) return false;
     const uint32_t rows = g_viRows.load();
     if (g_colorWidth < 400u && (g_colorWidth != g_screenWidth.load() || rows + 8u < bottom + last || rows > bottom + last + 8u)) return false;
-    g_screenW = (float)g_colorWidth; g_screenH = (float)(bottom + last);
+    // Si el VI amplia solo una parte del ancho, la pantalla es esa parte (Mario Tennis: menus de 304 columnas en la imagen
+    // de 384, con X_SCALE 0x20E; salia una franja negra a la derecha)
+    g_screenW = (float)(g_colorWidth == g_screenWidth.load() ? visibleColumns(g_colorWidth) : g_colorWidth);
+    g_screenH = (float)(bottom + last);
     return true;
 }
 
@@ -607,11 +612,47 @@ static void loadLight(const uint8_t* r, uint32_t a, int slot) {
 
 // ---- TMEM y comandos de textura -------------------------------------------------------------
 
+static const uint8_t* g_taskRdram = nullptr;  // la de la tarea en curso
+static uint64_t hashRdram(const uint8_t* r, uint32_t at, uint32_t bytes);
+// Imagenes cuyos pixeles solo estan en la GPU y el juego vuelve a leer: las copias de la pantalla hechas en otras imagenes
+// (g_screenCopies) y el framebuffer de la entrega anterior (g_lastFrame). Valen mientras la CPU no escriba en su memoria, que
+// es lo que dice la suma (`unhashed`: recien copiada, aun sin sumar). Las copias son dos porque Mario Tennis tiene a la vez
+// la de sus barridos (una imagen libre) y otra en la de profundidad, que solo dura la tarea (la cara del cartel REPLAY).
+// `background`: hecha con fondos S2DEX (Majora's Mask), que solo la releen fondos
+struct GpuImage { uint32_t image = 0, rows = 0, checked = 0; uint64_t hash = 0; bool unhashed = false, valid = false; uint32_t task = 0; bool depth = false, background = false; };
+static GpuImage g_screenCopies[2], g_lastFrame;
+static GpuImage* screenCopyOf(uint32_t image) {
+    for (GpuImage& kept : g_screenCopies) if (image && kept.image == image) return &kept;
+    return nullptr;
+}
+static int screenCopySlot(uint32_t image) {  // la suya, o la que lleva mas tiempo sin copiarse
+    if (const GpuImage* kept = screenCopyOf(image)) return (int)(kept - g_screenCopies);
+    return g_screenCopies[1].image && g_screenCopies[1].task >= g_screenCopies[0].task ? 0 : g_screenCopies[0].image ? 1 : 0;
+}
+static uint64_t gpuImageHash(const uint8_t* r, const GpuImage& kept) {  // sin la ultima linea, como imageHash
+    return hashRdram(r, kept.image, g_screenWidth.load() * (kept.rows - 1u) * 2u);
+}
 // El juego carga en la TMEM un trozo del framebuffer que esta dibujando y lo vuelve a pintar (Mario Tennis: los brillos de la
 // pelota y de los golpes son rectangulos con la propia pantalla como TEXEL1). La GPU no deja esos pixeles en la RDRAM, de
 // donde salian bloques de basura: esas texturas se toman de una copia de la superficie. Por palabra de TMEM se guarda de que
-// punto de la pantalla viene su primera fila
-struct ScreenLoad { uint32_t image; uint16_t x, y; };
+// punto de la pantalla viene su primera fila y de que copia: 0 la que se esta dibujando, 1 y 3 las guardadas, 2 el cuadro
+// anterior
+struct ScreenLoad { uint32_t image; uint16_t x, y; uint8_t source; };
+// Carga de una de esas imagenes. El mismo Mario Tennis pinta asi sus transiciones (el cartel REPLAY y los barridos leen la
+// pantalla copiada) y la estela de la repeticion (el cuadro anterior encima, al 14 %): salia lo que hubiera antes en esa
+// memoria, como la imagen fantasma del menu
+static ScreenLoad gpuImageLoad(const uint8_t* r, GpuImage& kept, uint8_t source) {
+    const uint32_t width = g_screenWidth.load();
+    if (!kept.image || kept.background || (kept.depth && kept.task != g_parseFrame) || kept.image == g_colorImg || g_colorWidth != width
+        || g_loadFrom < kept.image || !r) return {};
+    const uint32_t pixel = (g_loadFrom - kept.image) / 2u;
+    if (pixel / width >= kept.rows || pixel % width >= (uint32_t)g_screenW) return {};
+    if (kept.checked != g_parseFrame) {  // la suma una vez por tarea: una transicion carga cientos de trozos
+        kept.checked = g_parseFrame;
+        kept.valid = kept.unhashed || gpuImageHash(r, kept) == kept.hash;
+    }
+    return kept.valid ? ScreenLoad{ kept.image, (uint16_t)(pixel % width), (uint16_t)(pixel / width), source } : ScreenLoad{};
+}
 static ScreenLoad g_tmemScreen[512];  // image = 0: la palabra trae datos de la RDRAM
 // De que imagen de la RDRAM viene cada palabra de TMEM: una copia 1:1 puede cargar despues otra textura para TEXEL1
 // (Majora's Mask repone el fondo de la pausa junto a la cobertura guardada)
@@ -624,7 +665,12 @@ static void noteTmemLoad(uint32_t word, uint32_t words, bool fromImage) {
     if (fromImage && g_color16 && g_timgSiz == 2u && g_timgWidth == width && (float)width >= g_screenW && g_colorImg != g_depthImg
         && g_colorImg != g_lastDepthImg && g_loadFrom >= g_colorImg) {
         const uint32_t pixel = (g_loadFrom - g_colorImg) / 2u;
-        if (pixel % width < (uint32_t)g_screenW && pixel / width < (uint32_t)g_screenH && shownImage(g_colorImg)) load = { g_colorImg, (uint16_t)(pixel % width), (uint16_t)(pixel / width) };
+        if (pixel % width < (uint32_t)g_screenW && pixel / width < (uint32_t)g_screenH && shownImage(g_colorImg)) load = { g_colorImg, (uint16_t)(pixel % width), (uint16_t)(pixel / width), 0 };
+    }
+    if (fromImage && !load.image && g_color16 && g_timgSiz == 2u && g_timgWidth == g_screenWidth.load() && g_colorImg != g_depthImg) {
+        load = gpuImageLoad(g_taskRdram, g_screenCopies[0], 1);
+        if (!load.image) load = gpuImageLoad(g_taskRdram, g_screenCopies[1], 3);
+        if (!load.image) load = gpuImageLoad(g_taskRdram, g_lastFrame, 2);
     }
     for (uint32_t i = word; i < 512u && i - word < words; ++i) {
         g_tmemScreen[i] = load;
@@ -635,7 +681,13 @@ static void noteTmemLoad(uint32_t word, uint32_t words, bool fromImage) {
 static const ScreenLoad* screenTile(int tile) {
     const TileDesc& t = g_tiles[tile & 7];
     const ScreenLoad& load = g_tmemScreen[t.tmem & 511u];
-    return t.fmt == 0 && t.siz == 2 && load.image != 0 && load.image == g_colorImg ? &load : nullptr;
+    return t.fmt == 0 && t.siz == 2 && load.image != 0 && (load.source == 0) == (load.image == g_colorImg) ? &load : nullptr;
+}
+// Bits de DrawState::screenTex para la unidad `unit` (0 = TEXEL0, 1 = TEXEL1)
+static uint8_t screenBits(const ScreenLoad* load, int unit) {
+    if (!load) return 0;
+    static const uint8_t kBits[4][2] = { { 1, 2 }, { 8, 16 }, { 32, 64 }, { 8 | 128, 16 | 128 } };
+    return kBits[load->source][unit];
 }
 
 static void tmemCopy(const uint8_t* r, uint32_t src, uint32_t dst, uint32_t bytes) {
@@ -1291,7 +1343,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
         }
         st.tex = g_curTex; g_stats.texTris++;
         if (screen1) {
-            st.screenTex |= 2;
+            st.screenTex |= screenBits(screen1, 1);
             const TileDesc& t1 = g_tiles[(g_texTile + 1) & 7];
             const float s1 = shiftScale(t1.shifts), t12 = shiftScale(t1.shiftt), half1 = linearFilter() ? 0.5f : 0.f;
             for (GlVertex& q : v) {
@@ -1315,7 +1367,7 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
                 q.v = 1.f - (screen0->y + q.v * g_texH) / g_screenH;
             }
         }
-        if (screen0) st.screenTex |= 1;
+        st.screenTex |= screenBits(screen0, 0);
     }
     if (scratchImage()) rasterScratch(st, v);
     else appendVerts(f, st, v, 3, clipToViewport(g_scissor));
@@ -1361,7 +1413,6 @@ struct RenderedImage {
 static RenderedImage g_rendered[6];
 static size_t g_imageFrom = 0;  // primer vertice dibujado en la imagen de color actual
 static bool g_fbCopies = false;   // el juego copia framebuffers enteros con el RDP: se guarda lo dibujado en ellos
-static const uint8_t* g_taskRdram = nullptr;  // la de la tarea en curso
 
 static bool renderTarget(uint32_t image) {  // el VI no ha leido de ella hace poco
     for (const auto& origin : g_shownOrigins) { const uint32_t at = origin.load(); if (at >= image && at - image < 0x1000u) return false; }
@@ -1390,6 +1441,8 @@ static uint64_t imageHash(const uint8_t* r, const RenderedImage& kept) {
 static void keepRenderedImage(const FrameBuild& f, const uint8_t* r) {
     for (RenderedImage& kept : g_rendered)
         if (kept.unhashed) { kept.hash = imageHash(r, kept); kept.unhashed = false; }
+    for (GpuImage& kept : g_screenCopies)
+        if (kept.unhashed) { kept.hash = gpuImageHash(r, kept); kept.unhashed = false; }
     const uint32_t image = g_colorImg, width = g_colorWidth, rows = (uint32_t)std::max(0, std::min(g_scissorPx.y1, 480));
     if (f.verts.size() <= g_imageFrom) return;  // no se ha dibujado nada
     for (RenderedImage& kept : g_rendered)  // otra tarea dibuja en ella: lo guardado ya no es lo que contiene
@@ -1490,6 +1543,11 @@ static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, fl
     if (t.fmt != 0 || t.siz != 2 || source.siz != 2 || g_colorWidth != source.width || blendsWithMemory()) return false;
     const bool whole = source.width == g_screenWidth.load() && x1 - x0 >= (float)source.width - 16.f;  // franjas de la pantalla
     if (whole && g_colorImg != g_timgAddr && !renderTarget(g_timgAddr)) g_fbCopies = true;
+    // Los trozos sueltos de la pantalla copiada (barridos) no se reponen: juntos solo se sabria recortar a la caja que los
+    // encierra. Salen de la superficie guardada
+    if (!whole)
+        for (const GpuImage& copy : g_screenCopies)
+            if (copy.image && !copy.background && source.addr >= copy.image && source.addr - copy.image < source.width * copy.rows * 2u) return false;
     const int64_t from = (int64_t)source.addr + ((int64_t)(t0 - t.ult / 4.f) * source.width + (int64_t)(s0 - t.uls / 4.f)) * 2;
     for (RenderedImage& kept : g_rendered) {
         if (!kept.image || kept.width != source.width || g_colorImg == kept.image || y0 >= (float)kept.rows
@@ -1738,6 +1796,13 @@ static void offscreenTexRect(const uint8_t* r, uint32_t w0, uint32_t w1, uint32_
     const int left = std::max((int)x0, g_scissorPx.x0), right = std::min({ (int)std::ceil(x1), (int)g_colorWidth, g_scissorPx.x1 });
     const int top = std::max((int)y0, g_scissorPx.y0), bottom = std::min({ (int)std::ceil(y1), 1024, g_scissorPx.y1 });
     flushOffFill(ram);  // el fondo, solo en imagenes que se componen asi
+    // Si es la copia de la pantalla, se vuelve a sumar al dejarla: Mario Tennis la difumina despues con dos pasadas
+    // translucidas desplazadas un pixel (la superficie guardada se queda sin ese difuminado). En la de profundidad, un
+    // rectangulo estrecho es el lienzo de los destellos: ahi ya no esta la copia
+    if (GpuImage* kept = screenCopyOf(g_colorImg); kept && !kept->background) {
+        if (kept->depth && ((w0 >> 14) & 0x3FFu) - ((w1 >> 14) & 0x3FFu) + 16u < g_screenWidth.load()) *kept = {};
+        else kept->unhashed = true;
+    }
     const int tile = (int)((w1 >> 24) & 7u);
     const float s0 = (int16_t)(st0 >> 16) / 32.f, t0 = (int16_t)(st0 & 0xFFFFu) / 32.f;
     const float dsdx = (int16_t)(step >> 16) / 1024.f / (cyc == 2u ? 4.f : 1.f), dtdy = (int16_t)(step & 0xFFFFu) / 1024.f;
@@ -1846,6 +1911,23 @@ static void mirrorFill(const uint8_t* r, float x0, float y0, float x1, float y1)
         }
 }
 
+// La superficie se copia una vez para todos los lotes seguidos que la leen. Si un rectangulo pisa a otro de la tanda, hay
+// que rehacerla (un lote vacio la corta): la consola lee ya pintado lo anterior, y en las estelas de brillos de Mario
+// Tennis cada cuadrado borraba los de debajo con el fondo sin ellos
+struct ScreenRead { float x0, y0, x1, y1; };
+static std::vector<ScreenRead> g_screenRun;
+static void cutScreenRun(FrameBuild& f, float x0, float y0, float x1, float y1) {
+    if (f.batches.empty() || !(f.batches.back().st.screenTex & 3)) g_screenRun.clear();
+    else
+        for (const ScreenRead& r : g_screenRun)
+            if (x0 < r.x1 && x1 > r.x0 && y0 < r.y1 && y1 > r.y0) {
+                f.batches.push_back({ (GLint)f.verts.size(), 0, DrawState{} });
+                g_screenRun.clear();
+                break;
+            }
+    g_screenRun.push_back({ x0, y0, x1, y1 });
+}
+
 // G_TEXRECT / G_TEXRECTFLIP: rectangulo 2D con textura (textos y HUD). `st0` = S,T iniciales (S10.5) y
 // `step` = DsDx,DtDy (S5.10); en FLIP la S avanza en vertical y la T en horizontal.
 static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint32_t step, bool flip) {
@@ -1884,7 +1966,7 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
         const float alongEnd = flip ? y1 - y0 : x1 - x0, acrossEnd = flip ? x1 - x0 : y1 - y0;
         screen0 = screenTile(tile);
         if (two) screen1 = screenTile((tile + 1) & 7);
-        st.screenTex = (uint8_t)((screen0 ? 1 : 0) | (screen1 ? 2 : 0));
+        st.screenTex = (uint8_t)(screenBits(screen0, 0) | screenBits(screen1, 1));
         if (two && !screen1) {
             st.tex1 = resolveTexture((tile + 1) & 7, !linear);
             tex1W = g_texW; tex1H = g_texH;
@@ -1902,6 +1984,7 @@ static void texRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0, uint3
     // La N64 muestrea en la esquina del pixel y GL en su centro
     const float offS = linear ? 0.5f - 0.5f * dsdx : 0.f, offT = linear ? 0.5f - 0.5f * dtdy : 0.f;
     g_stats.rects++;
+    if (st.screenTex & 3) cutScreenRun(f, x0, y0, x1, y1);
     pushRect(f, st, x0, y0, x1, y1, [&](float x, float y) {
         const float along = flip ? y - y0 : x - x0, across = flip ? x - x0 : y - y0;
         float u = 0.f, v = 0.f, u1 = 0.f, v1 = 0.f;
@@ -1940,7 +2023,27 @@ static bool restoreTexRect(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0
 
 // El juego copia con un fondo lo que hay en pantalla a otra imagen y despues lo pinta encogido o desplazado (Majora's Mask
 // al amanecer). La GPU no deja esos pixeles en la RDRAM y salian bloques blancos: se guarda la superficie y se pinta esa copia
-static struct { uint32_t image = 0; uint64_t hash = 0; } g_screenCopy;
+static void saveSurface(FrameBuild& f, int slot) {
+    DrawState mark{}; mark.screenTex = (uint8_t)(4 | (slot ? 128 : 0));
+    if (f.batches.empty() || !(f.batches.back().st == mark) || (size_t)f.batches.back().first != f.verts.size())
+        f.batches.push_back({ (GLint)f.verts.size(), 0, mark });
+}
+// Lo mismo hecho con rectangulos: franjas del ancho de la pantalla, en el mismo sitio, de la imagen recien dibujada a otra
+static void noteScreenCopy(FrameBuild& f, uint32_t w0, uint32_t w1, uint32_t st0) {
+    const uint32_t width = g_screenWidth.load(), rows = (uint32_t)g_screenH;
+    if (!g_color16 || g_colorWidth != width || !g_colorImg || !g_drawImage || g_colorImg == g_drawImage
+        || mirrorScreen() || rows < 2u || g_colorImg + (uint64_t)width * rows * 2u > 0x00800000u) return;
+    const float x0 = ((w1 >> 12) & 0xFFFu) / 4.f, y0 = (w1 & 0xFFFu) / 4.f, x1 = ((w0 >> 12) & 0xFFFu) / 4.f;
+    if (x1 - x0 < (float)width - 16.f) return;
+    const TileDesc& t = g_tiles[(w1 >> 24) & 7u];
+    const TmemSource& source = g_tmemSource[t.tmem & 511u];
+    const int64_t from = (int64_t)source.addr + ((int64_t)((int16_t)(st0 & 0xFFFFu) / 32.f - t.ult / 4.f) * source.width
+                                                 + (int64_t)((int16_t)(st0 >> 16) / 32.f - t.uls / 4.f)) * 2;
+    if (source.width != width || from != (int64_t)g_drawImage + ((int64_t)y0 * width + (int64_t)x0) * 2) return;
+    const int slot = screenCopySlot(g_colorImg);
+    saveSurface(f, slot);
+    g_screenCopies[slot] = { g_colorImg, rows, 0, 0, true, false, g_parseFrame, g_colorImg == g_depthImg || g_colorImg == g_lastDepthImg };
+}
 
 // S2DEX2 G_BG_COPY / G_BG_1CYC: un fondo (uObjBg) tomado de la RDRAM. Se dibuja por franjas que caben en la TMEM,
 // con la misma decodificacion que el resto de texturas. Resident Evil 2 pinta asi sus escenarios
@@ -1966,13 +2069,14 @@ static void drawBackground(FrameBuild& f, const uint8_t* r, uint32_t bg, bool co
     if (wholeImage && image && image + (uint64_t)imageBytes <= 0x00800000u) {
         if (oneToOne && g_color16 && g_colorWidth == screenWidth && g_colorImg && g_colorImg != image && shownImage(image)
             && !shownImage(g_colorImg) && g_colorImg + (uint64_t)imageBytes <= 0x00800000u) {
-            DrawState mark{}; mark.screenTex = 4;
-            f.batches.push_back({ (GLint)f.verts.size(), 0, mark });
-            g_screenCopy = { g_colorImg, hashRdram(r, g_colorImg, imageBytes) };
-        } else if (!copy && !oneToOne && image == g_screenCopy.image && image != g_colorImg
-                   && hashRdram(r, image, imageBytes) == g_screenCopy.hash) {
+            const int slot = screenCopySlot(g_colorImg);
+            saveSurface(f, slot);
+            g_screenCopies[slot] = { g_colorImg, (uint32_t)height, 0, 0, false, false, g_parseFrame, false, true };
+            g_screenCopies[slot].hash = gpuImageHash(r, g_screenCopies[slot]);
+        } else if (!copy && !oneToOne && image != g_colorImg && screenCopyOf(image)
+                   && gpuImageHash(r, *screenCopyOf(image)) == screenCopyOf(image)->hash) {
             DrawState st = rdpState();
-            st.screenTex = 8;
+            st.screenTex = (uint8_t)(screenCopyOf(image) == &g_screenCopies[1] ? 8 | 128 : 8);
             pushRect(f, st, frameX, frameY, frameX + frameW, frameY + frameH, [&](float x, float y) {
                 GlVertex q = screenVertex(x, y, 1.f, 1.f, 1.f, (x - frameX) * scaleX / g_screenW, 1.f - (y - frameY) * scaleY / g_screenH);
                 noShade(q);
@@ -2674,6 +2778,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             auto isHalf = [](uint32_t c) { return c == 0xB4u || c == 0xB3u || c == 0xB2u || c == 0xE1u || c == 0xF1u; };
             if (pc + 16 <= 0x00800000u && isHalf(command(pc) >> 24) && isHalf(command(pc + 8) >> 24)) {
                 const bool readback = screenReadback();
+                if (readback && op == 0xE4u) noteScreenCopy(frame, w0, w1, command(pc + 4));
                 if (readback && g_colorImg != g_depthImg && !g_screenTris && !g_lastScreenTris) g_mirrorScreen = true;
                 // Copiar a la imagen de profundidad (el Z guardado de un decorado) no pinta nada en pantalla
                 const bool toDepth = g_depthImg && g_colorImg == g_depthImg && !readback && !shownImage(g_colorImg);
@@ -2682,9 +2787,10 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
                          && !(op == 0xE4u && restoreTexRect(frame, w0, w1, command(pc + 4), command(pc + 12))) && !readback)
                     texRect(frame, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 // Un rectangulo pequeno en la imagen Z es un lienzo auxiliar que luego se lee como textura (los destellos de
-                // Mario Tennis, que mezclan ese lienzo con la pantalla): se escribe en la RDRAM, como hace el RDP
+                // Mario Tennis, que mezclan ese lienzo con la pantalla): se escribe en la RDRAM, como hace el RDP. Los de las
+                // repeticiones llegan a 176x147; con el limite en 128 se veia lo que hubiera antes en esa memoria
                 const bool zScratch = toDepth && cycleType() < 2u
-                    && ((w0 >> 14) & 0x3FFu) - ((w1 >> 14) & 0x3FFu) <= 128u && ((w0 >> 2) & 0x3FFu) - ((w1 >> 2) & 0x3FFu) <= 128u;
+                    && ((w0 >> 14) & 0x3FFu) - ((w1 >> 14) & 0x3FFu) <= 256u && ((w0 >> 2) & 0x3FFu) - ((w1 >> 2) & 0x3FFu) <= 256u;
                 if (offscreenImage() || readback || mirrorScreen() || zScratch) offscreenTexRect(rdram, w0, w1, command(pc + 4), command(pc + 12), op == 0xE5u);
                 g_isRect = false;                                  // reset del rastreador despues de dibujar el rectangulo
                 pc += 16;
@@ -2727,7 +2833,18 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xFEu) g_lastDepthImg = g_depthImg = resolveAddr(w1);  // G_SETZIMG
         else if (op == 0xF6u) {
             // Un FILLRECT sobre el Z-buffer es el borrado de profundidad: lo hace glClear, no se dibuja
-            if (g_depthImg != 0 && g_colorImg == g_depthImg) { g_stats.zClears++; continue; }
+            if (g_depthImg != 0 && g_colorImg == g_depthImg) {
+                g_stats.zClears++;
+                // Uno pequeno y con otro color limpia un lienzo auxiliar (ver zScratch): Mario Tennis borra asi el de sus
+                // destellos, y sin escribirlo quedaban debajo restos (recuadros azules o blancos sobre el jugador)
+                const int x0 = std::max((int)((w1 >> 14) & 0x3FFu), g_scissorPx.x0), x1 = std::min((int)((w0 >> 14) & 0x3FFu), g_scissorPx.x1 - 1);
+                const int y0 = std::max((int)((w1 >> 2) & 0x3FFu), g_scissorPx.y0), y1 = std::min((int)((w0 >> 2) & 0x3FFu), g_scissorPx.y1 - 1);
+                if (cycleType() == 3u && g_color16 && g_fillWord != 0xFFFCFFFCu && x1 - x0 < 256 && y1 - y0 < 256)
+                    for (int y = y0; y <= y1; ++y)
+                        for (int x = x0; x <= x1; ++x)
+                            writePixel16(const_cast<uint8_t*>(rdram), (uint32_t)x, (uint32_t)y, (uint16_t)((x & 1) ? g_fillWord : g_fillWord >> 16));
+                continue;
+            }
             g_stats.rects++;
             float x1=((w0>>12)&0xFFFu)/4.f, y1=(w0&0xFFFu)/4.f; const float x0=((w1>>12)&0xFFFu)/4.f, y0=(w1&0xFFFu)/4.f;
             if (cycleType() == 3u && offscreenImage()) g_offFill = { g_colorImg, g_fillWord,
@@ -2820,6 +2937,14 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             g_submittedRetain = false;
         }
         g_frameCv.notify_one();
+        // Lo que se acaba de entregar es el "cuadro anterior" de la tarea siguiente (ver ScreenLoad)
+        g_lastFrame = {};
+        const uint32_t width = g_screenWidth.load(), rows = (uint32_t)g_screenH;
+        if (!g_splitFrames && !mirrorScreen() && g_drawImage && g_drawImage != g_depthImg && rows > 1u && shownImage(g_drawImage)
+            && g_drawImage + (uint64_t)width * rows * 2u <= 0x00800000u) {
+            g_lastFrame = { g_drawImage, rows, 0, 0, false, false };
+            g_lastFrame.hash = gpuImageHash(rdram, g_lastFrame);
+        }
         uint32_t dc = ++g_drawCalls;
         static size_t s_maxTris = 0; bool newMax = nTris > s_maxTris; if (newMax) s_maxTris = nTris;
         if (!(dc > 5) || (dc % 120 == 0) || newMax)
@@ -2912,9 +3037,10 @@ extern "C" void rcp_hle_render_gl(int viewportW, int viewportH) {
     static GLint uTex = -1, uCc = -1, uAc = -1, uCc2 = -1, uAc2 = -1, uCycle = -1, uPrim = -1, uEnv = -1, uAlphaTest = -1;
     static GLint uTex1 = -1, uTwo = -1, uFog = -1, uFogColor = -1, uLod = -1, uK = -1, uKeyScale = -1, uKeyCenter = -1, uScreen = -1, uNoise = -1;
     static GLuint s_screenFbo = 0, s_screenTex = 0;  // copia de la superficie para las texturas que salen de ella
-    static GLuint s_savedFbo = 0, s_savedTex = 0;    // la que el juego guardo para pintarla mas tarde (ScreenCopy)
+    static GLuint s_savedFbo[2] = {}, s_savedTex[2] = {};  // las que el juego guardo para pintarlas mas tarde (ScreenCopy)
+    static GLuint s_prevFbo = 0, s_prevTex = 0;      // el cuadro anterior, si el nuevo lo lee
     if (g_glLost.exchange(false)) {  // contexto EGL nuevo: los objetos anteriores ya no existen
-        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_screenFbo = s_screenTex = 0; s_savedFbo = s_savedTex = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
+        g_rcpProg = g_rcpVao = g_rcpVbo = 0; s_screenFbo = s_screenTex = 0; s_savedFbo[0] = s_savedFbo[1] = s_savedTex[0] = s_savedTex[1] = 0; s_prevFbo = s_prevTex = 0; s_fboW = 0; s_fboRenderedSeq = 0; s_drawFbo = s_resFbo = s_colorRbo = s_depthRbo = s_resTex = 0; s_fboW = 0; s_vboCap = 0; s_uploadedSeq = 0; s_batches.clear();
         s_glTex.clear(); s_glVersion.clear(); s_whiteTex = 0;
     }
     GLint prevVao = 0; glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
@@ -3048,8 +3174,12 @@ void main(){
         if (s_resTex) { glDeleteRenderbuffers(1, &s_resTex); s_resTex = 0; }
         if (s_screenFbo) { glDeleteFramebuffers(1, &s_screenFbo); s_screenFbo = 0; }
         if (s_screenTex) { glDeleteTextures(1, &s_screenTex); s_screenTex = 0; }
-        if (s_savedFbo) { glDeleteFramebuffers(1, &s_savedFbo); s_savedFbo = 0; }
-        if (s_savedTex) { glDeleteTextures(1, &s_savedTex); s_savedTex = 0; }
+        for (int i = 0; i < 2; ++i) {
+            if (s_savedFbo[i]) { glDeleteFramebuffers(1, &s_savedFbo[i]); s_savedFbo[i] = 0; }
+            if (s_savedTex[i]) { glDeleteTextures(1, &s_savedTex[i]); s_savedTex[i] = 0; }
+        }
+        if (s_prevFbo) { glDeleteFramebuffers(1, &s_prevFbo); s_prevFbo = 0; }
+        if (s_prevTex) { glDeleteTextures(1, &s_prevTex); s_prevTex = 0; }
     }
     if (!s_drawFbo && glGenFramebuffers) {
         glGenFramebuffers(1, &s_drawFbo);
@@ -3081,6 +3211,27 @@ void main(){
     // Ruido del combinador: a la resolucion de la consola y distinto en cada entrega
     glUniform4f(uNoise, 320.f / (float)vw, (float)(s_uploadedSeq % 61u), 0.f, 0.f);
     glDepthMask(GL_TRUE); glClearDepthf(1.f); glStencilMask(0xFFu); glClearStencil(0);
+    GLuint boundTex = ~0u;
+    auto copySurface = [&](GLuint& fbo, GLuint& copy) {
+        if (!fbo) {
+            glGenTextures(1, &copy); glBindTexture(GL_TEXTURE_2D, copy);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, copy, 0);
+            boundTex = ~0u;
+        }
+        glDisable(GL_SCISSOR_TEST);  // tambien recorta las copias
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, s_drawFbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_drawFbo);
+        glEnable(GL_SCISSOR_TEST);
+    };
+    // Antes de borrar, la superficie aun tiene el cuadro anterior
+    if (useFbo && glBlitFramebuffer && s_fboRenderedSeq != 0 && s_fboRenderedSeq != s_uploadedSeq)
+        for (const DrawBatch& b : s_batches)
+            if (b.st.screenTex & (32 | 64)) { copySurface(s_prevFbo, s_prevTex); glDisable(GL_SCISSOR_TEST); break; }
     // Conservando la superficie, cada entrega se dibuja una sola vez (lo translucido se acumularia) y sin borrar el color
     const bool keep = useFbo && s_retain && s_fboRenderedSeq != 0;
     const bool redraw = !keep || s_fboRenderedSeq != s_uploadedSeq;
@@ -3090,7 +3241,6 @@ void main(){
     auto color = [](GLint loc, uint32_t c) { glUniform4f(loc, ((c>>24)&255u)/255.f, ((c>>16)&255u)/255.f, ((c>>8)&255u)/255.f, (c&255u)/255.f); };
     // Solo se cambia en GL lo que difiere del lote anterior
     const DrawState* prev = nullptr;
-    GLuint boundTex = ~0u;
     // En la N64 las calcomanias pasan la prueba de profundidad contra la superficie que cubren; en GL hay que
     // adelantarlas un poco para que no se alternen con ella (parpadeo)
     glPolygonOffset(-2.0f, -2.0f);
@@ -3102,24 +3252,9 @@ void main(){
     bool screenStale = true;  // hay dibujo posterior a la ultima copia de la superficie
     if (redraw) for (const DrawBatch& b : s_batches) {
         const DrawState& s = b.st;
-        auto copySurface = [&](GLuint& fbo, GLuint& copy) {
-            if (!fbo) {
-                glGenTextures(1, &copy); glBindTexture(GL_TEXTURE_2D, copy);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, copy, 0);
-                boundTex = ~0u;
-            }
-            glDisable(GL_SCISSOR_TEST);  // tambien recorta las copias
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, s_drawFbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-            glBlitFramebuffer(0, 0, fbW, fbH, 0, 0, fbW, fbH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            glBindFramebuffer(GL_FRAMEBUFFER, s_drawFbo);
-            glEnable(GL_SCISSOR_TEST);
-        };
+        if (!b.count && !(s.screenTex & 4)) { screenStale = true; continue; }  // corte de tanda (cutScreenRun)
         if (s.screenTex & 4) {
-            if (useFbo && glBlitFramebuffer) copySurface(s_savedFbo, s_savedTex);
+            if (useFbo && glBlitFramebuffer) copySurface(s_savedFbo[s.screenTex >> 7], s_savedTex[s.screenTex >> 7]);
             continue;
         }
         // Una copia vale para todos los lotes seguidos que leen de la pantalla
@@ -3184,17 +3319,21 @@ void main(){
         if (!prev || s.keyCenter != prev->keyCenter) color(uKeyCenter, s.keyCenter);
         if (!prev || s.alphaTest != prev->alphaTest) glUniform1i(uAlphaTest, s.alphaTest);
         const int idx = s.tex - 1;
-        const GLuint tex = (s.screenTex & 8) && s_savedTex ? s_savedTex
+        const GLuint saved = s_savedTex[s.screenTex >> 7];
+        const GLuint tex = (s.screenTex & 8) && saved ? saved
+            : (s.screenTex & 32) && s_prevTex ? s_prevTex
             : (s.screenTex & 1) && s_screenTex ? s_screenTex
             : (idx >= 0 && (size_t)idx < s_glTex.size() && s_glTex[idx]) ? s_glTex[idx] : s_whiteTex;
         if (tex != boundTex) { glBindTexture(GL_TEXTURE_2D, tex); boundTex = tex; }
         if (!prev || s.tex1 != prev->tex1 || s.screenTex != prev->screenTex) {
             const int idx1 = s.tex1 - 1;
-            const GLuint second = (s.screenTex & 2) ? s_screenTex : (idx1 >= 0 && (size_t)idx1 < s_glTex.size()) ? s_glTex[idx1] : 0u;
+            const GLuint second = (s.screenTex & 16) && s_savedTex[s.screenTex >> 7] ? s_savedTex[s.screenTex >> 7]
+                : (s.screenTex & 64) && s_prevTex ? s_prevTex
+                : (s.screenTex & 2) ? s_screenTex : (idx1 >= 0 && (size_t)idx1 < s_glTex.size()) ? s_glTex[idx1] : 0u;
             glUniform1i(uTwo, second != 0);
             if (second) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, second); glActiveTexture(GL_TEXTURE0); }
         }
-        if (!prev || s.screenTex != prev->screenTex) glUniform1i(uScreen, (s.screenTex & 3) | (s.screenTex >> 3));  // alfa opaco
+        if (!prev || s.screenTex != prev->screenTex) glUniform1i(uScreen, ((s.screenTex & (1 | 8 | 32)) ? 1 : 0) | ((s.screenTex & (2 | 16 | 64)) ? 2 : 0));  // alfa opaco
         if (!prev || s.fog != prev->fog) glUniform1i(uFog, s.fog);
         if (!prev || s.fogColor != prev->fogColor) color(uFogColor, s.fogColor);
         if (!prev || s.primLod != prev->primLod) glUniform1f(uLod, s.primLod / 255.f);

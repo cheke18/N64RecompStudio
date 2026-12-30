@@ -1691,3 +1691,10 @@ Grupos por firma (pendientes):
 
 ## 2026-12-29 - Forma de trabajo: sin regresiones por ahora (usuario)
 - Primero reparar todos los juegos, de uno en uno; las pruebas de cada uno se hacen despues. No correr la regresion de 4 juegos tras cada arreglo. No borrar ni deshacer las soluciones ya hechas para otros juegos.
+
+## 2026-12-29 - (175) Mario Tennis: imagen fantasma, brillos, franja negra y partidas que no se guardaban
+- **Fantasma, cartel REPLAY y barridos:** el juego relee copias de su pantalla y el cuadro anterior; esos pixeles solo estan en la GPU y salia memoria vieja. `rcp_hle.cpp` (`GpuImage`, `gpuImageLoad`, `noteScreenCopy`) los lee de superficies guardadas.
+- **Recuadros azules/blancos en los brillos:** el borrado del lienzo auxiliar no se escribia en RDRAM y el limite de lienzo era 128 (llegan a 176x147); rectangulos solapados no releian la pantalla (`cutScreenRun`). **Franja negra en menus:** ancho segun lo que amplia el VI (`customScreen`).
+- **No guardaba:** EEPROM de 16 Kbit declarada como 4 Kbit (sin ninguna lectura ni escritura). `main.cpp`: `NM8` en la lista. Comprobado: escribe `eeprom.bin` y lo carga en el segundo arranque.
+- Codigo compartido tocado: copia de pantalla (Majora), ancho en juegos con resolucion propia, rellenos sobre la imagen Z. Revisar esos al llegar a su grupo. Sin regresion de 4 juegos (orden del usuario).
+- **Pendiente:** un cierre 0xC0000374 a los 88 s (tambien visto en World Driver y Majora, causa sin saber); un cuadro con restos de estadio sobre REPLAY en la pista de Bowser, sin reproducir tras el cambio. En el paso 2, buscar otros juegos de 16 Kbit: sintoma "EEPROM estado: 4 Kbit" sin lecturas ni escrituras.
