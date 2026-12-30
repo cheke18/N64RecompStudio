@@ -1717,3 +1717,8 @@ Grupos por firma (pendientes):
 - 30 fps estables (minimo 29), sin huecos de audio en partida ni cierres en unas 30 ejecuciones; imagen igual que con `N64_LLE=1` en 12 momentos. Los 20 fps y cortes antiguos no se reprodujeron (probablemente el PC cargado; no demostrado).
 - **Pendiente de fidelidad (codigo compartido):** el remuestreo de `audio_hle.cpp` usa interpolacion cubica en vez de la tabla de 4 puntos del microcodigo (difiere hasta ~3100 de 32767; con la tabla, 4 o menos). Verlo en el paso de audio (GoldenEye y 1080).
 - Sin verificar: mas alla de la primera zona, recuperar progreso del Controller Pak, Android/Quest.
+
+## 2026-12-30 - (179) Cierre 0xC0000374: investigado, causa sin demostrar
+- Volcados de A Bug s Life y Majora detectan dentro de la lista de dispositivos de dinput (`joyGetPosEx`); Mario Tennis en `trimTextureCache` y World Driver en el thread pool. Los volcados de Windows no guardan la memoria dinamica. NFXE es otro fallo (0xC0000005).
+- El sondeo de mandos queda descartado (miles de reconstrucciones forzadas sin corrupcion). No se reprodujo en 16 pasadas (cdb, paginas guarda y normal) en Mario Tennis y A Bug s Life.
+- Nuevo `scripts/capturar_monton.ps1`: ejecuta un port bajo cdb y, si se rompe, guarda volcado completo (no subir: lleva memoria del juego). Usarlo en las pruebas hasta cazarlo.
