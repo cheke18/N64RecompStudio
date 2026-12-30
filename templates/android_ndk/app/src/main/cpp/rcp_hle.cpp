@@ -101,6 +101,8 @@ static uint8_t g_tmem[65536];
 static uint32_t g_tmemBigAt = ~0u;       // direccion (palabras) de la ultima carga mayor que la TMEM
 static uint32_t g_tmemReadMask = 4095u;  // lo que se lee al decodificar la textura en curso
 static uint8_t g_tmemRaw[512];  // palabra cargada con LoadBlock dxt=0: sus filas impares siguen intercambiadas
+static uint16_t g_tmemDxt[512];  // palabra cargada con LoadBlock: su dxt (0 = no) y si le toco linea impar al cargar
+static uint8_t g_tmemOdd[512];
 static uint16_t g_tlut[256];
 static TileDesc g_tiles[8];
 static uint32_t g_timgAddr = 0, g_timgWidth = 1;
@@ -377,9 +379,64 @@ static void shadeVertex(float tx, float ty, float tz, float& r, float& g, float&
 static bool g_pdVtx = false;
 static uint32_t g_pdColorBase = 0;
 // Conker's Bad Fur Day (F3DEXBG, sobre F3DEX2): las normales X,Y van en una tabla aparte (orden G_MOVEMEM 14), la Z en el
-// campo `flag` del vertice y el color del vertice sigue siendo un color. Sus luces son puntuales y aun no se calculan
-static bool g_cbfd = false;
+// campo `flag` del vertice y el color del vertice sigue siendo un color, que la luz multiplica
+static bool g_cbfd = false, g_cbfdBg = false;
 static uint32_t g_cbfdNormals = 0;
+// Sus luces, como quedan en la DMEM desde 0x260: ranuras de 48 bytes (color; direccion en 8..10; fuerza en 12; posicion
+// s16 x, y, z, w en 32). La 0 y la 1 son los ejes de reflejo, de la 2 a la n las puntuales, la n+1 la direccional y la n+2
+// la ambiente. g_cbfdCoord es lo que escribe G_MOVEWORD 0x10: escala (enteros y fracciones) y desplazamiento de x, y, z, w
+static uint8_t g_cbfdLightRam[14 * 48] = {}, g_cbfdCoord[48] = {};
+static uint32_t g_cbfdLights = 0;  // n
+
+// Coseno de su F3DEX.NoN: la direccion pasa a coordenadas del modelo en coma fija y se normaliza truncando los cuadrados,
+// y la normal entra cruda (-128..127). Con matrices muy pequenas (los logotipos) la direccion sale corta, como en consola
+static float cbfdDot(float dx, float dy, float dz, const float* normal) {
+    const float* m = g_mvStack[g_mvTop];
+    const float t[3] = { std::floor((m[0]*dx + m[1]*dy + m[2]*dz) * 256.f), std::floor((m[4]*dx + m[5]*dy + m[6]*dz) * 256.f),
+                         std::floor((m[8]*dx + m[9]*dy + m[10]*dz) * 256.f) };
+    float len2 = 0.f;
+    for (int k = 0; k < 3; ++k) len2 += std::floor(t[k] * t[k] / 65536.f);
+    const float len = 2.f * std::sqrt(std::max(1.f, len2));
+    float sum = 0.f;
+    for (int k = 0; k < 3; ++k) sum += normal[k] * std::max(-128.f, std::min(127.f, std::floor(t[k] / len)));
+    return sum / 16384.f;
+}
+
+// El vertice se ilumina segun su posicion de recorte pasada por g_cbfdCoord: cada puntual da su color entero hasta
+// 2048 * fuerza / distancia^2 y con normal (el F3DEX.NoN, no el F3DEXBG de los escenarios) se suman la direccional y, si la
+// geometria pide G_POINT_LIGHTING, el coseno de cada puntual. Un vertice con el bit 15 de `flag` no pasa por aqui
+static void cbfdLight(const float clip[4], const float* normal, float& r, float& g, float& b) {
+    auto s16 = [](const uint8_t* p) { return (int16_t)((p[0] << 8) | p[1]); };
+    auto facing = [&](const uint8_t* l) { return std::max(0.f, cbfdDot((float)(int8_t)l[8], (float)(int8_t)l[9], (float)(int8_t)l[10], normal)); };
+    float at[4];
+    for (int k = 0; k < 4; ++k) {
+        const float scale = s16(g_cbfdCoord + 2*k) + (uint16_t)s16(g_cbfdCoord + 16 + 2*k) / 65536.f;
+        at[k] = std::floor((clip[k] + s16(g_cbfdCoord + 32 + 2*k)) * scale);
+    }
+    const uint8_t* ambient = g_cbfdLightRam + (g_cbfdLights + 2u) * 48u;
+    float sum[3] = { (float)ambient[0], (float)ambient[1], (float)ambient[2] };
+    if (normal) {
+        const uint8_t* l = g_cbfdLightRam + (g_cbfdLights + 1u) * 48u;
+        const float d = facing(l);
+        for (int c = 0; c < 3; ++c) sum[c] += l[c] * d;
+    }
+    for (uint32_t i = 2; i <= g_cbfdLights; ++i) {
+        const uint8_t* l = g_cbfdLightRam + i * 48u;
+        float d2 = 0.f;
+        for (int k = 0; k < 4; ++k) { const float d = at[k] - s16(l + 32 + 2*k); d2 += d * d; }
+        float f = d2 > 0.f ? std::min(1.f, 2048.f * l[12] / d2) : (l[12] ? 1.f : 0.f);
+        if (normal && (g_geomMode & 0x00400000u)) f *= facing(l);
+        for (int c = 0; c < 3; ++c) sum[c] += l[c] * f;
+    }
+    r *= std::min(sum[0], 255.f) / 256.f; g *= std::min(sum[1], 255.f) / 256.f; b *= std::min(sum[2], 255.f) / 256.f;
+}
+
+// G_MOVEMEM de luces: a la copia de la DMEM, en el desplazamiento y con la longitud de la orden
+static void cbfdLightMem(const uint8_t* r, uint32_t w0, uint32_t a) {
+    const uint32_t offset = ((w0 >> 8) & 0xFFu) * 8u, length = (((w0 >> 19) & 0x1Fu) + 1u) * 8u;
+    if (offset + length > sizeof(g_cbfdLightRam) || a == 0 || a + length > 0x00800000u) return;
+    for (uint32_t i = 0; i < length; ++i) g_cbfdLightRam[offset + i] = rdByte(r, a + i);
+}
 // F3DFLX (los vehiculos de F-Zero X): G_TEXTURE_GEN no genera coordenadas de textura, da el alfa del vertice. Sale de una
 // tabla de 256 bytes que el juego carga en la DMEM con G_DMA_IO (el brillo del reflejo), indexada por el producto de la
 // normal y el eje Y de reflejo. Con el alfa del vertice (255) la mezcla con la niebla los dejaba del color de la pista
@@ -419,16 +476,20 @@ static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n)
         float reflected = -1.f;  // alfa que sustituye al del vertice (F3DFLX)
         if (g_geomMode & GEO_LIGHTING) {  // bytes 12..14 son la normal, no el color
             float tx, ty, tz;
-            const uint32_t normal = g_cbfd ? ((g_cbfdNormals + (v0 + i) * 2u) & 0x007FFFFFu) : col;
-            transformNormal((float)(int8_t)rdByte(r,normal), (float)(int8_t)rdByte(r,normal+1), (float)(int8_t)rdByte(r, g_cbfd ? vp+7u : col+2u), tx, ty, tz);
+            const bool table = g_cbfd && !g_cbfdBg;  // el F3DEXBG toma de normal (para el reflejo) los bytes del color
+            const uint32_t normal = table ? ((g_cbfdNormals + (v0 + i) * 2u) & 0x007FFFFFu) : col;
+            const float raw[3] = { (float)(int8_t)rdByte(r,normal), (float)(int8_t)rdByte(r,normal+1), (float)(int8_t)rdByte(r, table ? vp+7u : col+2u) };
+            transformNormal(raw[0], raw[1], raw[2], tx, ty, tz);
             if (!g_cbfd) shadeVertex(tx, ty, tz, cr, cg, cb);
+            else if (!(rdByte(r, vp+6u) & 0x80u)) { const float clip[4] = { cx, cy, cz, cw }; cbfdLight(clip, g_cbfdBg ? nullptr : raw, cr, cg, cb); }
             g_stats.litVtx++;
             if (g_flx && (g_geomMode & GEO_TEXTURE_GEN))
                 reflected = flxVertexAlpha((float)(int8_t)rdByte(r,normal), (float)(int8_t)rdByte(r,normal+1), (float)(int8_t)rdByte(r,col+2u));
             else if (g_geomMode & GEO_TEXTURE_GEN) {  // coordenadas de reflejo a partir de la normal (brillos, metal)
                 float uv[2];
                 for (int k = 0; k < 2; ++k) {
-                    const float d = std::max(-1.f, std::min(1.f, lightDot(g_lookat[k], tx, ty, tz)));
+                    const float d = std::max(-1.f, std::min(1.f, g_cbfd ? cbfdDot(g_lookat[k].x, g_lookat[k].y, g_lookat[k].z, raw)
+                                                                        : lightDot(g_lookat[k], tx, ty, tz)));
                     uv[k] = (g_geomMode & GEO_TEXTURE_GEN_LINEAR) ? std::acos(-d) / 3.14159265f : (d + 1.f) * 0.5f;
                 }
                 tu = uv[0] * g_texScaleS * 65536.f / 64.f; tv = uv[1] * g_texScaleT * 65536.f / 64.f;  // en texeles
@@ -692,7 +753,7 @@ static uint8_t screenBits(const ScreenLoad* load, int unit) {
 
 static void tmemCopy(const uint8_t* r, uint32_t src, uint32_t dst, uint32_t bytes) {
     const uint32_t limit = g_tmemBigAt != ~0u ? (uint32_t)sizeof(g_tmem) : 4096u;
-    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= limit); ++i) { g_tmem[dst + i] = rdByte(r, src + i); if (dst + i < 4096u) g_tmemRaw[(dst + i) >> 3] = 0; }
+    for (uint32_t i = 0; !(i >= bytes) && !(dst + i >= limit); ++i) { g_tmem[dst + i] = rdByte(r, src + i); if (dst + i < 4096u) { g_tmemRaw[(dst + i) >> 3] = 0; g_tmemDxt[(dst + i) >> 3] = 0; } }
 }
 
 static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
@@ -708,6 +769,11 @@ static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
     // anulan; con dxt=0 el juego las trae cambiadas del cartucho (logos de Ridge Racer 64, con una linea si y otra no movida)
     if ((w1 & 0xFFFu) == 0u)
         for (uint32_t i = 0; i < bytes && dst + i < 4096u; i += 8u) g_tmemRaw[(dst + i) >> 3] = 1;
+    else
+        for (uint32_t i = 0; i < bytes && dst + i < 4096u; i += 8u) {
+            g_tmemDxt[(dst + i) >> 3] = (uint16_t)(w1 & 0xFFFu);
+            g_tmemOdd[(dst + i) >> 3] = (uint8_t)((((i / 8u) * (w1 & 0xFFFu)) >> 11) & 1u);
+        }
     g_texDirty = true;
 }
 
@@ -902,7 +968,11 @@ bool tryLoadHdTexture(const std::vector<uint32_t>& candidateHashes, TexImage& ou
 }
 } // namespace
 static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x, uint32_t flip) {
-    auto byteAt = [flip](uint32_t p) -> uint32_t { return g_tmem[(p ^ flip) & g_tmemReadMask]; };
+    auto byteAt = [flip](uint32_t p) -> uint32_t {
+        uint32_t f = flip;
+        if (f & 0x200u) f = g_tmemOdd[(p & 4095u) >> 3] != ((flip >> 8) & 1u) ? (flip & 15u) : 0u;  // ver rowFlip en resolveTexture
+        return g_tmem[(p ^ f) & g_tmemReadMask];
+    };
     uint32_t v = 0;
     if (t.siz == 0) { uint32_t b = byteAt(row + x/2); v = (x & 1) ? (b & 15u) : (b >> 4); }
     else if (t.siz == 1) v = byteAt(row + x);
@@ -993,6 +1063,17 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     const uint32_t swapped = (t.siz == 3 ? 8u : 4u);
     const bool preSwapped = g_tmemRaw[t.tmem & 511u] != 0;
     if (preSwapped) mix(swapped);
+    // Los cambios de la carga y los de la lectura solo se anulan si las lineas del LoadBlock son las del tile. Conker carga
+    // en un bloque el color y detras su mascara I4, de linea cuatro veces mas corta: la mascara salia a rayas. Ahi el
+    // cambio va palabra a palabra: la linea en que se cargo contra la fila que se lee
+    const uint32_t loadDxt = g_tmemDxt[t.tmem & 511u], lineWords = t.line * (t.siz == 3u ? 2u : 1u);
+    const bool relined = loadDxt != 0u && lineWords != 0u && (uint32_t)std::abs((int)(lineWords * loadDxt) - 2048) >= lineWords;
+    if (relined)
+        for (uint32_t y = 0; y * stride < 4096u && y < 256u; ++y) mix(0x200u + g_tmemOdd[(t.tmem + y * stride / 8u) & 511u]);
+    auto rowFlip = [&](int line) -> uint32_t {  // para decodeTexel
+        if (relined) return 0x200u | swapped | ((uint32_t)(line & 1) << 8);
+        return preSwapped && (line & 1) ? swapped : 0u;
+    };
     std::vector<uint32_t> part;  // la ventana: corta, se decodifica siempre y entra entera en la clave
     if (cut) {
         auto fold = [](int i, int n, uint8_t wrap) {  // posicion dentro de la mascara: repetida (0), en espejo (1) o recortada (2)
@@ -1004,7 +1085,7 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
         for (int y = 0; !(y >= h); ++y) {
             const int line = cutT ? (at.wrap == 2 ? texIndex(at, fold(fromT + y, periodT, 2)) : fold(fromT + y, periodT, at.wrap)) : texIndex(at, y);
             const uint32_t row = t.tmem * 8u + (uint32_t)line * stride;
-            const uint32_t flip = (preSwapped && (line & 1)) ? swapped : 0u;
+            const uint32_t flip = rowFlip(line);
             for (int x = 0; !(x >= w); ++x) {
                 const int column = cutS ? (as.wrap == 2 ? texIndex(as, fold(fromS + x, periodS, 2)) : fold(fromS + x, periodS, as.wrap)) : texIndex(as, x);
                 part[(size_t)y * w + x] = decodeTexel(t, row, column, flip);
@@ -1072,7 +1153,7 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
         for (int y = 0; !(y >= h); ++y) {
             const int line = texIndex(at, y);
             const uint32_t row = t.tmem * 8u + (uint32_t)line * stride;
-            const uint32_t flip = (preSwapped && (line & 1)) ? swapped : 0u;
+            const uint32_t flip = rowFlip(line);
             for (int x = 0; !(x >= w); ++x) img.rgba[(size_t)y * w + x] = decodeTexel(t, row, texIndex(as, x), flip);
         }
     }
@@ -2440,6 +2521,12 @@ static Ucode detectUcode(const uint8_t* rdram, uint32_t data, uint32_t size) {
     static bool s_conker = false;
     s_conker = s_conker || name.find("F3DEXBG") != std::string::npos;
     g_cbfd = s_conker && name.find("F3DEX") != std::string::npos;
+    g_cbfdBg = name.find("F3DEXBG") != std::string::npos;
+    if (g_cbfd) {  // al cargar el microcodigo se reponen sus datos: sin luces y con la escala de fabrica
+        g_cbfdLights = 0;
+        std::memset(g_cbfdLightRam, 0, sizeof(g_cbfdLightRam));
+        for (uint32_t i = 0; i < sizeof(g_cbfdCoord); ++i) g_cbfdCoord[i] = data + 0x200u <= 0x00800000u ? rdByte(rdram, data + 0x1D0u + i) : 0;
+    }
     g_flx = name.find("F3DFLX") != std::string::npos;
     g_fam = name.find("F3DAM") != std::string::npos;
     g_noNear = name.find(".NoN") != std::string::npos;
@@ -2619,6 +2706,15 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             pushTri(frame, (w1>>10)&31u, (w1>>5)&31u, w1&31u);
         } else if (f2 && g_cbfd && op == 0xDCu && (w0&0xFFu)==14u) {
             g_cbfdNormals = resolveAddr(w1);
+        } else if (f2 && g_cbfd && op == 0xDCu && (w0&0xFFu)==10u) {  // luces de 48 bytes; las dos primeras, los ejes de reflejo
+            const uint32_t a = resolveAddr(w1), slot = ((w0>>8)&0xFFu) / 6u;
+            cbfdLightMem(rdram, w0, a);
+            if (slot < 2u) loadVector(rdram, a, g_lookat[slot]);
+        } else if (f2 && g_cbfd && op == 0xDBu && ((w0>>16)&0xFFu)==2u) {  // G_MW_NUMLIGHT
+            g_cbfdLights = std::min(w1 / 48u, 11u);
+        } else if (f2 && g_cbfd && op == 0xDBu && ((w0>>16)&0xFFu)==0x10u) {  // escala y desplazamiento de las posiciones
+            const uint32_t at = w0 & 0xFFFFu;
+            if (at + 4u <= sizeof(g_cbfdCoord)) for (uint32_t i = 0; i < 4u; ++i) g_cbfdCoord[at + i] = (uint8_t)(w1 >> (24u - 8u * i));
         } else if (f2) {
             if (op == 0xDFu) { if (sp > 0) { pc = stk[--sp]; limit = stkLimit[sp]; continue; } cleanEnd = true; break; }
             else if (op == 0xDEu) { uint32_t t = resolveAddr(w1); bool call = ((w0>>16)&0xFFu)==0; if (!(t>0&&!(t>=0x00800000u))) { if (call) continue; break; } if (call && !(sp>=18)) { stkLimit[sp] = limit; limit = -1; stk[sp++]=pc; } pc=t; }
@@ -2799,7 +2895,10 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
         else if (op == 0xEDu) {                                   // G_SETSCISSOR
             const uint32_t right = ((w1 >> 12) & 0xFFFu) / 4u, bottom = (w1 & 0xFFFu) / 4u;
             if ((w0 & 0x00FFFFFFu) == 0u) { g_fullRight = right; g_fullBottom = bottom; }  // sigue puesto en el RDP
-            customScreen(right, bottom, g_color8);
+            // Conker recorta 2 columnas por cada lado de su imagen de 292x216 en los logotipos y el menu: la pantalla es la
+            // linea entera. Sin esto se quedaban en 320x240 y la imagen salia encogida arriba a la izquierda
+            const uint32_t left = ((w0 >> 12) & 0xFFFu) / 4u;
+            customScreen(left > 0u && left <= 8u && right + left == g_colorWidth ? g_colorWidth : right, bottom, g_color8);
             setScissor(w0, w1);
         }
         else if (op == 0xFDu) { g_timgSiz = (w0>>19)&3u; g_timgWidth = (w0&0xFFFu)+1u; g_timgAddr = resolveAddr(w1); }  // G_SETTIMG

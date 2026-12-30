@@ -1698,3 +1698,10 @@ Grupos por firma (pendientes):
 - **No guardaba:** EEPROM de 16 Kbit declarada como 4 Kbit (sin ninguna lectura ni escritura). `main.cpp`: `NM8` en la lista. Comprobado: escribe `eeprom.bin` y lo carga en el segundo arranque.
 - Codigo compartido tocado: copia de pantalla (Majora), ancho en juegos con resolucion propia, rellenos sobre la imagen Z. Revisar esos al llegar a su grupo. Sin regresion de 4 juegos (orden del usuario).
 - **Pendiente:** un cierre 0xC0000374 a los 88 s (tambien visto en World Driver y Majora, causa sin saber); un cuadro con restos de estadio sobre REPLAY en la pista de Bowser, sin reproducir tras el cambio. En el paso 2, buscar otros juegos de 16 Kbit: sintoma "EEPROM estado: 4 Kbit" sin lecturas ni escrituras.
+
+## 2026-12-29 - (176) Conker: luces propias, logotipos encogidos y hierba a rayas
+- **Luces:** no se calculaban las de los dos microcodigos de Rare (`cbfdLight` en `rcp_hle.cpp`: ambiente, puntuales con atenuacion, direccional y normales). Colores de vertice a 0-3 niveles del microcodigo original en RSP emulado.
+- **Logotipos y menu a 290x215:** el recorte empieza en la columna 2 y no se reconocia la pantalla de 292 de ancho (generico, `G_SETSCISSOR`).
+- **Hierba y repollos a rayas:** un LoadBlock con color y mascara de lineas de distinto ancho; el cambio de palabras va ahora palabra a palabra cuando el dxt no cuadra con la linea del tile (`relined`, generico).
+- 4 pasadas de 2 min, la ultima sin fallos: 27,7 fps minimo, 29,9 medio, sin silencios ni cierres; guarda (EEPROM 16 Kbit). Sintaxis arm64. Sin regresion (orden del usuario).
+- **Sin verificar:** mas alla de la primera zona; los dos cambios genericos en otros juegos; Android/Quest. `N64_LLE=1` se queda parado al entrar a jugar.
