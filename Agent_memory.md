@@ -1712,3 +1712,8 @@ Grupos por firma (pendientes):
 - Pasadas de 2 min limpias: 60 fps en partida, sin silencios; guarda en Controller Pak. Sintaxis arm64. Sin regresion (orden del usuario).
 - Codigo compartido: cualquier juego que borre la Z a mitad de cuadro o apile capas planas opacas a la misma Z; revisar en su grupo.
 - **Pendiente:** las caidas a 10 fps vistas antes no se reprodujeron; un cierre 0xC0000374 a los 23 s detectado en la lectura del mando (`joyGetPosEx`); hay volcados del mismo tipo de Mario Tennis, World Driver y Majora. Investigar aparte.
+
+## 2026-12-30 - (178) Chameleon Twist 2: sin fallos en 4 pasadas de 2 min (sin cambios de codigo)
+- 30 fps estables (minimo 29), sin huecos de audio en partida ni cierres en unas 30 ejecuciones; imagen igual que con `N64_LLE=1` en 12 momentos. Los 20 fps y cortes antiguos no se reprodujeron (probablemente el PC cargado; no demostrado).
+- **Pendiente de fidelidad (codigo compartido):** el remuestreo de `audio_hle.cpp` usa interpolacion cubica en vez de la tabla de 4 puntos del microcodigo (difiere hasta ~3100 de 32767; con la tabla, 4 o menos). Verlo en el paso de audio (GoldenEye y 1080).
+- Sin verificar: mas alla de la primera zona, recuperar progreso del Controller Pak, Android/Quest.
