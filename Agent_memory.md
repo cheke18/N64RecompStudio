@@ -1743,3 +1743,18 @@ Grupos por firma (pendientes):
 - **Doble velocidad:** logica por cuadro; `NKK` a 2 retrazos (30 fps) como `NDO`. **Suposicion:** no confirmado que la consola vaya a 30.
 - Pasada final limpia: 30 fps en combate, sin silencios ni cierres; guarda en Controller Pak. Sintaxis arm64. Sin regresion (orden del usuario).
 - Codigo compartido: `renderFrame` (todos los juegos) y recorte en triangulos 2D 1:1. Revisar en paso 2.
+
+## 2026-12-30 - (183) MARCADOS PARA EL PASO 2 (lo no resuelto) y limite de intentos
+- Regla del usuario: por juego, hasta 20 arranques y arreglo, y otros 20 (40 en total); sin solucion, siguiente juego y marcar aqui.
+- **Todos / varios:** cierre 0xC0000374 sin causa (usar `scripts/capturar_monton.ps1`); remuestreo de audio cubico en vez de la tabla del microcodigo.
+- **Majora:** cortes al crear partida; filtro de 1080 aun distinto; un cuelgue en el driver AMD.
+- **Mario Tennis:** restos de estadio sobre REPLAY en la pista de Bowser (sin confirmar tras el arreglo).
+- **A Bug s Life:** caidas a 10 fps vistas antes, no reproducidas.
+- **Vigilante 8 2nd:** bordes rectos tenues en explosiones cercanas.
+- **Hydro Thunder:** pantalla en negro no reproducida; un bajon a 26,8 fps con 44 ms sin audio; paredes casi negras en tuneles.
+
+## 2026-12-30 - (184) Indiana Jones (NIJE): sin arreglo, marcado para el paso 2 (mas de 40 arranques)
+- **Fondo de la pausa en basura o negro (causa demostrada, nuestra):** el juego lee en la RDRAM la pantalla congelada para hacer la foto sepia y solo dibujamos en la GPU. Arreglo generico propuesto: devolver el cuadro de la GPU a la RDRAM (no hay ningun glReadPixels; analisis y dibujo en hilos distintos).
+- **Montanas (visto por el usuario):** rendijas del color del cielo entre poligonos de pared y huecos rectangulares; la distorsion no se confirmo. Sospecha sin probar: `rdpTriangle` o recorte del RSP.
+- **Cuelgue al pulsar A recien aparecido el nivel:** con A a ~0,35 s, 4 de 6; tambien interpretado (2 de 6); a 20 fps 0 de 12. Carrera del juego o de nuestra temporizacion, sin demostrar.
+- Ademas: linea de 1-2 px con restos abajo. Si se nota acelerado, falta decidir `NIJE` a 30 fps.

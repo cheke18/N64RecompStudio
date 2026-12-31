@@ -214,11 +214,11 @@ void loadSettings() {
     FILE* f = std::fopen(g_cfgPath.c_str(), "r");
     if (!f) return;
     // El limite de FPS y la version de los controles faltan en archivos anteriores
-    int opacity = kDefaultPadOpacity, volume = 100, full = 0, slot = 0, fps = 0, padDefaults = 0;
+    int opacity = kDefaultPadOpacity, volume = 0, full = 0, slot = 0, fps = 0, padDefaults = 0;
     if (std::fscanf(f, "%d %d %d %d %d %d", &opacity, &volume, &full, &slot, &fps, &padDefaults) >= 4) {
         if (padDefaults != kPadDefaults) opacity = kDefaultPadOpacity;
         g_set.fpsLimit = fps == 30 || fps == 60 ? fps : 0;
-        g_set.padOpacity = std::clamp(opacity, 0, 100); g_set.volume = std::clamp(volume, 0, 100);
+        g_set.padOpacity = std::clamp(opacity, 0, 100);  // el volumen guardado no se repone: siempre se arranca al 50 %
         g_set.fullScreen = full != 0; g_set.slot = std::clamp(slot, 0, kMenuSlots - 1);
         if (g_set.padOpacity >= kVisibleOpacity) g_lastOpacity = g_set.padOpacity;
         int distance = g_set.vrDistance, size = g_set.vrSize, curve = g_set.vrCurve, mode = g_set.aimMode, sensitivity = g_set.aimSensitivity;

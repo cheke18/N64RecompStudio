@@ -20,6 +20,7 @@
 2. **Sincronización de plantillas:** Cualquier cambio en `templates/android_ndk/`, `templates/windows/` o `templates/quest_openxr/` debe reflejarse en `build/Release/templates/` (`cmake --build build --config Release`).
 3. **Limpieza obligatoria de SSD:** Elimina siempre los subdirectorios residuales de prueba (`build/Release/win_out/_lote/*`) al cerrar cada bloque.
 4. **Autonomía total:** Avanza por bloques de forma continua sin detenerte a pedir permiso entre pasos; detente solo ante comandos destructivos fuera del flujo.
+5. **Volumen:** todos los juegos arrancan al 50 % (nunca al 100 %), en las pruebas y en los ports del usuario; no reponer el volumen guardado (`menu_overlay`).
 
 ## 4. Arquitectura y Herramientas Rápidas
 - **Compilar estudio/CLI:** `cmake --build build --config Release`

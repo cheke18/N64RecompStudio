@@ -84,7 +84,7 @@ inline uint16_t control_map_buttons(const ControlMap& map, uint32_t pads) {
 
 struct MenuSettings {
     int padOpacity = kDefaultPadOpacity;
-    int volume = 100;
+    int volume = 50;  // cada arranque empieza a la mitad (ver loadSettings)
     bool fullScreen = false;
     int slot = 0;
     int fpsLimit = 0;
