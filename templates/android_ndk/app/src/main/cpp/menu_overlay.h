@@ -88,8 +88,13 @@ struct MenuSettings {
     bool fullScreen = false;
     int slot = 0;
     int fpsLimit = 0;
+#ifdef N64_WINDOWS
     int renderScale = 4;      // 1..12 (320x240 -> 3840x2880 4K)
     int msaaSamples = 2;      // 0, 2, 4
+#else
+    int renderScale = 2;      // en el movil y el visor, de fabrica mas ligero (se cambia en Graficos)
+    int msaaSamples = 0;
+#endif
     bool shaderCache = true;  // cache binaria de shaders por juego
     bool showFps = true;      // contador de FPS en esquina
     bool rumblePak = true;    // Rumble Pak en el mando 1 (convive con el Controller Pak)

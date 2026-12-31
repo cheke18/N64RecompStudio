@@ -1800,3 +1800,6 @@ Grupos por firma (pendientes):
 - Probado: Beetle 60 fps (12 arranques), Namco 60 fps (27). Con todos los cambios, SM64, MK64, Conker y RE2 tres minutos: 30/30/30/120 fps, sin silencios ni cierres, capturas iguales.
 - Namco Pole Position: TIME y LAP avanzan 1.5 s por segundo real, parece el propio arcade (sin comprobar contra consola).
 - PASO 1 terminado: 18 revisados; sin resolver Indiana Jones.
+
+## 2026-12-31 - (192) Perfil grafico de fabrica por plataforma
+- Windows: 4x + MSAA 2x. Android y Quest: 2x sin MSAA (menu_overlay.h, N64_WINDOWS). Los ajustes ya guardados en un equipo se respetan. Android/Quest solo sintaxis.
