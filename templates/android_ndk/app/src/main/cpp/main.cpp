@@ -2250,7 +2250,9 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             menu_settings_mut().rumblePak = (paks & PAK_RUMBLE) != 0 && (paks & PAK_SAVES_ON_PAK) == 0;
             menu_settings_mut().expansionPak = (paks & PAK_NO_EXPANSION) == 0;
         }
-        g_defaultRetraces = std::memcmp(buf + 0x3B, "NDO", 3) == 0 ? 2u : 1u;
+        // Donkey Kong 64 y Knockout Kings 2000 avanzan por cuadro dibujado (en KK2000 el reloj del asalto corre el doble a
+        // 60 que a 30) y su consola no llega a 60
+        g_defaultRetraces = std::memcmp(buf + 0x3B, "NDO", 3) == 0 || std::memcmp(buf + 0x3B, "NKK", 3) == 0 ? 2u : 1u;
         LOGI("ROM %.4s: CIC %d, entrada de cabecera 0x%08X, carga en 0x%08X", (const char*)(buf + 0x3B), cic, headerEntry, loadAddr);
         n64_mmio_init(buf, (size_t)size, g_rdram);
         // entry.s (inicio del codigo cargado) acaba saltando a bootproc con `jr` o `jal`
@@ -3099,7 +3101,18 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     // visible (ventana por escala) y 16 o 32 bits. La RDRAM tiene las palabras invertidas: un pixel de 16 bits esta
     // en su direccion con el bit 1 cambiado. `window` es el trozo de la pantalla de la consola que ocupa
     float window[4] = { 0.f, 0.f, 1.f, 1.f };
-    if (!rcpActive) {
+    // Con osViBlack (H_START vacio) o el VI sin tipo de imagen la consola no saca nada. Los juegos lo ponen mientras
+    // cargan y reutilizan la memoria de los framebuffers: se veia como ruido (Knockout Kings 2000)
+    const uint32_t viH = g_viHStart.load();
+    const bool viOff = (viH & 0x3FFu) <= ((viH >> 16) & 0x3FFu) || (g_viStatus.load() & 3u) == 0u;
+    static bool s_viWasOff = false;
+    static uint32_t s_offDraws = 0;
+    if (viOff && !s_viWasOff) s_offDraws = rcpFrames;
+    s_viWasOff = viOff;
+    const bool viBlank = viOff && !rcpActive;
+    // Tras apagar el VI, el ultimo cuadro del RCP no vuelve a la pantalla hasta que dibuje otro
+    const bool rcpStale = !rcpActive && rcpFrames == s_offDraws;
+    if (!rcpActive && !viBlank) {
         const uint32_t stride = std::min(640u, std::max(160u, g_viWidth.load()));
         const uint32_t h = g_viHStart.load(), v = g_viVStart.load();
         const int left = (int)((h >> 16) & 0x3FFu), right = (int)(h & 0x3FFu), top = (int)((v >> 16) & 0x3FFu), bottom = (int)(v & 0x3FFu);
@@ -3149,7 +3162,12 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
             if (seen.origin == orig) { known = true; s_cpuOwns = seen.hash != hash; }
         if (!known) s_seen[s_seenNext++ & 3u] = { orig, hash };
     }
-    if (!rcpActive && !hasPx) {
+    // La barra de arranque es solo para antes de la primera imagen (o si el juego ha fallado): a mitad de partida salia
+    // en las cargas
+    const bool gameShown = s_rcpSeenNs != 0 || s_cpuOwns;
+    const bool bootBar = !rcpActive && !hasPx && (!gameShown || g_cpuFaulted.load());
+    const bool drawQuad = !rcpActive && (hasPx || bootBar);
+    if (bootBar) {
         fbW = 320; fbH = 240;
         window[0] = window[1] = 0.f; window[2] = window[3] = 1.f;
         uint32_t fill = std::min<uint32_t>(240, 20 + g_dmaCount.load() * 12 + ((frameIdx * 4) % 240) / 4);
@@ -3162,24 +3180,24 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
     const bool stretch = menu_settings().fullScreen;
     float asp = (float)e.width / e.height, tAsp = stretch ? (float)e.width / e.height : 4.f / 3.f;
     float sx = (asp > tAsp) ? (tAsp / asp) : 1.f, sy = (asp > tAsp) ? 1.f : (asp / tAsp);
-    if (rcpActive || s_cpuOwns) {  // fondo negro en la zona de juego (igual que el viewport del RCP)
+    if (rcpActive || gameShown) {  // fondo negro en la zona de juego (igual que el viewport del RCP)
         const int gw = (asp > tAsp) ? (int)(e.height * tAsp) : e.width, gh = (asp > tAsp) ? e.height : (int)(e.width / tAsp);
         glEnable(GL_SCISSOR_TEST); glScissor((e.width - gw) / 2, (e.height - gh) / 2, gw, gh);
         glClearColor(0.f, 0.f, 0.f, 1.f); glClear(GL_COLOR_BUFFER_BIT); glDisable(GL_SCISSOR_TEST);
     }
     glUseProgram(e.texProg); glBindVertexArray(e.vao); glBindTexture(GL_TEXTURE_2D, e.tex);
-    if (!rcpActive) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, e.rgbaBuffer.data());
+    if (drawQuad) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fbW, fbH, 0, GL_RGBA, GL_UNSIGNED_BYTE, e.rgbaBuffer.data());
     const float qx0 = -sx + 2.f * sx * window[0], qx1 = -sx + 2.f * sx * window[2];
     const float qy0 = sy - 2.f * sy * window[3], qy1 = sy - 2.f * sy * window[1];
     const float q[] = { qx0,qy0,0,1, qx1,qy0,1,1, qx0,qy1,0,0, qx1,qy1,1,0 };
     GLuint vbo = 0; glGenBuffers(1, &vbo); glBindBuffer(GL_ARRAY_BUFFER, vbo); glBufferData(GL_ARRAY_BUFFER, sizeof(q), q, GL_STREAM_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void*)0);
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
-    if (!rcpActive) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (drawQuad) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDeleteBuffers(1, &vbo);
 
     const uint64_t t1 = perfNowNs();
-    if (!s_cpuOwns) rcp_hle_render_gl(e.width, e.height);
+    if (!s_cpuOwns && !viBlank && !rcpStale) rcp_hle_render_gl(e.width, e.height);
     const uint64_t t2 = perfNowNs();
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     g_padAlpha = menu_settings().padOpacity / 100.f;
@@ -3404,7 +3422,7 @@ static void loadFrameRateSupport() {
     const bool known = g_romCopy.size() >= 0x40 && std::memcmp(g_romCopy.data() + 0x3B, "NGE", 3) == 0;
     bool seen = false;
     if (!g_saveDir.empty()) if (FILE* f = std::fopen((g_saveDir + "/fps60").c_str(), "r")) { seen = true; std::fclose(f); }
-    g_supports60 = known || seen;
+    g_supports60 = known || (seen && g_defaultRetraces.load() == 1u);  // la marca de antes no vale si va a 30
 }
 
 // Un juego que a su ritmo de fabrica presenta 50 o mas cuadros distintos por segundo durante 10 s seguidos puede ir

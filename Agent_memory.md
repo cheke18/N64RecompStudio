@@ -1736,3 +1736,10 @@ Grupos por firma (pendientes):
 - 3 pasadas de 2 min con el arreglo: ~29,8 fps de media, sin cierres; Controller Pak se escribe y carga. Sintaxis arm64. Sin regresion (orden del usuario).
 - Codigo compartido: cualquier juego con mezcla + CVG_X_ALPHA + Z_UPD.
 - **Sin verificar:** la pantalla en negro vista antes no se reprodujo; un bajon a 26,8 fps con 44 ms sin audio en una pasada; paredes casi negras en tuneles (igual con N64_LLE=1, que no sirve de referencia de dibujo).
+
+## 2026-12-30 - (182) Knockout Kings 2000: ruido en cargas, barra verde, retratos y ritmo
+- **Ruido y barra verde en cargas:** con `osViBlack` (H_START vacio) se mostraba la RDRAM reutilizada; ahora negro (`main.cpp`, `renderFrame`). La barra de arranque solo antes de la primera imagen o si falla.
+- **Linea bajo los retratos:** triangulos 2D 1:1 ampliados leian una fila de mas (`rcp_hle.cpp`, `flatReach`).
+- **Doble velocidad:** logica por cuadro; `NKK` a 2 retrazos (30 fps) como `NDO`. **Suposicion:** no confirmado que la consola vaya a 30.
+- Pasada final limpia: 30 fps en combate, sin silencios ni cierres; guarda en Controller Pak. Sintaxis arm64. Sin regresion (orden del usuario).
+- Codigo compartido: `renderFrame` (todos los juegos) y recorte en triangulos 2D 1:1. Revisar en paso 2.

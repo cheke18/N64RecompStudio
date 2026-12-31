@@ -1025,7 +1025,8 @@ static uint32_t decodeTexel(const TileDesc& t, uint32_t row, int x, uint32_t fli
 }
 
 struct TexSpan { float s0, s1, t0, t1; };
-static int resolveTexture(int tile, bool point = false, const TexSpan* span = nullptr) {
+// `limitW` / `limitH`: texeles que se toman como mucho del tile (ver flatReach)
+static int resolveTexture(int tile, bool point = false, const TexSpan* span = nullptr, int limitW = 0, int limitH = 0) {
     TileDesc t = g_tiles[tile & 7];
     // Con la paleta activada (G_SETOTHERMODE_H, TEXTLUT) la consola pasa por la TLUT todo texel de 4 u 8 bits, diga lo que
     // diga el formato del tile: Bio F.R.E.A.K.S. dibuja sus letras CI4 con un tile marcado IA4 y salian a trozos
@@ -1036,6 +1037,8 @@ static int resolveTexture(int tile, bool point = false, const TexSpan* span = nu
     // fondos con un tile de 1x1): la extension la dan las coordenadas del rectangulo
     if (span && t.masks > 10 && !(t.cms & 2)) srcW = std::max(srcW, std::min(1024, (int)std::ceil(std::max(span->s0, span->s1))));
     if (span && t.maskt > 10 && !(t.cmt & 2)) srcH = std::max(srcH, std::min(1024, (int)std::ceil(std::max(span->t0, span->t1))));
+    if (limitW > 0) srcW = std::min(srcW, limitW);
+    if (limitH > 0) srcH = std::min(srcH, limitH);
     const TexAxis as = texAxis(srcW, t.masks, t.cms), at = texAxis(srcH, t.maskt, t.cmt);
     int w = as.size, h = at.size;
     const uint32_t rowBytes = (((uint32_t)srcW << t.siz) + 1u) >> 1;
@@ -1390,6 +1393,27 @@ static bool scratchImage() {
     return !shownImage(g_colorImg);
 }
 
+// Triangulos planos a escala 1:1 y en pixeles enteros (imagenes en 2D hechas con triangulos): la consola muestrea en la
+// esquina de cada pixel y no pasa del ultimo texel que cubren; al ampliar, el filtro bilineal si leia el siguiente.
+// Knockout Kings 2000 parte sus retratos de 73x66 en franjas de 26 filas y la ultima acababa en una linea de ruido
+// Devuelve cuantos texeles usa el eje (0 = no es el caso y se toma el tile entero)
+static int flatReach(const float pos[3], const float tex[3], int size) {
+    float low = tex[0], high = tex[0];
+    for (int i = 1; i < 3; ++i) { low = std::min(low, tex[i]); high = std::max(high, tex[i]); }
+    if (!(low > -0.5f && low < 0.5f) || !(high > 0.5f && high < (float)size - 0.5f)) return 0;
+    for (int i = 0; i < 3; ++i) {
+        if (std::fabs(pos[i] - std::round(pos[i])) > 0.1f) return 0;
+        for (int k = i + 1; k < 3; ++k) {
+            const float d = pos[k] - pos[i], dt = tex[k] - tex[i];
+            // Los vertices que comparten este eje llevan el mismo texel; los demas, un texel por pixel
+            if (std::fabs(d) < 0.1f) { if (std::fabs(dt) > 0.1f) return 0; }
+            else if (std::fabs(dt - d) > 0.1f) return 0;
+        }
+    }
+    const int reach = (int)std::lround(high);
+    return std::fabs(high - (float)reach) < 0.1f ? reach : 0;
+}
+
 static void appendVerts(FrameBuild& f, DrawState st, const GlVertex* v, int n, const Scissor& scissor) {
     if (g_color8 || scratchImage()) return;
     st.scissor = scissor;
@@ -1484,6 +1508,16 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
         const TileDesc& t = g_tiles[g_texTile];
         const float ss = shiftScale(t.shifts), st2 = shiftScale(t.shiftt);
         const float half = linearFilter() ? 0.5f : 0.f;     // centro del texel en filtrado bilineal
+        if (!screen0 && !two && linearFilter() && v[0].w > 0.f && v[0].w == v[1].w && v[0].w == v[2].w) {
+            float px[3], py[3], tu[3], tv[3];
+            for (int i = 0; i < 3; ++i) {
+                px[i] = (v[i].x / v[i].w + 1.f) * g_screenW * 0.5f; py[i] = (1.f - v[i].y / v[i].w) * g_screenH * 0.5f;
+                tu[i] = v[i].u * ss - t.uls / 4.f; tv[i] = v[i].v * st2 - t.ult / 4.f;
+            }
+            const int usedW = t.masks ? 0 : flatReach(px, tu, (t.lrs - t.uls) / 4 + 1);
+            const int usedH = t.maskt ? 0 : flatReach(py, tv, (t.lrt - t.ult) / 4 + 1);
+            if (usedW || usedH) { st.tex = resolveTexture(g_texTile, false, nullptr, usedW, usedH); g_texDirty = true; }
+        }
         for (GlVertex& q : v) {  // texeles -> [0,1]
             q.u = (q.u * ss - t.uls / 4.f + half) / g_texW;
             q.v = (q.v * st2 - t.ult / 4.f + half) / g_texH;
