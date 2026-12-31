@@ -1822,3 +1822,6 @@ Grupos por firma (pendientes):
 
 ## 2026-12-31 - (196) Paso 2, tanda 2 (NPFE, NZSE, NEPE, NWRE, NYSE, CLBE, NSWE, NP3E, NPDE, NMWE; 270 s)
 - Sin cierres ni silencios, sin fallos de imagen claros en capturas. NP3E se queda en "Registered Pokemon" (vacio, sin datos de Game Boy): sin probar combate. NPDE y NEPE con autoplay chocan contra paredes: poco revisados.
+
+## 2026-12-31 - (197) Paso 2, letras A y B (30 juegos, 270 s)
+- Los 30 compilan, arrancan y juegan sin cierres; capturas sin fallos claros. NB3E (Bust-A-Move 99): 2149 muestras de silencio (~45 ms) una vez. Autoplay se queda en menus en NJQE, NZOE y NOWE (sin partida probada).
