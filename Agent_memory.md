@@ -1819,3 +1819,6 @@ Grupos por firma (pendientes):
 - Pokemon Stadium pinta el fondo 8 cuadros y despues solo 2D: si la tarea solo anade 2D a una imagen ya cubierta y la CPU no la toco, se conserva (rcp_hle addsToCoveredImage). Afecta a menus/pausas/fundidos 2D de cualquier juego.
 - Diddy Kong Racing: el triangulo negro lo dibuja el propio juego (26-34 triangulos opacos negros al rozar una pared). Sin cambios.
 - SM64, MK64, Conker, RE2: 30/30/30/120 fps, sin silencios ni cierres, capturas iguales. Repasar en el paso 2 juegos 6102 dados por raros pero buenos.
+
+## 2026-12-31 - (196) Paso 2, tanda 2 (NPFE, NZSE, NEPE, NWRE, NYSE, CLBE, NSWE, NP3E, NPDE, NMWE; 270 s)
+- Sin cierres ni silencios, sin fallos de imagen claros en capturas. NP3E se queda en "Registered Pokemon" (vacio, sin datos de Game Boy): sin probar combate. NPDE y NEPE con autoplay chocan contra paredes: poco revisados.
