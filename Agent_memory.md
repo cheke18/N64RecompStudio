@@ -1763,3 +1763,11 @@ Grupos por firma (pendientes):
 - Primero los 8 pendientes del paso 1 (2 min, 20+20 arranques). Despues paso 2: pasadas de 4-5 min; al tocar el motor comun, comprobar antes del commit SM64, Mario Kart 64, Conker y Resident Evil 2.
 - Paso 2: cierre 0xC0000374 con Page Heap/verificador, remuestreo de audio como en consola (1080, Majora), Indiana Jones, detalles de Mario Tennis, Vigilante 8, Hydro Thunder y A Bug s Life; 4x + MSAA 2x de fabrica solo en Windows (1x/2x sin MSAA en Android y Quest).
 - Principio: recompilar a C primero; interprete y RSP emulado solo para codigo que no existe en la ROM al exportar. Android y Quest, despues de cerrar Windows.
+
+## 2026-12-30 - (186) NFL Quarterback Club 99 y 2000: programa RNC 0x81 recompilado a C, sombras negras, negro tras Save/Load y 30 fps en el 99
+- El programa del cartucho esta en RNC metodo 0x81 (trozos de 4 KiB) y se ejecuta en direcciones virtuales bajas (0x00100000): RomAnalyzer lo descomprime, baja las secciones y recoloca tablas de saltos; func_table y n64_function_matches admiten codigo bajo (TLB).
+- osDestroyThread compilado con GCC no se reconocia: pantalla negra y sin sonido al empezar partido tras Save/Load (libultra_sig.h).
+- Sombras de jugadores en negro macizo: mezcla color de niebla x alfa + memoria x (1-alfa) sin el color del combinador (rcp_hle, fog 5/6).
+- QB 99 corre el doble a 60: NQ9 en la lista de 30 fps. QB 2000 se queda a 60 (hangtime y reloj van a tiempo real).
+- Probado (31 arranques entre los dos): 99 a 30 fps (min 29.4); 2000 a 59.8 de media (min 55.6); sin silencios salvo el arranque. Audio no escuchado; sin regresion; Android/Quest solo sintaxis.
+- PARA EL PASO 2: un cierre 0xC0000374 en cada juego (no se repitio con capturar_monton); QB 2000: parte del modulo de menus con saltos desfasados 0x10000 (no ejecutada), intro a 40 fps, y el dialogo de guardar se cierra con una sola A sobre Continue.

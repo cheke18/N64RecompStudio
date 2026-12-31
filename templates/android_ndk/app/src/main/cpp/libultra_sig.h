@@ -308,6 +308,13 @@ inline Match recognise(const detail::Text& t) {
             has(R"(addiu \$\w+, \$zero, 0x1\n)") && has(R"(addiu \$\w+, \$zero, 0x2\n)") && has(R"(addiu \$\w+, \$zero, 0x4\n)") &&
             has(R"(addiu \$\w+, \$zero, 0x8\n)") && !has(R"(sw \$\w+, 0x4\(\$(?!sp)\w+\))"))
             return replace("n64_os_stop_thread");
+        // osDestroyThread: saca el hilo de su cola y de la lista de activos sin escribir su estado. Sin el, el hilo del
+        // rotulo de carga de NFL Quarterback Club seguia vivo, el partido se cargaba encima y con la prioridad que quedaba
+        // en esa memoria no soltaba el turno (pantalla negra y sin sonido al empezar)
+        if (!state && t.lines >= 30 && t.lines <= 70 && t.calls >= 3 && !has("break ") && !has(R"(slt \$)") && has(R"(lhu \$\w+, 0x10\(\$)") &&
+            has(R"(addiu \$\w+, \$zero, 0x1\n)") && !has(R"(addiu \$\w+, \$zero, 0x[248]\n)") && has(R"(lw \$\w+, 0x8\(\$)") &&
+            has(R"(lw \$\w+, 0xC\(\$)") && has(R"(sw \$\w+, 0xC\(\$)"))
+            return replace("n64_os_destroy_thread");
         if (state && t.lines >= 25 && t.calls >= 3 && has(R"(lhu \$\w+, 0x10\(\$)") && has(R"(slt \$\w+, \$\w+, \$\w+\n)") &&
             has(R"(addiu \$\w+, \$zero, 0x1\n)") && has(R"(addiu \$\w+, \$zero, 0x2\n)") && !has("break ")) {
             const bool storesPriority = has(R"(sw \$\w+, 0x4\(\$(?!sp)\w+\))");

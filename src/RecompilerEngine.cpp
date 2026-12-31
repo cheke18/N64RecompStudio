@@ -352,7 +352,8 @@ namespace
     // Escribe symbols.toml/config.toml para compilar solo `target`. Los destinos de sus JAL (y el de su `j` final) se
     // declaran como stubs: asi las llamadas se resuelven por nombre, tambien entre secciones.
     void writeSubset(const TomlEntry& target, const std::vector<TomlEntry>& all, const SectionList& list,
-                     const std::vector<uint8_t>& rom, const std::filesystem::path& romFile, const std::filesystem::path& dir)
+                     const std::vector<uint8_t>& rom, const std::filesystem::path& romFile, const std::filesystem::path& dir,
+                     const std::string& tablePatches = std::string())
     {
         std::vector<std::pair<std::string, std::vector<const TomlEntry*>>> sections;
         // Con secciones reubicables el codigo generado las nombra por su posicion: van todas y en su orden
@@ -415,7 +416,7 @@ namespace
             config << "]\n";
         }
         uint32_t fakeSize = 0;
-        config << createDirtyPatches(target, rom) << fakeReturnPatches(target, rom, fakeSize);
+        config << createDirtyPatches(target, rom) << fakeReturnPatches(target, rom, fakeSize) << tablePatches;
     }
 
     // Llamadas (jal) y saltos de cola (j) a direcciones de otra seccion donde no hay ninguna funcion conocida: codigo
@@ -544,7 +545,10 @@ namespace
         static const std::regex branch(R"(Unhandled branch in (\w+) at 0x[0-9A-Fa-f]+ to 0x([0-9A-Fa-f]+))");
         static const std::regex romAt("rom = 0x([0-9a-fA-F]+)"), vramAt("vram = 0x([0-9a-fA-F]+)"), sizeAt("size = 0x[0-9a-fA-F]+");
         std::smatch m, r, v;
-        if (!std::regex_search(log, m, branch) || m[1].str() != e.name) return false;
+        // Con el programa en direcciones bajas tambien el aviso previo: una funcion partida justo en el destino de su salto
+        static const std::regex outside(R"(Function (\w+) is branching outside of the function \(to 0x([0-9A-Fa-f]+)\))");
+        const bool found = std::regex_search(log, m, branch) || (e.vram < 0x00800000u && std::regex_search(log, m, outside));
+        if (!found || m[1].str() != e.name) return false;
         const uint32_t target = static_cast<uint32_t>(std::stoul(m[2].str(), nullptr, 16));
         if (target < e.vram + e.size || target - e.vram > 0x8000u) return false;
         if (!std::regex_search(e.sectionHeader, r, romAt) || !std::regex_search(e.sectionHeader, v, vramAt)) return false;
@@ -568,7 +572,7 @@ namespace
                 const bool isBranch = op == 1 || (op >= 4 && op <= 7) || (op >= 20 && op <= 23) || (op == 17 && ((insn >> 21) & 31u) == 8);
                 uint32_t to = 0;
                 if (isBranch) to = at + 4 + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(insn & 0xFFFFu)) * 4);
-                else if (op == 2) to = 0x80000000u | ((insn & 0x03FFFFFFu) << 2);
+                else if (op == 2) to = (e.vram < 0x00800000u ? 0u : 0x80000000u) | ((insn & 0x03FFFFFFu) << 2);
                 if (to > farthest && to - e.vram <= 0x8000u) farthest = to;
             }
             if (farthest < end) break;
@@ -655,11 +659,13 @@ namespace
         std::set<std::string> seen;
         const std::vector<TomlEntry> symbols = parseSymbols(outDir / "symbols.toml");
         const SectionList sectionList = parseSections(outDir / "symbols.toml");
-        std::set<std::string> cut;
+        std::set<std::string> cut, outside;  // `outside`: funciones partidas, solo con el programa en direcciones bajas
         {
             const std::string log = readFile(outDir / "n64recomp_stdout.log");
             static const std::regex unhandled(R"(Unhandled branch in (\w+) at )");
             for (std::sregex_iterator it(log.begin(), log.end(), unhandled), end; it != end; ++it) cut.insert((*it)[1].str());
+            static const std::regex branching(R"(Function (\w+) is branching outside of the function)");
+            for (std::sregex_iterator it(log.begin(), log.end(), branching), end; it != end; ++it) outside.insert((*it)[1].str());
         }
         std::ifstream tailIn(recompRomPath(analyzer, outDir), std::ios::binary);
         const std::vector<uint8_t> tailImage((std::istreambuf_iterator<char>(tailIn)), std::istreambuf_iterator<char>());
@@ -667,6 +673,7 @@ namespace
         {
             const bool aliased = pagedData && e.vram >= 0x70000000u && e.vram < 0x70800000u;
             if (defined.count(e.name) || isOverlayThunkEntry(e, tailImage)) continue;
+            if (e.vram < 0x00800000u && outside.count(e.name)) cut.insert(e.name);
             const bool shortened = !aliased && !cut.count(e.name) && cutAtTailJump(e, tailImage);
             if ((e.size / 4 <= kMainRecompMaxInstructions && !aliased && !shortened && !cut.count(e.name)) ||
                 !seen.insert(e.name).second) continue;
@@ -724,9 +731,9 @@ namespace
                 {
                     TomlEntry target;
                     for (const TomlEntry& a : aliasSymbols) if (a.name == e.name) { target = a; break; }
-                    writeSubset(target, aliasSymbols, aliasList, aliasRom, aliasFile, dir);
+                    writeSubset(target, aliasSymbols, aliasList, aliasRom, aliasFile, dir, analyzer.tablePatches(target.name));
                 }
-                else writeSubset(e, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
+                else writeSubset(e, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir, analyzer.tablePatches(e.name));
                 TomlEntry longer = e;
                 for (int stretch = 0; stretch < 2 && body.empty(); ++stretch)
                 {
@@ -734,7 +741,7 @@ namespace
                     for (const auto& entry : std::filesystem::directory_iterator(dir / "c", ec))
                         if (body.empty() && entry.path().extension() == ".c") body = extractFunction(readFile(entry.path()), e.name);
                     uint32_t orphan = 0;
-                    if (!body.empty() && (orphan = undefinedLabelTarget(body)) > e.vram + longer.size)
+                    if (!body.empty() && (orphan = undefinedLabelTarget(body)) >= e.vram + longer.size + (e.vram < 0x00800000u ? 0u : 1u))
                         body.clear();  // salto fuera de la funcion sin etiqueta: se alarga hasta el `jr ra` que lo cubre
                     else orphan = 0;
                     if (!body.empty() || attempt) break;
@@ -743,7 +750,7 @@ namespace
                     char fake[96];
                     std::snprintf(fake, sizeof(fake), "Unhandled branch in %s at 0x0 to 0x%X", e.name.c_str(), orphan);
                     if (!extendToBranchTarget(longer, orphan ? std::string(fake) : readFile(dir / "stdout.log"), image)) break;
-                    writeSubset(longer, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir);
+                    writeSubset(longer, symbols, sectionList, analyzer.getRecompRom(), recompRomPath(analyzer, outDir), dir, analyzer.tablePatches(longer.name));
                 }
             }
             if (body.empty()) { failed.push_back(e.name); continue; }
@@ -854,6 +861,14 @@ bool RecompilerEngine::recompileRom(
         return false;
     }
 
+    if (analyzer.imageChanged() && analyzer.hasCompressedSections())
+    {
+        const auto& image = analyzer.getRecompRom();
+        std::ofstream outFile((absOutDir / "recomp_rom.z64").string(), std::ios::binary | std::ios::trunc);
+        outFile.write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
+        if (!outFile) { logs.push_back("ERROR: No se pudo escribir recomp_rom.z64"); return false; }
+    }
+
     const std::vector<std::string> lookups = addLookupTargets(analyzer, absOutDir / "symbols.toml");
     if (!lookups.empty())
         logs.push_back("Llamadas a codigo no recuperado, resueltas en ejecucion: " + std::to_string(lookups.size() / 2) + " direcciones");
@@ -886,7 +901,8 @@ bool RecompilerEngine::recompileRom(
         for (const TomlEntry& e : parseSymbols(absOutDir / "symbols.toml"))
         {
             uint32_t fakeSize = 0;
-            outFile << createDirtyPatches(e, analyzer.getRecompRom()) << fakeReturnPatches(e, analyzer.getRecompRom(), fakeSize);
+            outFile << createDirtyPatches(e, analyzer.getRecompRom()) << fakeReturnPatches(e, analyzer.getRecompRom(), fakeSize)
+                    << analyzer.tablePatches(e.name);
         }
         outFile.close();
     }

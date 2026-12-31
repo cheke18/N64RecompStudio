@@ -1340,6 +1340,14 @@ static DrawState rdpState() {
             ((g_otherL >> (20u + k)) & 3u) == 0u && ((g_otherL >> (16u + k)) & 3u) == 0u) { st.fog = 3; st.fogColor = g_fogColor ^ 0xFFu; }
     }
     if (st.blend == 3 && add > 0 && !st.fog) { st.fog = add == 1 ? 3 : 4; st.fogColor = g_fogColor; }
+    // Color de niebla x factor (alfa de la niebla o del vertice) + memoria x (1 - eso) en el ciclo que mezcla: el color del
+    // combinador no interviene. NFL Quarterback Club 99 pinta asi las sombras de los jugadores; salian negras y macizas
+    if (st.blend == 1) {
+        const uint32_t k = st.cycle == 1 ? 0u : 2u;
+        const uint32_t factor = (g_otherL >> (24u + k)) & 3u;
+        if (((g_otherL >> (28u + k)) & 3u) == 3u && (factor == 1u || factor == 2u) &&
+            ((g_otherL >> (20u + k)) & 3u) == 1u && ((g_otherL >> (16u + k)) & 3u) == 0u) { st.fog = factor == 1u ? 5 : 6; st.fogColor = g_fogColor; }
+    }
     const CombinerInputs first = combinerInputs(g_cc0, g_cc1, 0), second = combinerInputs(g_cc0, g_cc1, 1);
     if (first.c == 14u || first.ac == 6u || (cycles == 2 && (second.c == 14u || second.ac == 6u))) st.primLod = g_primLod;
     // Gauntlet Legends multiplica paredes y decorado por la escala de la clave de croma (entrada C 6): sin ella, negros
@@ -1846,6 +1854,10 @@ static bool writeCombined(uint8_t* ram, uint32_t x, uint32_t y, const float tex[
         if (fog && (fog->fog == 1 || fog->fog == 2))
             for (int ch = 0; ch < 3; ++ch)
                 out[ch] += (((fog->fogColor >> (24 - 8 * ch)) & 255u) / 255.f - out[ch]) * (fog->fog == 1 ? shade[3] : (fog->fogColor & 255u) / 255.f);
+        if (fog && (fog->fog == 5 || fog->fog == 6)) {
+            for (int ch = 0; ch < 3; ++ch) out[ch] = ((fog->fogColor >> (24 - 8 * ch)) & 255u) / 255.f;
+            out[3] = fog->fog == 6 ? shade[3] : (fog->fogColor & 255u) / 255.f;
+        }
         if (g_otherL & 0x4000u) {                                                      // FORCE_BL: mezcla por alfa
             const uint64_t at = g_colorImg + ((uint64_t)y * g_colorWidth + x) * 2u;
             if (at + 2u > 0x00800000u) return false;
@@ -3291,7 +3303,7 @@ void main(){
   vec4 col = t;
   if(uCycle!=2){ col = combine(uCc, uAc); if(uCycle==1){ comb = col; vec4 first = t; t = t1; t1 = first; col = combine(uCc2, uAc2); } }  // 2o ciclo: texeles cambiados
   if((uAlphaTest==1 && col.a<0.5) || (uAlphaTest==2 && col.a<0.125)) discard;
-  if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a); else if(uFog==3) col.a = uFogColor.a; else if(uFog==4) col.a = vC.a;
+  if(uFog==1) col.rgb = mix(col.rgb, uFogColor.rgb, vC.a); else if(uFog==2) col.rgb = mix(col.rgb, uFogColor.rgb, uFogColor.a); else if(uFog==3) col.a = uFogColor.a; else if(uFog==4) col.a = vC.a; else if(uFog==5) col = uFogColor; else if(uFog==6) col = vec4(uFogColor.rgb, vC.a);
   fC = col;
 }
 )";

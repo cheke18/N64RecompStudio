@@ -3261,7 +3261,8 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                 std::string hexPart = fn.substr(5, 8);
                 char* endp = nullptr;
                 uint32_t addr = static_cast<uint32_t>(std::strtoul(hexPart.c_str(), &endp, 16));
-                if (endp && *endp == '\0' && addr >= 0x70000000u && !interpretedStubs.count(fn))
+                // Por debajo de 8 MiB: programas enlazados en direcciones virtuales bajas (NFL Quarterback Club)
+                if (endp && *endp == '\0' && (addr >= 0x70000000u || (addr >= 0x400u && addr < 0x00800000u)) && !interpretedStubs.count(fn))
                 {
                     entries.emplace_back(addr, fn);
                 }
@@ -3271,6 +3272,9 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         for (const auto& found : taskSwitchEntries)
             if (found.first >= 0x70000000u) entries.push_back(found);
         std::sort(entries.begin(), entries.end());
+        const bool lowCode = !entries.empty() && entries.front().first < 0x00800000u;
+        const bool bootWindowCode = std::any_of(entries.begin(), entries.end(),
+                                                [](const auto& e) { return e.first >= 0x70000000u && e.first < 0x80000000u; });
         const std::map<std::string, FunctionSignature> signatures = readSignatures(
             std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes);
 
@@ -3359,7 +3363,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
             tblOut << "        else hi = mid;\n";
             tblOut << "    }\n";
             // Codigo que se ejecuta en 0x70000000 (GoldenEye, Perfect Dark): el arranque lo pide por su direccion KSEG0
-            if (!entries.empty() && entries.front().first < 0x80000000u)
+            if (bootWindowCode)
                 tblOut << "    if (target >= 0x80000000u && target < 0x80800000u) return get_function((int32_t)(target - 0x10000000u));\n";
             // Direcciones virtuales 0x002xxxxx del codigo enlazado con TLB: su clave en la tabla es la KSEG0 que lleva el desfase
             if (vramShift) tblOut << "    if (target >= 0x400u && target < 0x00800000u) return get_function((int32_t)(target | 0x80000000u));\n";
@@ -3381,14 +3385,17 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
             tblOut << "};\n";
             tblOut << "int n64_patched_code(uint32_t vram, uint32_t bytes);\n";  // codigo que el juego reescribe (main.cpp)
             tblOut << "int n64_function_matches(uint32_t vram) {\n"
-                      "    if (vram < 0x80000000u) return 1;\n"
+                      "    if (vram < 0x80000000u" + std::string(lowCode ? " && vram >= 0x00800000u" : "") + ") return 1;\n"
                       "    size_t lo = 0, hi = sizeof(kFuncTable) / sizeof(kFuncTable[0]);\n"
                       "    while (lo < hi) { const size_t mid = lo + (hi - lo) / 2; if (kFuncTable[mid].vram < vram) lo = mid + 1; else hi = mid; }\n"
                       "    if (lo >= sizeof(kFuncTable) / sizeof(kFuncTable[0]) || kFuncTable[lo].vram != vram || !kFuncTable[lo].fn) return 1;\n"
                       "    const FuncCheck* c = &kFuncChecks[lo];\n"
-                      "    if (c->words && n64_patched_code(vram, c->words * 4u)) return 0;\n"
-                      "    if (!c->words || " + physical + " + c->words * 4u > 0x00800000u) return 1;\n"
-                      "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + " + physical + ");\n"
+                      // Codigo en direcciones virtuales bajas: donde esta en la RAM lo dice la TLB
+                      "    const uint32_t at = " + (lowCode ? "vram < 0x00800000u ? n64_tlb_lookup(vram) : " + physical : physical) + ";\n"
+                      "    if (at >= 0x00800000u) return 1;\n"
+                      "    if (c->words && n64_patched_code(" + std::string(lowCode ? "vram < 0x00800000u ? at : vram" : "vram") + ", c->words * 4u)) return 0;\n"
+                      "    if (!c->words || at + c->words * 4u > 0x00800000u) return 1;\n"
+                      "    const uint32_t* code = (const uint32_t*)(n64_rdram_base + at);\n"
                       "    const uint32_t samples = c->words < 64u ? c->words : 64u;\n"
                       "    uint32_t hash = 2166136261u;\n"
                       "    for (uint32_t s = 0; s < samples; ++s) hash = (hash ^ code[(uint64_t)c->words * s / samples]) * 16777619u;\n"

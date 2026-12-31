@@ -2250,9 +2250,11 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
             menu_settings_mut().rumblePak = (paks & PAK_RUMBLE) != 0 && (paks & PAK_SAVES_ON_PAK) == 0;
             menu_settings_mut().expansionPak = (paks & PAK_NO_EXPANSION) == 0;
         }
-        // Donkey Kong 64 y Knockout Kings 2000 avanzan por cuadro dibujado (en KK2000 el reloj del asalto corre el doble a
-        // 60 que a 30) y su consola no llega a 60
-        g_defaultRetraces = std::memcmp(buf + 0x3B, "NDO", 3) == 0 || std::memcmp(buf + 0x3B, "NKK", 3) == 0 ? 2u : 1u;
+        // Donkey Kong 64, Knockout Kings 2000 y NFL Quarterback Club 99 avanzan por cuadro dibujado (en KK2000 y QB Club el
+        // reloj corre el doble a 60 que a 30) y su consola no llega a 60
+        static const char* const k30[] = { "NDO", "NKK", "NQ9" };
+        g_defaultRetraces = 1u;
+        for (const char* id : k30) if (std::memcmp(buf + 0x3B, id, 3) == 0) g_defaultRetraces = 2u;
         LOGI("ROM %.4s: CIC %d, entrada de cabecera 0x%08X, carga en 0x%08X", (const char*)(buf + 0x3B), cic, headerEntry, loadAddr);
         n64_mmio_init(buf, (size_t)size, g_rdram);
         // entry.s (inicio del codigo cargado) acaba saltando a bootproc con `jr` o `jal`
