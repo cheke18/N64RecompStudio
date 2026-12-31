@@ -1484,6 +1484,122 @@ namespace
         return functions;
     }
 
+    // LZ del arranque de Electronic Arts (World Cup 98: su motor y sus tres programas). Sin marca: 4 bytes con el tamano y
+    // tandas de literales y copias. Los campos cortos salen de dos en dos bits de un byte que se pide cuando hace falta
+    bool decompressEaLz(const Bytes& rom, size_t off, std::vector<uint8_t>& out)
+    {
+        if (off + 6 > rom.n) return false;
+        const size_t size = rom.word(off);
+        if (size < 64 || size > 0x400000u) return false;
+        size_t at = off + 4;
+        bool failed = false;
+        auto get = [&]() -> uint32_t { if (at >= rom.n) { failed = true; return 1; } return rom.d[at++]; };
+        uint32_t flags = 0, used = 0;
+        auto two = [&]() -> uint32_t {
+            if (!used) flags = get();
+            used = (used + 2) & 7u;
+            const uint32_t v = flags & 3u;
+            flags >>= 2;
+            return v;
+        };
+        out.clear(); out.reserve(size + 0x100);
+        while (out.size() < size && !failed)
+        {
+            size_t literals = two();
+            if (!literals)
+            {
+                uint32_t n = get();
+                if (!n)
+                {
+                    uint32_t b = 0;
+                    do { literals += 0xFFu; b = get(); } while (!b && !failed && literals < size);
+                    n = b;
+                }
+                literals += n + 1u;
+            }
+            else if (literals == 3u)
+            {
+                literals = two() + 3u;
+                if (literals == 6u) literals = two() + 6u;
+            }
+            for (size_t k = 0; k < literals && !failed; ++k) out.push_back(static_cast<uint8_t>(get()));
+            // Copias seguidas mientras la orden lleve el bit 7
+            while (out.size() < size && !failed)
+            {
+                const uint32_t c = get();
+                size_t back = 0, count = 0;
+                if ((c & 0x60u) != 0x60u)
+                {
+                    back = c & 0x1Fu;
+                    back |= two() << 5; back |= two() << 7;
+                    if ((c & 0x60u) == 0u) count = 2;
+                    else if ((c & 0x60u) == 0x20u) { const uint32_t t = two(); back |= (t & 1u) << 9; count = (t >> 1) + 3u; }
+                    else count = two() + 5u;
+                }
+                else if ((c & 0x78u) != 0x78u)
+                {
+                    back = c & 7u; back += static_cast<size_t>(get()) << 3;
+                    if ((c & 0x78u) == 0x70u) { count = two(); count |= two() << 2; count += 9u; }
+                    else
+                    {
+                        back |= two() << 11;
+                        if ((c & 0x78u) == 0x60u) { const uint32_t t = two(); back |= (t & 1u) << 13; count = (t >> 1) + 3u; }
+                        else count = two() + 5u;
+                    }
+                }
+                else if ((c & 0x7Eu) != 0x7Eu)
+                {
+                    back = c & 1u; back += static_cast<size_t>(get()) << 1;
+                    const uint32_t y = get();
+                    if ((c & 0x7Eu) == 0x78u) { back |= (y & 0x3Fu) << 9; count = (y >> 6) + 4u; }
+                    else if ((c & 0x7Eu) == 0x7Au) { back |= (y & 0x1Fu) << 9; back += 0x800u; count = (y >> 5) + 8u; }
+                    else { back |= (y & 7u) << 9; count = (y >> 3) + 0x10u; }
+                }
+                else if (c & 1u)
+                {
+                    const uint32_t x = get(), y = get();
+                    back = (static_cast<size_t>(y) << 7) + (x & 0x7Fu);
+                    count = get();
+                    if (!(x & 0x80u)) { count |= two() << 8; count |= two() << 10; }
+                    count += 5u;
+                }
+                else
+                {
+                    const uint32_t x = get(), y = get();
+                    back = x | ((y & 7u) << 8);
+                    count = y >> 3; count |= two() << 5; count += 0x19u;
+                }
+                ++back;
+                if (back > out.size() || out.size() + count > size + 0x100u) return false;
+                for (size_t k = 0; k < count; ++k) out.push_back(out[out.size() - back]);
+                if (!(c & 0x80u)) break;
+            }
+        }
+        if (failed || out.size() < size) return false;
+        out.resize(size);  // la ultima orden puede pasarse en un byte
+        return true;
+    }
+
+    // Tabla de modulos que ese arranque lee: registros de 16 bytes {posicion en la ROM, direccion, tamano, 0}. La
+    // posicion empieza con el mismo tamano, y solo se admite si descomprime entero
+    std::vector<CompressedCode> findEaModules(const Bytes& rom)
+    {
+        std::vector<CompressedCode> found;
+        std::vector<uint8_t> out;
+        for (size_t at = 0x1000; at + 16 <= rom.n && at < 0x100000u && found.size() < 32; at += 4)
+        {
+            const uint32_t src = rom.word(at), vram = rom.word(at + 4), size = rom.word(at + 8);
+            if (size < 0x1000u || size > 0x400000u || vram < 0x80000400u || vram >= 0x80800000u || (vram & 3u) ||
+                src < 0x1000u || (src & 1u) || static_cast<size_t>(src) + 8 > rom.n || rom.word(at + 12) != 0 ||
+                rom.word(src) != size || !decompressEaLz(rom, src, out))
+                continue;
+            uint32_t returns = 0;
+            for (size_t p = 0; p + 4 <= out.size(); p += 4) returns += Bytes{ out.data(), out.size() }.word(p) == kJrRaWord;
+            if (returns >= 2) found.push_back({ "EALZ", src, size, returns, vram });
+        }
+        return found;
+    }
+
     std::vector<CompressedCode> findCompressedCode(const Bytes& rom, uint32_t counts[9], TaskProgress* task)
     {
         std::vector<CompressedCode> found;
@@ -1613,7 +1729,7 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const 
         taskAdvance(task_, static_cast<double>(&c - compressed_.data()) / static_cast<double>(compressed_.size()));
         if (!c.vram || added.size() >= kMaxBlocks || std::binary_search(skip.begin(), skip.end(), c.rom)) continue;
         std::vector<uint8_t> out;
-        if (!decompressBlock(rom, c.rom, out)) continue;
+        if (c.format == "EALZ" ? !decompressEaLz(rom, c.rom, out) : !decompressBlock(rom, c.rom, out)) continue;
         out.resize((out.size() + 15u) & ~static_cast<size_t>(15), 0);
         const uint64_t end = static_cast<uint64_t>(c.vram) + out.size();
         if (!isCodeRange(c.vram, end)) continue;
@@ -1626,11 +1742,12 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const 
         size_t textStart = 0, textEnd = 0;
         for (const Cluster& k : findCodeClusters(bytes, 0, 2))
         {
-            // El codigo va al principio del bloque; los grupos posteriores solo cuentan si estan cerca
-            if (textEnd && k.start > textEnd + 0x8000) break;
+            // El codigo va al principio del bloque; los grupos posteriores solo cuentan si estan cerca. Los modulos de
+            // Electronic Arts llevan datos grandes entre tramos de codigo (el menu de World Cup 98)
+            if (textEnd && k.start > textEnd + 0x8000 && c.format != "EALZ") break;
             // Un programa entero en zlib (Resident Evil 2) lleva delante el microcodigo del RSP, cuyos saltos pasan por
             // `jal` al arranque y parten sus funciones: su seccion empieza en el primer codigo de la CPU
-            if (!textEnd && c.format == "ZLIB") textStart = k.start;
+            if (!textEnd && (c.format == "ZLIB" || c.format == "EALZ")) textStart = k.start;
             textEnd = k.textEnd;
         }
         if (!textEnd) continue;
@@ -1646,13 +1763,26 @@ void RomAnalyzer::addCompressedSections(const uint8_t* data, size_t size, const 
         if (duplicate) continue;
 
         if (recompRom_.empty()) { recompRom_.assign(data, data + size); recompRom_.resize((size + 15u) & ~static_cast<size_t>(15), 0); }
+        // Los programas de Electronic Arts se turnan detras del motor y sus tablas de saltos estan en los datos de este:
+        // delante de cada uno va esa copia, para que N64Recomp las lea a la misma distancia que en memoria
+        if (c.format == "EALZ")
+            for (size_t i = 0; i < added.size(); ++i)
+            {
+                const uint64_t residentEnd = static_cast<uint64_t>(addedAt[i]) + added[i].size();
+                if (addedAt[i] >= c.vram || residentEnd < c.vram || residentEnd > c.vram + 16u) continue;
+                recompRom_.insert(recompRom_.end(), added[i].begin(), added[i].begin() + (c.vram - addedAt[i]));
+                break;
+            }
         CodeSection s;
         s.rom = static_cast<uint32_t>(recompRom_.size() + textStart);
         s.vram = c.vram + static_cast<uint32_t>(textStart);
         s.size = static_cast<uint32_t>(out.size() - textStart);
+        // Sin el relleno: el motor acaba justo donde empiezan sus programas y no debe contarse como solapado con ellos
+        if (c.format == "EALZ") s.size = static_cast<uint32_t>(c.size - textStart) & ~3u;
         s.textEnd = c.vram + static_cast<uint32_t>(textEnd);
         s.block = ++block;
         s.packedRom = c.rom;
+        s.linked = c.format == "EALZ";
         recompRom_.insert(recompRom_.end(), out.begin(), out.end());
         sections_.push_back(s);
         addedAt.push_back(c.vram);
@@ -1842,6 +1972,7 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     uint32_t counts[9] = {};
     taskStep(task_, "Buscando bloques comprimidos", 0.08f, 0.38f);
     compressed_ = findCompressedCode(rom, counts, task_);
+    for (CompressedCode& c : findEaModules(rom)) compressed_.push_back(std::move(c));
     if (taskCancelled(task_)) return;
     taskStep(task_, "Buscando overlays reubicables", 0.38f, 0.42f);
     std::vector<RelocOverlay> overlays = findRelocatableOverlays(rom);
@@ -2141,7 +2272,7 @@ namespace
     // apunta a sus propias funciones, no a estas)
     std::vector<std::pair<uint32_t, uint32_t>> findMissingFunctions(
         const std::vector<uint8_t>& rom, const CodeRange& range, const std::vector<CodeRange>& callers,
-        const std::map<uint32_t, uint32_t>& known, size_t refLimit = SIZE_MAX, size_t ownBytes = 0)
+        const std::map<uint32_t, uint32_t>& known, size_t refLimit = SIZE_MAX, size_t ownBytes = 0, bool linked = false)
     {
         constexpr uint32_t kJrRa = 0x03E00008u;
         const uint32_t lo = range.vramStart, hi = range.textEnd;
@@ -2283,6 +2414,30 @@ namespace
             return framed;
         };
 
+        // Fin de una funcion a la que solo apunta un puntero, siguiendo tambien sus `j` internos (el compilador de
+        // Electronic Arts los usa como `b`). 0 si algo no es una instruccion o no acaba
+        auto linkedEnd = [&](uint32_t start) -> uint32_t {
+            uint32_t farthest = start, target = 0;
+            for (uint32_t a = start; a + 8 <= hi && a < start + 0x1000u; a += 4)
+            {
+                const uint32_t insn = word(a), op = insn >> 26;
+                if (!isValidInstruction(insn)) return 0;
+                if (branchTarget(insn, a, target))
+                {
+                    if (target < start || target >= start + 0x1000u) return 0;
+                    farthest = (std::max)(farthest, target);
+                }
+                if (op == 0x02)
+                {
+                    target = jumpTarget(a, insn);
+                    if (target > a && target < start + 0x1000u) farthest = (std::max)(farthest, target);
+                    else if (a >= farthest) return a + 8;
+                }
+                if (insn == kJrRa && a >= farthest) return a + 8;
+            }
+            return 0;
+        };
+
         std::set<uint32_t> candidates(calls);
         candidates.insert(refs.begin(), refs.end());
         uint32_t lastEnd = lo;
@@ -2299,6 +2454,15 @@ namespace
             const bool called = calls.count(p) != 0;
             // Un puntero solo es creible si cae fuera de lo conocido y justo despues de un retorno
             if (!called && (p < lastEnd || covered[(p - lo) / 4] || !afterReturn(p))) continue;
+            // En un programa enlazado de una vez un puntero justo detras de un retorno es una funcion, aunque no tenga
+            // marco al principio y salte o llame por dentro (las tablas de rutinas del motor de World Cup 98)
+            if (linked && !called)
+                if (const uint32_t end = linkedEnd(p); end && !touchesHardware(p, end))
+                {
+                    found.push_back({ p, end - p });
+                    lastEnd = end;
+                    continue;
+                }
             const uint32_t end = functionEnd(p);
             // Una de hardware llamada desde fuera de su seccion (o desde un bloque comprimido) debe figurar igualmente: sin su simbolo N64Recomp descarta
             // a quien la llama (la propia funcion tampoco se recompila y el exportador le pone su stub)
@@ -2674,7 +2838,7 @@ bool RomAnalyzer::exportToml(const std::string& outputPath, TaskProgress* task) 
             }
         };
         for (const auto& fn : prologues) write(fn.first, fn.second);
-        for (const auto& fn : findMissingFunctions(image, range, callers, prologues, refLimit, s.size)) write(fn.first, fn.second);
+        for (const auto& fn : findMissingFunctions(image, range, callers, prologues, refLimit, s.size, s.linked)) write(fn.first, fn.second);
         for (const auto& fn : gapLeafFunctions(image, range, declared)) write(fn.first, fn.second);
         if (lowProgram_ && s.vram < 0x00800000u)
         {

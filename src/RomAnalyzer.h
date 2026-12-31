@@ -38,6 +38,7 @@ struct CodeSection {
     // > 0: codigo extraido de un bloque comprimido; `rom` es su posicion en la imagen ampliada. Pueden compartir
     // vram entre si: sus funciones llevan el sufijo _c<block> y el runtime elige segun lo cargado en RDRAM
     uint32_t block = 0, packedRom = 0;
+    bool linked = false;  // modulo de la tabla de un programa enlazado de una vez (Electronic Arts)
     // > 0: overlay reubicable (el juego lo carga en una direccion libre y corrige sus instrucciones). `vram` es
     // la direccion con la que se enlazo; sus funciones llevan el sufijo _r<overlay>
     uint32_t overlay = 0;

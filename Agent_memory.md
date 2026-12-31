@@ -1771,3 +1771,9 @@ Grupos por firma (pendientes):
 - QB 99 corre el doble a 60: NQ9 en la lista de 30 fps. QB 2000 se queda a 60 (hangtime y reloj van a tiempo real).
 - Probado (31 arranques entre los dos): 99 a 30 fps (min 29.4); 2000 a 59.8 de media (min 55.6); sin silencios salvo el arranque. Audio no escuchado; sin regresion; Android/Quest solo sintaxis.
 - PARA EL PASO 2: un cierre 0xC0000374 en cada juego (no se repitio con capturar_monton); QB 2000: parte del modulo de menus con saltos desfasados 0x10000 (no ejecutada), intro a 40 fps, y el dialogo de guardar se cierra con una sola A sobre Continue.
+
+## 2026-12-30 - (187) World Cup 98: el programa del partido se recompila a C (compresion LZ de Electronic Arts)
+- Motor y programas (menus, partido y un tercero) comprimidos con un LZ de EA con tabla en ROM 0x16940; el analizador no lo conocia y solo pillaba los menus en la captura del arranque: el partido iba por el interprete (1.8 M instr/s).
+- RomAnalyzer: descompresor EA, deteccion generica de la tabla, datos del motor delante de cada modulo (tablas de saltos) y funciones solo apuntadas. 4010 -> 5343 funciones, 8 interpretadas, 0 sin cubrir.
+- Probado (17 arranques): 60 fps en partido (bajada a 15 al empezar la repeticion del gol, la pide el juego con func_80099654(15)), sin silencios salvo el arranque, guarda en Controller Pak. No se probo cargar la partida.
+- FIFA 99 y Knockout Kings 2000 comparten compresion: compilan (0 sin cubrir), arrancan con imagen y sin silencios; igual FIFA RTWC 98. Comprobarlos jugando en el paso 2 (grupo EA). Android/Quest no probados.
