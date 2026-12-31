@@ -42,6 +42,9 @@ struct CodeSection {
     // > 0: overlay reubicable (el juego lo carga en una direccion libre y corrige sus instrucciones). `vram` es
     // la direccion con la que se enlazo; sus funciones llevan el sufijo _r<overlay>
     uint32_t overlay = 0;
+    // Modulo USO de Nintendo: sus relocs no van a N64Recomp (el exportador lee de la RDRAM lo que el juego corrige)
+    // y target = 0 en una reubicacion quiere decir que llama o apunta a otro modulo
+    bool uso = false;
     std::vector<SectionReloc> relocs;      // las del codigo, ordenadas por direccion
     std::vector<uint32_t> entries;         // comienzos de funcion que prueban sus reubicaciones
     std::vector<uint32_t> tableTargets;    // destinos de tablas de saltos

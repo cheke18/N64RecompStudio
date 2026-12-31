@@ -1784,3 +1784,8 @@ Grupos por firma (pendientes):
 - Remuestreo: tabla de 4 puntos leida de los datos de cada microcodigo (antes cubica, hasta 3100/32767 de diferencia).
 - Probado: 10 arranques entre los dos, sin cortes ni silencios. Por tocar el motor comun, SM64, MK64, Conker y RE2 tres minutos cada uno: 30/30/30 fps (RE2 120 en menus, igual que antes), sin silencios ni cierres; RE2 no paso del menu de partidas. Audio no escuchado; Android/Quest solo sintaxis.
 - PENDIENTE: 1080 con 808 de 1431 funciones interpretadas (40 M instr/s), pasar a C. GoldenEye: columna azul de 3 px a la izquierda en algun fotograma (sin comparar).
+
+## 2026-12-31 - (189) 1080 Snowboarding: los modulos USO se recompilan a C
+- Solo el arranque es codigo fijo; el juego va en modulos reubicables USO de Nintendo (algunos en Yay0). Antes 808 de 1431 funciones interpretadas (49 M instr/s).
+- El analizador los descomprime y enlaza; el C lee de memoria los campos que el juego reubica; ganchos de libultra por firma tambien en modulos (osYieldThread: 1 de cada 64 llamadas pasa por el planificador). Ahora 10 de 3591 interpretadas (cop0/cache), 0 sin cubrir.
+- Probado: 2 min de carrera, unos 60 fps, sin silencios ni cierres (13 arranques con los de audio). Solo 1080 tiene la firma USO en las 293 ROM. Solo primera pista; guardado, Android y Quest sin probar. osJamMesg sigue sin gancho.

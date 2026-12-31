@@ -1751,6 +1751,14 @@ extern "C" void n64_os_yield_thread(uint8_t* rdram, recomp_context* ctx) {
     gsched::yield(lk);
 }
 
+// osYieldThread de un modulo USO: 1080 Snowboarding espera dandole vueltas (cerca de un millon por segundo). Tomar el
+// candado en cada una retrasaba la entrega de los eventos (huecos de audio): solo una de cada 64 pasa por el planificador
+extern "C" void n64_os_yield_module(uint8_t* rdram, recomp_context* ctx) {
+    static thread_local uint32_t t_yields = 0;
+    if ((++t_yields & 63u) != 0u) { n64_spin_yield(); return; }
+    n64_os_yield_thread(rdram, ctx);
+}
+
 // __f_to_ll de libultra (float -> entero de 64 bits en v0:v1): el recompilador no traduce trunc.l.s
 extern "C" void n64_f_to_ll(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;

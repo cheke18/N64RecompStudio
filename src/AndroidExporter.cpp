@@ -155,9 +155,200 @@ namespace
         return blocks;
     }
 
+    // Modulos USO (secciones ".uso_" de symbols.toml): overlays reubicables cuyas correcciones no puede calcular el C
+    // porque apuntan a trozos que el juego reserva por separado y a otros modulos. Cada instruccion que el juego
+    // corrige al cargar se deja leyendo su campo de la memoria
+    struct UsoReloc { uint32_t type = 0; bool external = false; };
+    struct UsoSection { uint32_t index = 0, rom = 0, vram = 0, size = 0; std::map<uint32_t, UsoReloc> relocs; };
+
+    std::vector<UsoSection> readUsoSections(const std::filesystem::path& symbols)
+    {
+        std::vector<UsoSection> sections;
+        std::ifstream in(symbols);
+        std::string line;
+        UsoSection current;
+        uint32_t index = 0;
+        bool open = false, uso = false;
+        auto close = [&]() { if (open && uso) sections.push_back(current); if (open) ++index; };
+        auto value = [](const std::string& s, size_t from) { return static_cast<uint32_t>(std::strtoul(s.c_str() + from, nullptr, 16)); };
+        while (std::getline(in, line))
+        {
+            if (line.rfind("[[section]]", 0) == 0) { close(); current = UsoSection{}; current.index = index; open = true; uso = false; }
+            else if (line.rfind("rom = ", 0) == 0) current.rom = value(line, 6);
+            else if (line.rfind("vram = ", 0) == 0) current.vram = value(line, 7);
+            else if (line.rfind("size = ", 0) == 0) current.size = value(line, 7);
+            else if (line.rfind("name = \".uso_", 0) == 0) uso = true;
+            else if (line.rfind("    # type = \"R_MIPS_", 0) == 0)
+            {
+                const size_t at = line.find("vram = 0x");
+                if (at == std::string::npos) continue;
+                UsoReloc r;
+                r.type = line.find("R_MIPS_26") != std::string::npos ? 4u : line.find("R_MIPS_HI16") != std::string::npos ? 5u : 6u;
+                r.external = line.find(" externa") != std::string::npos;
+                current.relocs[value(line, at + 9)] = r;
+            }
+        }
+        close();
+        return sections;
+    }
+
+    const UsoSection* usoSectionAt(const std::vector<UsoSection>& sections, uint32_t vram)
+    {
+        for (const UsoSection& s : sections)
+            if (vram >= s.vram && vram - s.vram < s.size) return &s;
+        return nullptr;
+    }
+
+    // Direccion de una funcion generada (func_XXXXXXXX_rN o static_N_XXXXXXXX); 0 si el nombre es otro
+    uint32_t functionAddress(const std::string& name)
+    {
+        if (name.rfind("func_", 0) == 0 && name.size() >= 13) return static_cast<uint32_t>(std::strtoul(name.substr(5, 8).c_str(), nullptr, 16));
+        if (name.rfind("static_", 0) == 0 && name.size() >= 17) return static_cast<uint32_t>(std::strtoul(name.c_str() + name.size() - 8, nullptr, 16));
+        return 0;
+    }
+
+    // Reescribe el C de los modulos USO: inmediatos reubicados leidos de la memoria (la base es la del modulo con el
+    // que se entro, `uso_base`), llamadas a otro modulo por la direccion que dejo el juego en el `jal`, y los ganchos
+    // de libultra por la misma firma con la que el interprete la reconoce (el programa principal va en un modulo)
+    bool patchUsoModules(const std::filesystem::path& recompDir, const std::vector<UsoSection>& sections, const std::vector<uint8_t>& image,
+                         bool& createThreadHooked, bool& hasThreadScheduler, std::vector<std::string>& logs)
+    {
+        {
+            std::ofstream header(recompDir / "uso.h", std::ios::trunc);
+            header << "#pragma once\n#include \"recomp.h\"\n"
+                      "// Campos que el juego corrige al cargar un modulo, leidos de la instruccion que hay en memoria\n"
+                      "#define USO_AT(off) ((gpr)(int32_t)(uso_base + (int32_t)(off)))\n"
+                      "#define USO_HI(off) ((uint32_t)MEM_HU(2, USO_AT(off)))\n"
+                      "#define USO_LO(off) ((int32_t)MEM_H(2, USO_AT(off)))\n"
+                      "#define USO_CALL(off) (0x80000000u | (((uint32_t)MEM_W(0, USO_AT(off)) & 0x03FFFFFFu) << 2))\n";
+            if (!header.good()) return false;
+        }
+        size_t immediates = 0, calls = 0, missed = 0;
+        std::map<std::string, size_t> hooks;
+        std::error_code ec;
+        std::vector<std::filesystem::path> files;
+        for (const auto& entry : std::filesystem::directory_iterator(recompDir, ec))
+        {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("funcs_", 0) == 0 && entry.path().extension() == ".c") files.push_back(entry.path());
+        }
+        std::sort(files.begin(), files.end());
+        for (const std::filesystem::path& file : files)
+        {
+            std::ifstream in(file);
+            std::vector<std::string> out;
+            std::string line;
+            const UsoSection* section = nullptr;
+            uint32_t immediateAt = 0, callAt = 0, type = 0;  // reubicacion pendiente de la ultima instruccion comentada
+            bool unsignedImmediate = false, modified = false;
+            while (std::getline(in, line))
+            {
+                const size_t text = line.find_first_not_of(" \t");
+                if (line.rfind("RECOMP_FUNC void ", 0) == 0)
+                {
+                    const std::string name = line.substr(17, line.find('(', 17) - 17);
+                    const uint32_t vram = functionAddress(name);
+                    section = vram ? usoSectionAt(sections, vram) : nullptr;
+                    immediateAt = callAt = 0;
+                    if (section)
+                    {
+                        std::string added = "\n    const int32_t uso_base = section_addresses[" + std::to_string(section->index) + "]; (void)uso_base;";
+                        const n64sig::Match m = n64sig::classify([&](uint32_t pc, uint32_t& word) {
+                            if (pc < section->vram || pc - section->vram + 4u > section->size) return false;
+                            const size_t at = static_cast<size_t>(section->rom) + (pc - section->vram);
+                            if (at + 4 > image.size()) return false;
+                            word = (static_cast<uint32_t>(image[at]) << 24) | (static_cast<uint32_t>(image[at + 1]) << 16) |
+                                   (static_cast<uint32_t>(image[at + 2]) << 8) | static_cast<uint32_t>(image[at + 3]);
+                            return true;
+                        }, vram, true);
+                        // (el que ya lo lleve de la busqueda por texto conserva el suyo)
+                        if (m.name && line.find("n64_o") == std::string::npos)
+                        {
+                            const std::string hook = m.name;
+                            if (hook == "n64_on_os_create_thread")
+                            {
+                                added += "\n    n64_creator_gp = (uint32_t)ctx->r28; n64_on_os_create_thread(rdram, (uint32_t)ctx->r4, (uint32_t)ctx->r5, (uint32_t)ctx->r6, (uint32_t)ctx->r7, (uint32_t)n64_mem_read32(rdram, (uint64_t)(ctx->r29 + 0x10)));";
+                                createThreadHooked = true;
+                            }
+                            // (un modulo que espera dando vueltas a osYieldThread no puede tomar el candado en cada una)
+                            else added += "\n    " + (hook == "n64_os_yield_thread" ? std::string("n64_os_yield_module") : hook) +
+                                          (m.replaces ? "(rdram, ctx); return;" : "(rdram, ctx);");
+                            if (hook == "n64_os_start_thread") hasThreadScheduler = true;
+                            ++hooks[hook];
+                        }
+                        line.insert(line.find('{') + 1, added);
+                        line.insert(0, "#include \"uso.h\"\n");
+                        modified = true;
+                    }
+                }
+                else if (section && text != std::string::npos && line.compare(text, 5, "// 0x") == 0)
+                {
+                    const uint32_t at = static_cast<uint32_t>(std::strtoul(line.c_str() + text + 5, nullptr, 16));
+                    if (immediateAt) ++missed;
+                    immediateAt = 0;
+                    const auto reloc = section->relocs.find(at);
+                    if (reloc != section->relocs.end())
+                    {
+                        if (reloc->second.type != 4u)
+                        {
+                            immediateAt = at;
+                            type = reloc->second.type;
+                            unsignedImmediate = type == 5u || line.find(": ori ") != std::string::npos;
+                        }
+                        else if (reloc->second.external) callAt = at;
+                    }
+                }
+                else if (section && text != std::string::npos)
+                {
+                    if (immediateAt)
+                    {
+                        const size_t found = line.find("0X");
+                        if (found != std::string::npos)
+                        {
+                            size_t begin = found, end = found + 2;
+                            if (begin && line[begin - 1] == '-') --begin;
+                            while (end < line.size() && std::isxdigit(static_cast<unsigned char>(line[end]))) ++end;
+                            char macro[32];
+                            std::snprintf(macro, sizeof(macro), "%s(0x%X)", unsignedImmediate ? "USO_HI" : "USO_LO", immediateAt - section->vram);
+                            line.replace(begin, end - begin, macro);
+                            immediateAt = 0;
+                            ++immediates;
+                        }
+                    }
+                    const size_t paren = line.find("(rdram, ctx);", text);
+                    if (paren != std::string::npos && (line.compare(text, 5, "func_") == 0 || line.compare(text, 7, "static_") == 0))
+                    {
+                        const std::string callee = line.substr(text, paren - text);
+                        if (callAt)
+                        {
+                            char call[64];
+                            std::snprintf(call, sizeof(call), "LOOKUP_FUNC(USO_CALL(0x%X))", callAt - section->vram);
+                            line.replace(text, paren - text, call);
+                            callAt = 0;
+                            ++calls;
+                        }
+                        else if (usoSectionAt(sections, functionAddress(callee)) == section)
+                            line.insert(text, "section_addresses[" + std::to_string(section->index) + "] = uso_base; ");
+                    }
+                }
+                out.push_back(line);
+            }
+            in.close();
+            if (!modified) continue;
+            std::ofstream rewritten(file, std::ios::trunc);
+            for (const std::string& l : out) rewritten << l << "\n";
+            if (!rewritten.good()) return false;
+        }
+        logs.push_back("Modulos USO: " + std::to_string(sections.size()) + "; campos reubicados leidos de la memoria: " +
+                       std::to_string(immediates) + ", llamadas a otro modulo: " + std::to_string(calls) + ", sin sitio: " + std::to_string(missed));
+        for (const auto& hook : hooks) logs.push_back("Gancho de libultra (modulo): " + hook.first + " x" + std::to_string(hook.second));
+        return true;
+    }
+
     // Overlays reubicables (funciones func_XXXXXXXX_rN): el juego los carga donde tiene sitio, asi que el runtime
     // los reconoce por sus instrucciones, sin contar los campos que cambian al reubicar
-    std::string relocatableTables(const std::filesystem::path& symbols, const std::vector<uint8_t>& rom)
+    std::string relocatableTables(const std::filesystem::path& symbols, const std::vector<uint8_t>& rom,
+                                  const std::set<std::string>& interpretedStubs)
     {
         struct Section { uint32_t index = 0, rom = 0, vram = 0; std::vector<std::pair<uint32_t, uint32_t>> functions;
                          std::vector<std::string> names; std::map<uint32_t, uint32_t> masks; };  // vram -> clase de mascara
@@ -186,6 +377,19 @@ namespace
             close();
         }
         if (sections.empty()) return {};
+        // Con modulos USO hay miles de funciones y cada llamada entre modulos pasa por aqui
+        const std::vector<UsoSection> uso = readUsoSections(symbols);
+        if (!uso.empty())
+            for (Section& s : sections)
+            {
+                std::vector<std::pair<std::pair<uint32_t, uint32_t>, std::string>> sorted;
+                const bool module = usoSectionAt(uso, s.vram) != nullptr;
+                for (size_t i = 0; i < s.functions.size(); ++i)
+                    if (!module || !interpretedStubs.count(s.names[i])) sorted.push_back({ s.functions[i], s.names[i] });
+                std::sort(sorted.begin(), sorted.end());
+                s.functions.clear(); s.names.clear();
+                for (const auto& f : sorted) { s.functions.push_back(f.first); s.names.push_back(f.second); }
+            }
 
         // Huella de `samples` instrucciones repartidas; `mask` guarda 2 bits por muestra: 0 entera, 1 sin los 16 bits
         // bajos (HI16 / LO16), 2 solo el codigo de operacion (salto)
@@ -256,9 +460,15 @@ namespace
                "        const RelocSection* s = &kRelocSections[i];\n"
                "        const uint32_t base = s_loadedAt[i];\n"
                "        if (!base || vram - base >= s->words * 4u || !reloc_matches(base, s->words, s->mask, s->hash)) continue;\n"
-               "        for (uint32_t f = s->first; f < s->first + s->count; ++f)\n"
-               "            if (kRelocFuncs[f].offset == vram - base) { s_sectionAddress[s->index] = (int32_t)base; return kRelocFuncs[f].fn; }\n"
-               "    }\n"
+            << (uso.empty()
+                ? "        for (uint32_t f = s->first; f < s->first + s->count; ++f)\n"
+                  "            if (kRelocFuncs[f].offset == vram - base) { s_sectionAddress[s->index] = (int32_t)base; return kRelocFuncs[f].fn; }\n"
+                // Busqueda binaria; lo que cae en un modulo cargado y no es comienzo de funcion lo atiende el interprete
+                : "        uint32_t lo = s->first, hi = s->first + s->count;\n"
+                  "        while (lo < hi) { const uint32_t mid = lo + (hi - lo) / 2; if (kRelocFuncs[mid].offset < vram - base) lo = mid + 1; else hi = mid; }\n"
+                  "        if (lo < s->first + s->count && kRelocFuncs[lo].offset == vram - base) { s_sectionAddress[s->index] = (int32_t)base; return kRelocFuncs[lo].fn; }\n"
+                  "        return missing_lookup;\n")
+            << "    }\n"
                "    for (size_t i = 0; i < RELOC_SECTIONS; ++i) {\n"
                "        const RelocSection* s = &kRelocSections[i];\n"
                "        for (uint32_t f = s->first; f < s->first + s->count; ++f) {\n"
@@ -2970,6 +3180,19 @@ copiedCount++;
             }
 }
 }
+    {
+        const std::vector<UsoSection> uso = readUsoSections(std::filesystem::path(recompOutputDir) / "symbols.toml");
+        if (!uso.empty())
+        {
+            std::ifstream in(std::filesystem::path(recompOutputDir) / "recomp_rom.z64", std::ios::binary);
+            const std::vector<uint8_t> image((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (!patchUsoModules(recompDir, uso, image, createThreadHooked, hasThreadScheduler, logs))
+            {
+                logs.push_back("ERROR: No se pudieron adaptar los modulos USO");
+                return false;
+            }
+        }
+    }
 }
 if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
 {
@@ -3009,7 +3232,23 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
         cover.translated = definedFuncs.size();
         // Cuerpo de un stub: vacio (devuelve 0), salvo las funciones de hardware reconocidas y las entradas de tablas
         // de overlays como las de Banjo-Tooie (`syscall`, o el `j` ya escrito encima), que atiende el interprete
+        const std::vector<UsoSection> usoSections = readUsoSections(std::filesystem::path(recompOutputDir) / "symbols.toml");
         auto stubBody = [&](const std::string& fname) -> std::string {
+            const uint32_t address = usoSections.empty() ? 0u : functionAddress(fname);
+            if (const UsoSection* module = address ? usoSectionAt(usoSections, address) : nullptr)
+            {
+                if (const char* hook = hardwareHookFor(fname, romSections, romBytes, osBlocks))
+                {
+                    logs.push_back("Hardware HLE: " + fname + " -> " + hook);
+                    ++cover.runtime;
+                    return std::string("{ ") + hook + "(rdram, ctx); }";
+                }
+                char call[128];
+                std::snprintf(call, sizeof(call), "{ n64_interp_call(rdram, ctx, (uint32_t)section_addresses[%u] + 0x%Xu); }",
+                              module->index, address - module->vram);
+                ++cover.interpreted;
+                return call;
+            }
             const auto signature = stubSignatures.find(fname);
             if (signature != stubSignatures.end() && fname.size() >= 13 && fname.rfind("func_", 0) == 0 &&
                 ((signature->second.first & 0xFC00003Fu) == 0x0000000Cu ||
@@ -3345,7 +3584,7 @@ if (!next("Generando las funciones de apoyo", 0.7f, 0.86f)) return false;
                           "    return missing_lookup;  // ningun overlay con esa direccion esta cargado\n"
                           "}\n";
             }
-            const std::string relocatable = relocatableTables(std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes);
+            const std::string relocatable = relocatableTables(std::filesystem::path(recompOutputDir) / "symbols.toml", romBytes, interpretedStubs);
             if (!relocatable.empty())
             {
                 if (shared.empty()) tblOut << "extern uint8_t* n64_rdram_base;\n";

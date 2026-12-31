@@ -152,7 +152,8 @@ struct Text {
 }  // namespace detail
 
 // Firmas (las mismas que aplica el exportador al C generado) de la funcion cuyo texto es `t`
-inline Match recognise(const detail::Text& t) {
+// `module`: la funcion es de un modulo cargado en ejecucion (USO), donde los datos propios quedan por debajo de la base
+inline Match recognise(const detail::Text& t, bool module = false) {
     Match out;
     const std::string& body = t.body;
     const std::string& code = t.code;
@@ -245,7 +246,7 @@ inline Match recognise(const detail::Text& t) {
             b(R"(sw\s+\$t\d, 0x4\(\$t\d\))") && b(R"(lhu\s+\$t\d, 0x10\(\$)") && b(R"(addiu\s+\$at, \$zero, 0x1\n)") && b(R"(slt\s+\$at, \$t\d, \$t\d)"))
             return replace("n64_os_set_thread_pri");
         if (t.lines > 8 && t.lines <= 26 && b(R"(addiu\s+\$t\d, \$zero, 0x2\n)") && b(R"(sh\s+\$t\d, 0x10\(\$t\d\))") &&
-            b(R"(lw\s+\$t\d, 0x[0-9A-F]+\(\$t\d\))") && !b(R"(\$a0, 0x\w+\(\$sp\))") && b(R"(jal[\s\S]*jal[\s\S]*jal)"))
+            b(module ? R"(lw\s+\$t\d, -?0x[0-9A-F]+\(\$t\d\))" : R"(lw\s+\$t\d, 0x[0-9A-F]+\(\$t\d\))") && !b(R"(\$a0, 0x\w+\(\$sp\))") && b(R"(jal[\s\S]*jal[\s\S]*jal)"))
             return replace("n64_os_yield_thread");
         if (t.lines >= 25 && t.lines <= 100 && b(R"(sw\s+\$a0, 0x(28|38)\(\$sp\))") && !b(R"(sw\s+\$a1, 0x(2C|3C)\(\$sp\))") &&
             b(R"(lhu\s+\$\w+, 0x10\(\$)") && !b(R"(slt\s+\$)") && !t.find("break ") && b(R"(jal[\s\S]*jal[\s\S]*jal)")) {
@@ -367,7 +368,7 @@ inline Match recognise(const detail::Text& t) {
 // Desensambla desde `vram` (hasta el `jr $ra` final de la funcion o 160 instrucciones) y reconoce la funcion.
 // `fetch(pc, word)` lee una instruccion de la RDRAM
 template <class Fetch>
-inline Match classify(Fetch&& fetch, uint32_t vram) {
+inline Match classify(Fetch&& fetch, uint32_t vram, bool module = false) {
     detail::Text t;
     uint32_t farthest = 0;
     for (uint32_t i = 0; i < 160u; ++i) {
@@ -395,7 +396,7 @@ inline Match classify(Fetch&& fetch, uint32_t vram) {
             break;
         }
     }
-    return recognise(t);
+    return recognise(t, module);
 }
 
 }  // namespace n64sig

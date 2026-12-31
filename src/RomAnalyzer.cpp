@@ -1452,6 +1452,152 @@ namespace
         }
     }
 
+    // Modulos "USO" de Nintendo (1080 Snowboarding): el programa entero va en archivos reubicables que el juego carga
+    // donde tiene sitio. Cada uno es una serie de trozos {tipo, tamano, 0, comprimido (Yay0), 0, datos}: 1 simbolos,
+    // 2 / 3 / 4 reubicaciones de texto / datos / rodata, 5 texto, 6 datos, 7 rodata, 8 bss, 11 fin; empieza con un
+    // trozo de tipo 0 y 0x2C bytes marcado con 0x12345678. Aqui se enlazan en una direccion ficticia para recompilarlos;
+    // el juego corrige despues texto y datos, y el exportador lee esas correcciones de la memoria. Los simbolos de otro
+    // modulo (clase 1) solo se conocen al cargar: su llamada apunta provisionalmente a la primera funcion del propio
+    std::pair<size_t, size_t> findUsoModules(const Bytes& rom, std::vector<RelocOverlay>& overlays)
+    {
+        std::pair<size_t, size_t> region{ 0, 0 };
+        uint32_t vram = 0x81000000u;
+        for (const RelocOverlay& o : overlays) vram = (std::max)(vram, (o.section.vram + o.section.size + 0xFFFFu) & ~0xFFFFu);
+        std::set<std::vector<uint8_t>> seen;  // modulos con el mismo codigo: basta uno, sirve para todos
+        for (size_t at = 0x1000; at + 0x44 <= rom.n && vram < 0x8E000000u; at += 2)
+        {
+            if (rom.word(at) != 0 || rom.word(at + 4) != 0x2Cu || rom.word(at + 12) != 0x12345678u) continue;
+            std::vector<uint8_t> chunk[8];
+            uint32_t bss = 0;
+            bool ended = false;
+            size_t p = at + 12 + 0x2C;
+            for (int i = 0; i < 16 && p + 12 <= rom.n; ++i)
+            {
+                const uint32_t type = rom.word(p), length = rom.word(p + 4);
+                if (type == 11u) { ended = true; p += 12; break; }
+                if (type > 12u || length > 0x800000u) break;
+                if (type == 8u) { bss = length; p += 12; continue; }
+                if (length > rom.n - p - 12) break;
+                if (type >= 1u && type <= 7u)
+                {
+                    if (rom.d[p + 9] & 1u) { if (length < 16 || !decompressBlock(rom, p + 12, chunk[type])) break; }
+                    else chunk[type].assign(rom.d + p + 12, rom.d + p + 12 + length);
+                }
+                p += 12 + length;
+            }
+            if (!ended) continue;
+            if (!region.first) region.first = at;
+            region.second = p;
+            std::vector<uint8_t>& text = chunk[5];
+            if (text.size() < 16 || (text.size() & 3u) || bss > 0x800000u || !seen.insert(text).second) continue;
+
+            auto padded = [](size_t n) { return static_cast<uint32_t>((n + 15u) & ~static_cast<size_t>(15)); };
+            uint32_t base[9] = {};
+            base[5] = vram;
+            base[7] = base[5] + padded(text.size());
+            base[6] = base[7] + padded(chunk[7].size());
+            base[8] = base[6] + padded(chunk[6].size());
+            std::vector<uint8_t> image(base[8] - vram, 0);
+            std::copy(text.begin(), text.end(), image.begin());
+            std::copy(chunk[7].begin(), chunk[7].end(), image.begin() + (base[7] - vram));
+            std::copy(chunk[6].begin(), chunk[6].end(), image.begin() + (base[6] - vram));
+            const uint32_t textEnd = vram + static_cast<uint32_t>(text.size());
+            auto inText = [&](uint32_t a) { return a >= vram && a < textEnd && !(a & 3u); };
+
+            const Bytes syms{ chunk[1].data(), chunk[1].size() };
+            const size_t symbols = syms.n / 12;
+            std::set<uint32_t> entries, tableTargets;
+            for (size_t i = 0; i < symbols; ++i)  // funciones exportadas
+            {
+                const uint32_t flags = syms.word(i * 12) >> 16;
+                if ((flags & 7u) == 2u && (flags >> 4) == 5u && inText(vram + syms.word(i * 12 + 4))) entries.insert(vram + syms.word(i * 12 + 4));
+            }
+            const std::set<uint32_t> exported = entries;
+
+            RelocOverlay o;
+            o.section.uso = true;
+            bool valid = true;
+            auto word = [&](size_t off) { return Bytes{ image.data(), image.size() }.word(off); };
+            auto put = [&](size_t off, uint32_t v) {
+                for (int k = 0; k < 4; ++k) image[off + k] = static_cast<uint8_t>(v >> (24 - 8 * k));
+            };
+            std::vector<std::pair<size_t, bool>> externalCalls;  // posicion y si es `j`
+            for (int table = 2; table <= 4 && valid; ++table)
+            {
+                const Bytes r{ chunk[table].data(), chunk[table].size() };
+                const int target = table == 2 ? 5 : table == 3 ? 6 : 7;
+                const size_t start = base[target] - vram, length = chunk[target].size();
+                size_t highAt = SIZE_MAX;   // HI16 a la espera de su LO16
+                uint32_t highImm = 0;
+                for (size_t i = 0; i + 12 <= r.n && valid; i += 12)
+                {
+                    const uint32_t info = r.word(i), off = r.word(i + 4), type = info & 7u, index = info >> 4;
+                    if (index >= symbols || type < 1u || type > 4u || (off & 1u) || static_cast<size_t>(off) + 4 > length) { valid = false; break; }
+                    const uint32_t flags = syms.word(index * 12) >> 16, value = syms.word(index * 12 + 4);
+                    const uint32_t kind = flags & 7u, section = flags >> 4;
+                    const bool local = (kind == 2u || kind == 4u) && section >= 5u && section <= 8u;
+                    const bool known = local || kind == 3u;
+                    const uint32_t s = local ? base[section] + value : value;
+                    const size_t pos = start + off;
+                    const uint32_t w = word(pos), address = vram + static_cast<uint32_t>(pos);
+                    const bool code = table == 2;
+                    if (type == 1u)  // R_MIPS_26
+                    {
+                        const uint32_t destination = 0x80000000u | (((w & 0x03FFFFFFu) << 2) + s);
+                        if (!known) { if (code) externalCalls.push_back({ pos, (w >> 26) == 2u }); }
+                        else
+                        {
+                            put(pos, (w & 0xFC000000u) | ((destination >> 2) & 0x03FFFFFFu));
+                            if (inText(destination) && (w >> 26) == 3u) entries.insert(destination);
+                        }
+                        if (code) o.section.relocs.push_back({ address, known ? destination : 0u, 4u });
+                    }
+                    else if (type == 3u)  // HI16
+                    {
+                        highAt = pos;
+                        highImm = w & 0xFFFFu;
+                        if (code) o.section.relocs.push_back({ address, known ? s : 0u, 5u });
+                    }
+                    else if (type == 2u)  // LO16
+                    {
+                        const uint32_t v = (highImm << 16) + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu))) + s;
+                        if (known)
+                        {
+                            if (highAt != SIZE_MAX) put(highAt, (word(highAt) & 0xFFFF0000u) | (((v + 0x8000u) >> 16) & 0xFFFFu));
+                            put(pos, (w & 0xFFFF0000u) | (v & 0xFFFFu));
+                            if (local && section == 5u && inText(v)) entries.insert(v);
+                        }
+                        highAt = SIZE_MAX;
+                        if (code) o.section.relocs.push_back({ address, known ? v : 0u, 6u });
+                    }
+                    else  // R_MIPS_32: un puntero a codigo desde .data es una funcion; desde .rodata, de una tabla de saltos
+                    {
+                        if (known) put(pos, w + s);
+                        if (known && inText(w + s)) (table == 3 ? entries : tableTargets).insert(w + s);
+                    }
+                }
+            }
+            if (!valid) continue;
+            for (uint32_t t : tableTargets) if (!exported.count(t)) entries.erase(t);
+            if (entries.empty()) entries.insert(vram);
+            const uint32_t first = *entries.begin();
+            for (const auto& call : externalCalls)
+                put(call.first, (call.second ? 0x08000000u : 0x0C000000u) | ((first >> 2) & 0x03FFFFFFu));
+
+            o.section.vram = vram;
+            o.section.textEnd = textEnd;
+            o.section.size = static_cast<uint32_t>(image.size());
+            o.section.packedRom = static_cast<uint32_t>(at);
+            o.section.entries.assign(entries.begin(), entries.end());
+            o.section.tableTargets.assign(tableTargets.begin(), tableTargets.end());
+            std::sort(o.section.relocs.begin(), o.section.relocs.end(), [](const SectionReloc& x, const SectionReloc& y) { return x.vram < y.vram; });
+            o.bytes = std::move(image);
+            vram = (vram + o.section.size + static_cast<uint32_t>((bss + 0xFFFFu) & ~0xFFFFu) + 0xFFFFu) & ~0xFFFFu;
+            overlays.push_back(std::move(o));
+        }
+        return region;
+    }
+
     // Funciones de un overlay: de cada comienzo probado a su retorno; el codigo que queda entre una y la
     // siguiente es otra funcion (a la que nadie llama por su direccion)
     std::vector<std::pair<uint32_t, uint32_t>> overlayFunctions(const std::vector<uint8_t>& image, const CodeSection& s)
@@ -1480,6 +1626,27 @@ namespace
             }
             functions.push_back({ start, end - start });
             start = end;
+        }
+        // Un modulo USO puede llevar microcodigo del RSP entre su codigo (el programa principal de 1080): no son
+        // funciones de la CPU. Se reconoce por el coprocesador 2 y los saltos a la IMEM, que la CPU no tiene
+        if (s.uso)
+        {
+            std::vector<std::pair<uint32_t, uint32_t>> spans;  // tramos de microcodigo {inicio, fin}
+            for (const auto& fn : functions)
+                for (uint32_t at = fn.first; at < fn.first + fn.second; at += 4)
+                {
+                    const uint32_t w = word(at), op = w >> 26;
+                    if (op != 0x12u && op != 0x32u && op != 0x3Au && !(op == 0x03u && ((w << 2) & 0x0FFFE000u) == 0x04000000u)) continue;
+                    if (!spans.empty() && fn.first <= spans.back().second + 0x400u) spans.back().second = fn.first + fn.second;
+                    else spans.push_back({ fn.first, fn.first + fn.second });
+                    break;
+                }
+            auto microcode = [&](const std::pair<uint32_t, uint32_t>& fn) {
+                for (uint32_t at = fn.first; at < fn.first + fn.second; at += 4)
+                    if ((word(at) >> 16) == 0x27BDu && (word(at) & 0x8000u)) return false;  // prologo: es de la CPU
+                return std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return fn.first >= span.first && fn.first < span.second; });
+            };
+            functions.erase(std::remove_if(functions.begin(), functions.end(), microcode), functions.end());
         }
         return functions;
     }
@@ -1977,6 +2144,16 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
     taskStep(task_, "Buscando overlays reubicables", 0.38f, 0.42f);
     std::vector<RelocOverlay> overlays = findRelocatableOverlays(rom);
     findModuleOverlays(rom, overlays);
+    const std::pair<size_t, size_t> uso = findUsoModules(rom, overlays);
+    const bool hasUso = std::any_of(overlays.begin(), overlays.end(), [](const RelocOverlay& o) { return o.section.uso; });
+    if (hasUso)
+    {
+        // Lo que se habia tomado por codigo fijo o comprimido dentro de los modulos es parte de ellos
+        auto inside = [&](size_t at) { return at >= uso.first && at < uso.second; };
+        if (!sections_.empty())
+            sections_.erase(std::remove_if(sections_.begin() + 1, sections_.end(), [&](const CodeSection& s) { return inside(s.rom); }), sections_.end());
+        compressed_.erase(std::remove_if(compressed_.begin(), compressed_.end(), [&](const CompressedCode& c) { return inside(c.rom); }), compressed_.end());
+    }
     std::vector<uint32_t> overlayRoms;
     for (const RelocOverlay& o : overlays) overlayRoms.push_back(o.section.packedRom);
     std::sort(overlayRoms.begin(), overlayRoms.end());
@@ -2014,7 +2191,8 @@ void RomAnalyzer::detectSections(const uint8_t* data, size_t size)
 
     addPagedData(data, size);
     taskStep(task_, "Arrancando el juego en el emulador interno", 0.52f, 0.93f);
-    const std::string emulated = addBootSnapshotSections(data, size);
+    // Con modulos USO el codigo ya esta entero: lo que el arranque dejaria en RDRAM es una copia ya reubicada de ellos
+    const std::string emulated = hasUso ? std::string() : addBootSnapshotSections(data, size);
     if (taskCancelled(task_)) return;
 
     // Los modulos de un programa asi viven en 0x00100000, 0x00200000, 0x00300000...: con su direccion real cuadran sus
@@ -2693,6 +2871,12 @@ bool RomAnalyzer::exportToml(const std::string& outputPath, TaskProgress* task) 
         // (lo que comparte direccion con el arranque minimo no recorta el principal)
         if (i > 0 && s.vram > baseVram && s.vram >= sections_.front().textEnd) mainLimit = (std::min)(mainLimit, s.vram);
     }
+    // Con modulos USO el principal es solo el arranque: lo que le sigue en la ROM son los archivos de los modulos
+    if (std::any_of(sections_.begin(), sections_.end(), [](const CodeSection& s) { return s.uso; }))
+    {
+        mainLimit = (std::min)(mainLimit, sections_.front().textEnd);
+        sectionSize = (std::min)(sectionSize, static_cast<uint64_t>(mainLimit - baseVram));
+    }
     // Con bloques comprimidos o secciones que comparten direccion el principal acaba donde empiezan: asi N64Recomp
     // ve las llamadas hacia ellos como llamadas a otra seccion (y, si comparten direccion, las resuelve en ejecucion)
     const bool suffixed = std::any_of(sections_.begin(), sections_.end(), [](const CodeSection& s) { return s.block != 0; });
@@ -2787,14 +2971,21 @@ bool RomAnalyzer::exportToml(const std::string& outputPath, TaskProgress* task) 
         if (s.overlay)
         {
             out << "\n[[section]]\n" << "rom = 0x" << std::hex << s.rom << "\nvram = 0x" << s.vram << "\nsize = 0x" << s.size
-                << "\nname = \".rel_" << s.rom << std::dec << "\"\n\nfunctions = [\n";
+                << "\nname = \"." << (s.uso ? "uso_" : "rel_") << s.rom << std::dec << "\"\n\nfunctions = [\n";
             for (const auto& fn : overlayFunctions(image, s))
                 out << "    { name = \"func_" << std::hex << fn.first << std::dec << "_r" << s.overlay << "\", vram = 0x" << std::hex
                     << fn.first << ", size = 0x" << fn.second << std::dec << " },\n";
             out << "]\nrelocs = [\n";
             for (const SectionReloc& r : s.relocs)
-                out << "    { type = \"" << (r.type == 4u ? "R_MIPS_26" : r.type == 5u ? "R_MIPS_HI16" : "R_MIPS_LO16") << "\", vram = 0x"
-                    << std::hex << r.vram << ", target_vram = 0x" << r.target << std::dec << " },\n";
+            {
+                const char* type = r.type == 4u ? "R_MIPS_26" : r.type == 5u ? "R_MIPS_HI16" : "R_MIPS_LO16";
+                // Las de un modulo USO van como comentario: la seccion es reubicable, pero N64Recomp las deja como
+                // instrucciones corrientes y el exportador pone en su lugar la lectura de lo que hay en memoria
+                if (s.uso)
+                    out << "    # type = \"" << type << "\", vram = 0x" << std::hex << r.vram << std::dec << (r.target ? "" : " externa") << "\n";
+                else
+                    out << "    { type = \"" << type << "\", vram = 0x" << std::hex << r.vram << ", target_vram = 0x" << r.target << std::dec << " },\n";
+            }
             out << "]\n";
             continue;
         }
