@@ -1803,3 +1803,13 @@ Grupos por firma (pendientes):
 
 ## 2026-12-31 - (192) Perfil grafico de fabrica por plataforma
 - Windows: 4x + MSAA 2x. Android y Quest: 2x sin MSAA (menu_overlay.h, N64_WINDOWS). Los ajustes ya guardados en un equipo se respetan. Android/Quest solo sintaxis.
+
+## 2026-12-31 - (193) Cierre 0xC0000374: winmm solo con un mando HID que no sea XInput; guarda en loadVertices
+- Los volcados apuntan a dinput.dll (DIHid_CheckHidList escribe 104 bytes fuera de su lista), que winmm (joyGetPosEx) hace rehacer cada 20 s. NO reproducido: la rutina se ejecuta, pero hoy su lista esta vacia (ver_dinput.ps1 en build/tmp/trabajo/ag_heap). Corrige lo dicho en (179) sobre los mandos.
+- win_main.inc: pollWinMM solo si Raw Input ve un joystick/gamepad que no sea XInput. Con un mando DirectInput generico seguiria expuesto (leerlo por HID y quitar winmm).
+- rcp_hle loadVertices: v0 > 64 (con una lista mala daba la vuelta y escribia fuera).
+- SM64, MK64, Conker y RE2 tres minutos: 30/30/30/120 fps, sin silencios ni cierres.
+
+## 2026-12-31 - (194) Paso 2, tanda 1 (10 mas vendidos, 270 s por juego)
+- NSME, NKTE, NGEE (2 ROM), CZLE, NALE, NPOE, NDOE, NDYE, NFXE, NBKE: sin cierres ni silencios, fps normales.
+- A revisar contra referencia: Pokemon Stadium (fondo negro en la confirmacion de equipo), Diddy Kong Racing (triangulo negro a la derecha al entrar en zona), Banjo-Kazooie (suelo liso en la intro).

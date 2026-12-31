@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
+#include <vector>
 
 namespace n64_aim {
 
@@ -576,7 +578,39 @@ bool pollDualSense() {
 static DWORD g_winmmPrevButtons = 0;
 static int g_winmmLastStickStep = 0;
 
+// winmm (joyGetPosEx) hace que dinput.dll rehaga cada 20 s su lista de dispositivos HID, y esa rutina (DIHid_CheckHidList)
+// lee la entrada siguiente a la ultima y, si no esta a cero, pone 104 bytes a cero fuera del bloque: era el cierre
+// 0xC0000374. Solo se usa winmm si hay un mando HID que ni XInput ni el DualSense atienden
+static bool hayMandoWinMM() {
+    static ULONGLONG s_siguiente = 0;
+    static bool s_hay = false;
+    const ULONGLONG now = GetTickCount64();
+    if (now < s_siguiente) return s_hay;
+    s_siguiente = now + 3000;
+    s_hay = false;
+    UINT n = 0;
+    if (GetRawInputDeviceList(nullptr, &n, sizeof(RAWINPUTDEVICELIST)) != 0 || !n) return false;
+    std::vector<RAWINPUTDEVICELIST> list(n);
+    const UINT got = GetRawInputDeviceList(list.data(), &n, sizeof(RAWINPUTDEVICELIST));
+    if (got == (UINT)-1) return false;
+    for (UINT i = 0; i < got; ++i) {
+        if (list[i].dwType != RIM_TYPEHID) continue;
+        RID_DEVICE_INFO info{}; info.cbSize = sizeof(info);
+        UINT size = sizeof(info);
+        if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &info, &size) == (UINT)-1) continue;
+        if (info.hid.usUsagePage != 1 || (info.hid.usUsage != 4 && info.hid.usUsage != 5)) continue;  // joystick o gamepad
+        wchar_t name[512]{};
+        UINT len = 511;
+        if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICENAME, name, &len) == (UINT)-1) continue;
+        if (std::wcsstr(name, L"IG_") || std::wcsstr(name, L"ig_")) continue;  // XInput
+        s_hay = true;
+        break;
+    }
+    return s_hay;
+}
+
 bool pollWinMM() {
+    if (!hayMandoWinMM()) return false;
     const UINT numDevs = joyGetNumDevs();
     if (numDevs == 0) return false;
     JOYINFOEX ji{}; ji.dwSize = sizeof(ji); ji.dwFlags = JOY_RETURNALL | JOY_RETURNPOVCTS;

@@ -470,7 +470,7 @@ static float flxVertexAlpha(float nx, float ny, float nz) {
 
 static void loadVertices(const uint8_t* r, uint32_t va, uint32_t v0, uint32_t n) {
     const uint32_t stride = g_pdVtx ? 12u : 16u;
-    if (n > 64 || v0 + n > 64 || va == 0 || va + n * stride > 0x00800000u) return;
+    if (n > 64 || v0 > 64 || v0 + n > 64 || va == 0 || va + n * stride > 0x00800000u) return;
     for (uint32_t i = 0; !(i >= n); ++i) {
         uint32_t vp = va + i * stride;
         const uint32_t col = g_pdVtx ? ((g_pdColorBase + rdByte(r, vp+7)) & 0x007FFFFFu) : vp + 12u;  // donde esta el color
