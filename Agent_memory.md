@@ -1730,3 +1730,9 @@ Grupos por firma (pendientes):
 - Pasada final de 2 min: 60 fps, sin silencios ni cierres; el Controller Pak se escribe y se carga. Sintaxis arm64. Sin regresion (orden del usuario).
 - Codigo compartido: esa mezcla, texturas YUV, imagenes fuera de pantalla pequenas, VI de 641 a 1280. Revisar en su grupo.
 - **Sin verificar:** guardar desde el menu; en explosiones pegadas a la camara quedan bordes rectos tenues (no comparado con consola).
+
+## 2026-12-30 - (181) Hydro Thunder: arboles y carteles con el rectangulo entero
+- Mezcla con `CVG_X_ALPHA` y escritura de Z: los texeles transparentes escribian Z y se veia el cielo a traves de montanas. `rcp_hle.cpp` (`rdpState`, alphaTest 2).
+- 3 pasadas de 2 min con el arreglo: ~29,8 fps de media, sin cierres; Controller Pak se escribe y carga. Sintaxis arm64. Sin regresion (orden del usuario).
+- Codigo compartido: cualquier juego con mezcla + CVG_X_ALPHA + Z_UPD.
+- **Sin verificar:** la pantalla en negro vista antes no se reprodujo; un bajon a 26,8 fps con 44 ms sin audio en una pasada; paredes casi negras en tuneles (igual con N64_LLE=1, que no sirve de referencia de dibujo).

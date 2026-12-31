@@ -1318,6 +1318,9 @@ static DrawState rdpState() {
     st.alphaTest = !st.blend && ((g_otherL & 0x1000u) != 0 || threshold);
     // Sumando con un factor que no es el alfa del combinador, los texeles transparentes solo los quita la prueba de alfa
     if (add > 0 && ((g_otherL & 0x1000u) != 0 || threshold)) st.alphaTest = 2;
+    // CVG_X_ALPHA mezclando y escribiendo Z: con alfa casi nulo la cobertura sale 0 y el RDP no escribe color ni Z. Hydro
+    // Thunder pinta asi arboles y carteles; sin recorte su rectangulo entero tapaba lo de detras y se veia el cielo
+    if (st.blend && (g_otherL & 0x1020u) == 0x1020u) st.alphaTest = 2;
     // Niebla del mezclador (primer ciclo): P = color de niebla, factor = alfa del vertice o de la propia niebla
     const uint32_t p = (g_otherL >> 30) & 3u, a = (g_otherL >> 26) & 3u;
     if (p == 3u && (a == 1u || a == 2u)) { st.fog = a == 2u ? 1 : 2; st.fogColor = g_fogColor; }
