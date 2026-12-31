@@ -1482,6 +1482,9 @@ static void pushTri(FrameBuild& f, int i0, int i1, int i2) {
     }
     if (st.depthTest) g_stats.zbTris++;
     GlVertex v[3] = { g_vtxBuf[i0], g_vtxBuf[i1], g_vtxBuf[i2] };
+    // El RSP descarta el triangulo con los tres vertices mas alla del plano lejano (los .NoN solo dejan de recortar el
+    // cercano). Command & Conquer deja ahi un cuadro negro, y sujetando la Z tapaba el centro de sus videos
+    if (st.depthCmp && !primZ && std::all_of(v, v + 3, [](const GlVertex& q) { return q.w > 0.f && q.z > q.w * 1.001f; })) return;
     if (primZ) {
         const float z = std::max(-1.f, std::min(1.f, (float)((g_primDepth >> 16) & 0x7FFFu) / 16383.5f - 1.f));
         for (GlVertex& q : v) q.z = z * q.w;
@@ -1732,20 +1735,25 @@ static bool blendsWithMemory() {
     return !(opaque && cycleType() == 0u && (g_otherL & 0x2000u) == 0u && (g_otherL >> 16) == 0x0050u);
 }
 
+// Ancho de la imagen de la que se cargo: con G_LOADBLOCK se declara de 1 texel y la linea la da la tesela que se pinta.
+// Cruis'n USA guarda asi la carrera en la memoria del Z al pausar y la repone en cada cuadro: el fondo salia negro
+static uint32_t lineWidth(uint32_t width, const TileDesc& t) { return width == 1u && t.siz == 2u ? t.line * 4u : width; }
+
 static bool restoreRenderedImage(FrameBuild& f, int tile, float x0, float y0, float x1, float y1, float s0, float t0) {
     const TileDesc& t = g_tiles[tile];
     const TmemSource& source = g_tmemSource[t.tmem & 511u];
-    if (t.fmt != 0 || t.siz != 2 || source.siz != 2 || g_colorWidth != source.width || blendsWithMemory()) return false;
-    const bool whole = source.width == g_screenWidth.load() && x1 - x0 >= (float)source.width - 16.f;  // franjas de la pantalla
+    const uint32_t width = lineWidth(source.width, t);
+    if (t.fmt != 0 || t.siz != 2 || source.siz != 2 || g_colorWidth != width || blendsWithMemory()) return false;
+    const bool whole = width == g_screenWidth.load() && x1 - x0 >= (float)width - 16.f;  // franjas de la pantalla
     if (whole && g_colorImg != g_timgAddr && !renderTarget(g_timgAddr)) g_fbCopies = true;
     // Los trozos sueltos de la pantalla copiada (barridos) no se reponen: juntos solo se sabria recortar a la caja que los
     // encierra. Salen de la superficie guardada
     if (!whole)
         for (const GpuImage& copy : g_screenCopies)
-            if (copy.image && !copy.background && source.addr >= copy.image && source.addr - copy.image < source.width * copy.rows * 2u) return false;
-    const int64_t from = (int64_t)source.addr + ((int64_t)(t0 - t.ult / 4.f) * source.width + (int64_t)(s0 - t.uls / 4.f)) * 2;
+            if (copy.image && !copy.background && source.addr >= copy.image && source.addr - copy.image < width * copy.rows * 2u) return false;
+    const int64_t from = (int64_t)source.addr + ((int64_t)(t0 - t.ult / 4.f) * width + (int64_t)(s0 - t.uls / 4.f)) * 2;
     for (RenderedImage& kept : g_rendered) {
-        if (!kept.image || kept.width != source.width || g_colorImg == kept.image || y0 >= (float)kept.rows
+        if (!kept.image || kept.width != width || g_colorImg == kept.image || y0 >= (float)kept.rows
             || from != (int64_t)kept.image + ((int64_t)y0 * kept.width + (int64_t)x0) * 2) continue;
         return replayRenderedImage(f, kept, x0, y0, x1, y1);
     }
@@ -1781,9 +1789,21 @@ static bool offscreenImage() {
 }
 
 // Copia de una region de un framebuffer visible a una imagen que nunca se muestra: es para releerla, no para verla
-static bool screenReadback() {
+static bool screenReadback(int tile) {
     if (!g_color16 || !g_colorImg || shownImage(g_colorImg)) return false;  // puede ser la memoria del Z (pausa de Conker)
-    return g_timgSiz == 2u && (g_timgWidth == g_screenWidth.load() || g_timgWidth == 320u || g_timgWidth == 640u) && g_timgAddr && shownImage(g_timgAddr);
+    if (g_timgSiz != 2u || !g_timgAddr) return false;
+    const uint32_t screen = g_screenWidth.load();
+    // Cargada con G_LOADBLOCK (ver lineWidth): cada franja empieza mas abajo dentro del framebuffer
+    if (g_timgWidth == 1u) {
+        if (lineWidth(g_timgWidth, g_tiles[tile & 7]) != screen) return false;
+        const uint32_t bytes = screen * (uint32_t)g_screenH * 2u;
+        for (const auto& origin : g_shownOrigins) {
+            const uint32_t at = origin.load();
+            if (at && g_timgAddr + 0x1000u > at && g_timgAddr < at + bytes) return true;
+        }
+        return false;
+    }
+    return (g_timgWidth == screen || g_timgWidth == 320u || g_timgWidth == 640u) && shownImage(g_timgAddr);
 }
 // Color de mezcla x cobertura de la memoria (entrada x 0 + CLR_BL x A_MEM, un ciclo): el juego vuelca en el framebuffer la
 // cobertura de cada pixel para suavizar despues los bordes (PreRender de los Zelda al pausar). La GPU no la tiene: es como
@@ -3047,7 +3067,7 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
             // S,T y DsDx,DtDy llegan en los dos comandos siguientes (G_RDPHALF_*: su codigo cambia segun el microcodigo)
             auto isHalf = [](uint32_t c) { return c == 0xB4u || c == 0xB3u || c == 0xB2u || c == 0xE1u || c == 0xF1u; };
             if (pc + 16 <= 0x00800000u && isHalf(command(pc) >> 24) && isHalf(command(pc + 8) >> 24)) {
-                const bool readback = screenReadback();
+                const bool readback = screenReadback((int)((w1 >> 24) & 7u));
                 if (readback && op == 0xE4u) noteScreenCopy(frame, w0, w1, command(pc + 4));
                 if (readback && g_colorImg != g_depthImg && !g_screenTris && !g_lastScreenTris) g_mirrorScreen = true;
                 // Copiar a la imagen de profundidad (el Z guardado de un decorado) no pinta nada en pantalla

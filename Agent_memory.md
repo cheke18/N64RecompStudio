@@ -1829,3 +1829,9 @@ Grupos por firma (pendientes):
 ## 2026-12-31 - (198) Paso 2, letras C a F (46 juegos, 270 s)
 - Todos compilan y juegan sin cierres ni silencios. NCTE: 1 funcion sin cubrir. NDNE (Duke 64) 13 fps de media por las pantallas de texto.
 - A reparar: Cruis n USA (pausa con fondo negro y linea de ruido), Command & Conquer (rectangulo negro en el video del informe). Autoplay se queda en menus en NDME (Doom 64) y NCUE: partida poco probada.
+
+## 2026-12-31 - (199) Cruis n USA (pausa en negro) y Command & Conquer (hueco en el video)
+- Cruis n USA guarda la carrera en la memoria del Z con G_LOADBLOCK (imagen de 1 texel de ancho) y la repone en la pausa: el ancho de linea sale ahora de la tesela (rcp_hle lineWidth, screenReadback, restoreRenderedImage). Afecta a cualquier juego que copie franjas de pantalla asi.
+- Command & Conquer dibuja un cuadro negro mas alla del plano lejano (z/w 1,21) que el RSP descarta: pushTri descarta el triangulo con comparacion de Z y los tres vertices con z > 1,001 w. Si desaparece un cielo o fondo en otro juego, mirar aqui primero.
+- Familias (180 s): SM64, MK64, Conker 30 fps, RE2 (menu) 120, Pokemon Stadium 30; sin silencios ni cierres; sintaxis arm64.
+- Pendiente: Pokemon Stadium, en All ready el fondo y el panel rival desaparecen hacia los 100 s (igual con la plantilla anterior: el arreglo (195) era parcial).
