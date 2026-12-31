@@ -2713,6 +2713,59 @@ extern "C" void rcp_hle_submit_rdp_stream(const uint8_t* rdram, const uint32_t* 
     g_stream.clear();
 }
 
+// Dibujo por partes sobre la misma pantalla (Pokemon Stadium al elegir equipo): pinta el fondo unos cuadros y despues solo
+// lo que cambia; en la consola lo demas sigue en el framebuffer. Se anota a que imagen la ha cubierto entera un cuadro
+struct CoveredImage { uint32_t image = 0, bytes = 0; uint64_t sample = 0; };
+static CoveredImage g_covered[4];  // protegidos por g_parseMutex
+
+// Una palabra de cada 256 bytes: basta para ver que la CPU ha borrado o repintado el framebuffer
+static uint64_t sampleRdram(const uint8_t* r, uint32_t at, uint32_t bytes) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i + 8u <= bytes; i += 256u) { uint64_t word; std::memcpy(&word, r + at + i, 8); h = (h ^ word) * 1099511628211ull; }
+    return h;
+}
+
+// true = la tarea solo anade 2D a una imagen ya cubierta entera: la superficie conserva lo anterior
+static bool addsToCoveredImage(const FrameBuild& f, const uint8_t* r) {
+    if (g_drawImage == 0 || g_drawImage == g_depthImg) return false;
+    // Lo que tapan los rectangulos opacos, en una rejilla de 32 x 24: los fondos suelen ir en tiras o baldosas
+    uint32_t cells[24] = {};
+    bool flat = true;
+    for (const DrawBatch& b : f.batches) {
+        if (b.st.zClear || b.st.zMask) continue;
+        const float sx0 = b.st.scissor.x0 / 65535.f * 2.f - 1.f, sx1 = b.st.scissor.x1 / 65535.f * 2.f - 1.f;
+        const float sy0 = 1.f - b.st.scissor.y1 / 65535.f * 2.f, sy1 = 1.f - b.st.scissor.y0 / 65535.f * 2.f;
+        for (GLint i = b.first; i + 2 < b.first + b.count; i += 3) {
+            const GlVertex* v = &f.verts[(size_t)i];
+            if (v[0].w != 1.f || v[1].w != 1.f || v[2].w != 1.f) { flat = false; continue; }
+            if (b.st.blend) continue;
+            const float left = std::max(sx0, std::min({ v[0].x, v[1].x, v[2].x })), right = std::min(sx1, std::max({ v[0].x, v[1].x, v[2].x }));
+            const float bottom = std::max(sy0, std::min({ v[0].y, v[1].y, v[2].y })), top = std::min(sy1, std::max({ v[0].y, v[1].y, v[2].y }));
+            // Celdas cuyo centro queda dentro
+            const int c0 = std::max(0, (int)std::ceil((left + 1.f) * 16.f - 0.5f)), c1 = std::min(31, (int)std::floor((right + 1.f) * 16.f - 0.5f));
+            const int r0 = std::max(0, (int)std::ceil((bottom + 1.f) * 12.f - 0.5f)), r1 = std::min(23, (int)std::floor((top + 1.f) * 12.f - 0.5f));
+            if (c0 > c1) continue;
+            const uint32_t mask = (0xFFFFFFFFu >> (31 - (c1 - c0))) << c0;
+            for (int row = r0; row <= r1; ++row) cells[row] |= mask;
+        }
+    }
+    bool covers = true;
+    for (uint32_t row : cells) covers = covers && row == 0xFFFFFFFFu;
+    CoveredImage* slot = nullptr;
+    for (CoveredImage& c : g_covered) if (c.image == g_drawImage) slot = &c;
+    if (covers) {
+        static uint32_t s_next = 0;
+        if (!slot) slot = &g_covered[s_next++ & 3u];
+        const uint64_t bytes = (uint64_t)g_screenWidth.load() * (uint32_t)g_screenH * 2u;
+        if (g_drawImage + bytes > 0x00800000u) { *slot = {}; return false; }
+        *slot = { g_drawImage, (uint32_t)bytes, sampleRdram(r, g_drawImage, (uint32_t)bytes) };
+        return false;
+    }
+    if (!flat || !slot || !shownImage(g_drawImage)) return false;
+    if (sampleRdram(r, slot->image, slot->bytes) != slot->sample) { *slot = {}; return false; }
+    return true;
+}
+
 extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     std::lock_guard<std::mutex> parseLock(g_parseMutex);
     const bool rdpList = g_rdpListAddr != 0, stream = !rdpList && !g_stream.empty();
@@ -3162,10 +3215,18 @@ extern "C" void rcp_hle_submit_task(const uint8_t* rdram, size_t rdramSize) {
     }
     else if (!frame.verts.empty()) {
         size_t nTris = frame.verts.size() / 3, nBatches = frame.batches.size();
+        const bool retain = !rdpList && addsToCoveredImage(frame, rdram);
         {
             std::lock_guard<std::mutex> lk(g_triMutex);
-            g_submittedTris = std::move(frame.verts); g_submittedBatches = std::move(frame.batches); ++g_submitSeq;
-            g_submittedRetain = false;
+            if (retain && g_takenSeq != g_submitSeq && g_submittedTris.size() < 200000u) {
+                // La entrega anterior aun no se ha pintado: se suman, o se perderia lo que solo se dibuja una vez
+                for (DrawBatch b : frame.batches) { b.first += (GLint)g_submittedTris.size(); g_submittedBatches.push_back(b); }
+                g_submittedTris.insert(g_submittedTris.end(), frame.verts.begin(), frame.verts.end());
+            } else {
+                g_submittedTris = std::move(frame.verts); g_submittedBatches = std::move(frame.batches);
+                g_submittedRetain = retain;
+            }
+            ++g_submitSeq;
         }
         g_frameCv.notify_one();
         // Lo que se acaba de entregar es el "cuadro anterior" de la tarea siguiente (ver ScreenLoad)

@@ -2453,10 +2453,13 @@ static bool loadRomFromAssets(AAssetManager* mgr) {
         if (cic == 6105) setWord(0x3F0u, memSize);             // donde lo deja el IPL3 del 6105
         LOGI("Accesorios: Expansion Pak %s, Rumble Pak %s", menu_settings().expansionPak ? "puesto" : "quitado", menu_settings().rumblePak ? "puesto" : "quitado");
         // El IPL3 copia su ultima rutina al principio de la RAM y salta a ella, y alli se queda. Excitebike 64 lee una de
-        // sus instrucciones (0x80000284): si no esta, se cree copiado y carga sus recursos encima de su propio codigo
+        // sus instrucciones (0x80000284): si no esta, se cree copiado y carga sus recursos encima de su propio codigo.
+        // Banjo-Kazooie compara las de 0x800001D0 y 0x800001D8 (proteccion): sin la segunda fija la camara en 750..1250 y
+        // corta el escenario. Pokemon Stadium lee 0x80000010, 0x90, 0x110 y 0x190. Solo faltan los huecos de los vectores
         if ((cic == 6102 || cic == 6103) && readBE32(buf + 0x498) == 0x8D0D0000u && readBE32(buf + 0x4AC) == 0xAD2DFFFCu) {
             const uint32_t end = 0x4C0u + (cic == 6103 ? 0x2A8u : 0x2B4u);
-            for (uint32_t at = 0x200u; 0x4C0u + at < end; at += 4u) setWord(at, readBE32(buf + 0x4C0 + at));  // los vectores no
+            for (uint32_t at = 0; 0x4C0u + at < end; at += 4u)
+                if (at >= 0x200u || (at & 0x7Fu) >= 0x10u) setWord(at, readBE32(buf + 0x4C0 + at));  // los vectores no
         }
         // El CIC del cartucho (6101..6106): Conker (6105) no arranca su hilo principal si no lo lee en 0x80000310
         // (el IPL3 del 6106 escribe 6104: Yoshi's Story lo comprueba)

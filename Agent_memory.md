@@ -1813,3 +1813,9 @@ Grupos por firma (pendientes):
 ## 2026-12-31 - (194) Paso 2, tanda 1 (10 mas vendidos, 270 s por juego)
 - NSME, NKTE, NGEE (2 ROM), CZLE, NALE, NPOE, NDOE, NDYE, NFXE, NBKE: sin cierres ni silencios, fps normales.
 - A revisar contra referencia: Pokemon Stadium (fondo negro en la confirmacion de equipo), Diddy Kong Racing (triangulo negro a la derecha al entrar en zona), Banjo-Kazooie (suelo liso en la intro).
+
+## 2026-12-31 - (195) Banjo-Kazooie (escena cortada por su proteccion) y Pokemon Stadium (fondo negro)
+- Banjo lee la rutina del IPL3 en 0x800001D0/1D8: se copia entera (salvo los huecos de vectores); sin ella fijaba la camara en 750..1250 y faltaban personajes, casa y paisaje. Afecta a todos los CIC 6102/6103. Queda una segunda penalizacion (0x8038ABC0) sin investigar.
+- Pokemon Stadium pinta el fondo 8 cuadros y despues solo 2D: si la tarea solo anade 2D a una imagen ya cubierta y la CPU no la toco, se conserva (rcp_hle addsToCoveredImage). Afecta a menus/pausas/fundidos 2D de cualquier juego.
+- Diddy Kong Racing: el triangulo negro lo dibuja el propio juego (26-34 triangulos opacos negros al rozar una pared). Sin cambios.
+- SM64, MK64, Conker, RE2: 30/30/30/120 fps, sin silencios ni cierres, capturas iguales. Repasar en el paso 2 juegos 6102 dados por raros pero buenos.
