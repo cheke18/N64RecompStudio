@@ -1758,3 +1758,8 @@ Grupos por firma (pendientes):
 - **Montanas (visto por el usuario):** rendijas del color del cielo entre poligonos de pared y huecos rectangulares; la distorsion no se confirmo. Sospecha sin probar: `rdpTriangle` o recorte del RSP.
 - **Cuelgue al pulsar A recien aparecido el nivel:** con A a ~0,35 s, 4 de 6; tambien interpretado (2 de 6); a 20 fps 0 de 12. Carrera del juego o de nuestra temporizacion, sin demostrar.
 - Ademas: linea de 1-2 px con restos abajo. Si se nota acelerado, falta decidir `NIJE` a 30 fps.
+
+## 2026-12-30 - (185) Plan del usuario para cerrar Windows
+- Primero los 8 pendientes del paso 1 (2 min, 20+20 arranques). Despues paso 2: pasadas de 4-5 min; al tocar el motor comun, comprobar antes del commit SM64, Mario Kart 64, Conker y Resident Evil 2.
+- Paso 2: cierre 0xC0000374 con Page Heap/verificador, remuestreo de audio como en consola (1080, Majora), Indiana Jones, detalles de Mario Tennis, Vigilante 8, Hydro Thunder y A Bug s Life; 4x + MSAA 2x de fabrica solo en Windows (1x/2x sin MSAA en Android y Quest).
+- Principio: recompilar a C primero; interprete y RSP emulado solo para codigo que no existe en la ROM al exportar. Android y Quest, despues de cerrar Windows.
