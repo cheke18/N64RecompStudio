@@ -1794,3 +1794,9 @@ Grupos por firma (pendientes):
 - Fast3D con niebla en un solo ciclo (G_RM_FOG_SHADE_A, othermode_L 0xCB024000): no lee memoria, es opaco; se mezclaba con el alfa de sombreado (0 cerca) y quedaban restos de cuadros anteriores (rcp_hle rdpState).
 - Probado (19 arranques): combate a 60 fps (120 listas/s, reloj a tiempo real), sin silencios en combate ni cierres; no parece guardar. Sin prueba de 4 juegos (se hara junta al cerrar el paso 1).
 - PARA EL PASO 2: microcodigo grafico Kronos (CRC 2BDCFC8A) va en el RSP emulado (10-20 M instr/s) aunque esta en la ROM; audio con una ventana que difiere del microcodigo (pico 789) sin aclarar; huecos en cargas y menus.
+
+## 2026-12-31 - (191) Beetle Adventure Racing y Namco Museum 64; fin del paso 1
+- LoadBlock redondea a 8 bytes (muescas en la carga de Beetle). VI que saca mas puntos que el ancho en memoria: lo que sobra en negro (Namco salia estirado). Galaga roto: los bucles de espera que escriben no cedian el turno (addSpinYields, n64_spin_yield_slow 1 de 256).
+- Probado: Beetle 60 fps (12 arranques), Namco 60 fps (27). Con todos los cambios, SM64, MK64, Conker y RE2 tres minutos: 30/30/30/120 fps, sin silencios ni cierres, capturas iguales.
+- Namco Pole Position: TIME y LAP avanzan 1.5 s por segundo real, parece el propio arcade (sin comprobar contra consola).
+- PASO 1 terminado: 18 revisados; sin resolver Indiana Jones.

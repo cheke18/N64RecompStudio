@@ -775,7 +775,9 @@ static void loadBlock(const uint8_t* r, uint32_t w0, uint32_t w1) {
     const TileDesc& t = g_tiles[(w1>>24)&7u];
     uint32_t uls = (w0>>12)&0xFFFu, ult = w0&0xFFFu, lrs = (w1>>12)&0xFFFu;  // enteros, no 10.2
     uint32_t src = g_timgAddr + (((ult * g_timgWidth + uls) << g_timgSiz) >> 1);
-    const uint32_t dst = t.tmem * 8u, bytes = ((lrs + 1u) << g_timgSiz) >> 1;
+    // La RDP carga palabras enteras de 64 bits: con menos texels de los que caben, la ultima llega completa
+    // (Beetle Adventure Racing pide 250 bytes de una textura de 256 y la ultima fila salia con restos de otra)
+    const uint32_t dst = t.tmem * 8u, bytes = ((((lrs + 1u) << g_timgSiz) >> 1) + 7u) & ~7u;
     g_tmemBigAt = ~0u;
     g_loadFrom = src;
     const uint8_t yuv = t.fmt == 1u && g_timgSiz == 2u ? ((w1 & 0xFFFu) == 0u ? 2 : 1) : 0;

@@ -3135,7 +3135,9 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
         const int left = (int)((h >> 16) & 0x3FFu), right = (int)(h & 0x3FFu), top = (int)((v >> 16) & 0x3FFu), bottom = (int)(v & 0x3FFu);
         uint32_t visible = right > left ? (uint32_t)(right - left) * (g_viXScale.load() & 0xFFFu) / 1024u : 0u;
         uint32_t lines = bottom > top ? (uint32_t)((bottom - top) / 2) * (g_viYScale.load() & 0xFFFu) / 1024u : 0u;
-        if (visible < 64u || visible > stride) visible = std::min(stride, 640u);
+        // Puede sacar por linea mas puntos que el ancho en memoria (Namco Museum 64: 353 de 336). Recortado, la imagen
+        // quedaba estirada y corrida a la derecha: lo que sobra se deja en negro (en la consola cae fuera de la tele)
+        if (visible < 64u || visible > 640u) visible = std::min(stride, 640u);
         if (lines < 32u || lines > 480u) lines = stride * 3u / 4u;
         // Ventana NTSC completa: 640 puntos desde 108 y 237 lineas (474 medias lineas) desde 37
         const float wx0 = (left - 108) / 640.f, wx1 = (right - 108) / 640.f, wy0 = (top - 37) / 474.f, wy1 = (bottom - 37) / 474.f;
@@ -3152,6 +3154,7 @@ static void renderFrame(EglState& e, uint32_t frameIdx) {
                 for (uint32_t x = 0; x < fbW; ++x) {
                     const uint32_t at = base + (y * stride + x) * bytes;
                     uint32_t& out = e.rgbaBuffer[y * fbW + x];
+                    if (x >= stride) { out = 0xFF000000u; continue; }
                     if (wide) {
                         const uint32_t p = *reinterpret_cast<const uint32_t*>(g_rdram + at);
                         if (p >> 8) hasPx = true;

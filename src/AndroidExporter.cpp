@@ -497,7 +497,9 @@ namespace
     // true si por `body` (desde la etiqueta hasta el salto atras) hay un camino que no llama a nadie, lee memoria, no
     // la escribe y no arrastra registros de una vuelta a la siguiente: el bucle espera ahi aunque otra rama suya llame a
     // funciones (bucle de fase de Knife Edge: `if (marca) { ...llamadas... } if (!fin) continue;`)
-    bool idlePollPath(const std::string& body)
+    // Con `writes` basta el camino sin llamadas que lea memoria, aunque escriba y recargue punteros: las esperas de los
+    // emuladores de Namco Museum 64 descuentan un contador en memoria mientras otro hilo no cambie la marca
+    bool idlePollPath(const std::string& body, bool writes = false)
     {
         std::set<std::string> pending, written, readFirst;
         bool live = true, loads = false;
@@ -519,7 +521,7 @@ namespace
                 std::getline(in, rest);
                 static const std::set<std::string> stores{ "sb", "sh", "sw", "sd", "swl", "swr", "sdl", "sdr", "swc1", "sdc1", "sc", "scd" };
                 static const std::set<std::string> reads{ "lb", "lbu", "lh", "lhu", "lw", "lwu", "ld" };
-                if (stores.count(op)) return false;
+                if (stores.count(op) && !writes) return false;
                 if (reads.count(op)) loads = true;
                 std::vector<std::string> regs;
                 for (size_t r = rest.find('$'); r != std::string::npos; r = rest.find('$', r + 1))
@@ -534,7 +536,7 @@ namespace
                 for (size_t i = onlyReads ? 0 : 1; i < regs.size(); ++i)
                     if (!written.count(regs[i])) readFirst.insert(regs[i]);
                 if (onlyReads || regs[0] == "$zero") continue;
-                if (readFirst.count(regs[0])) return false;
+                if (readFirst.count(regs[0]) && !writes) return false;
                 written.insert(regs[0]);
                 continue;
             }
@@ -589,12 +591,12 @@ namespace
                 }
             }
             // Un bucle largo que llama a funciones puede tener igualmente una rama que solo consulta memoria
-            auto pollsInABranch = [&]() {
+            auto pollsInABranch = [&](bool stores) {
                 const size_t back = at > 32000 ? at - 32000 : 0;
                 const size_t start = code.substr(back, at - back).rfind(label);
                 if (start == std::string::npos) return false;
                 const std::string loop = code.substr(back + start, at - back - start);
-                return loop.find("RECOMP_FUNC") == std::string::npos && idlePollPath(loop);
+                return loop.find("RECOMP_FUNC") == std::string::npos && idlePollPath(loop, stores);
             };
             auto yieldHere = [&]() {
                 static const std::string idle = "n64_spin_yield(); ";
@@ -606,7 +608,7 @@ namespace
             const size_t found = code.substr(from, at - from).rfind(label);
             if (found == std::string::npos)  // salto hacia delante (o bucle largo)
             {
-                if (pollsInABranch()) yieldHere();
+                if (pollsInABranch(false)) yieldHere();
                 continue;
             }
             const std::string body = code.substr(from + found, at - from - found);
@@ -617,7 +619,20 @@ namespace
             if (body.find("RECOMP_FUNC") != std::string::npos) continue;
             if (!onlyIndirectCalls)
             {
-                if (pollsInABranch()) yieldHere();
+                if (pollsInABranch(false)) yieldHere();
+                else
+                {
+                    // Bucle corto que escribe y solo llama desde una rama: espera a otro hilo igual (una vuelta de cada 256)
+                    size_t length = 0;
+                    for (size_t i = body.find("// 0x"); i != std::string::npos; i = body.find("// 0x", i + 1)) ++length;
+                    if (length <= 64 && pollsInABranch(true))
+                    {
+                        static const std::string slow = "n64_spin_yield_slow(); ";
+                        code.insert(at, slow);
+                        at += slow.size();
+                        ++added;
+                    }
+                }
                 continue;
             }
             // Un bucle corto que escribe una variable de trabajo y relee un contador que cambia otro hilo (el limitador de
