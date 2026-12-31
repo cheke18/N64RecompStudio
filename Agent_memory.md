@@ -1825,3 +1825,7 @@ Grupos por firma (pendientes):
 
 ## 2026-12-31 - (197) Paso 2, letras A y B (30 juegos, 270 s)
 - Los 30 compilan, arrancan y juegan sin cierres; capturas sin fallos claros. NB3E (Bust-A-Move 99): 2149 muestras de silencio (~45 ms) una vez. Autoplay se queda en menus en NJQE, NZOE y NOWE (sin partida probada).
+
+## 2026-12-31 - (198) Paso 2, letras C a F (46 juegos, 270 s)
+- Todos compilan y juegan sin cierres ni silencios. NCTE: 1 funcion sin cubrir. NDNE (Duke 64) 13 fps de media por las pantallas de texto.
+- A reparar: Cruis n USA (pausa con fondo negro y linea de ruido), Command & Conquer (rectangulo negro en el video del informe). Autoplay se queda en menus en NDME (Doom 64) y NCUE: partida poco probada.
