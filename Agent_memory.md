@@ -1789,3 +1789,8 @@ Grupos por firma (pendientes):
 - Solo el arranque es codigo fijo; el juego va en modulos reubicables USO de Nintendo (algunos en Yay0). Antes 808 de 1431 funciones interpretadas (49 M instr/s).
 - El analizador los descomprime y enlaza; el C lee de memoria los campos que el juego reubica; ganchos de libultra por firma tambien en modulos (osYieldThread: 1 de cada 64 llamadas pasa por el planificador). Ahora 10 de 3591 interpretadas (cop0/cache), 0 sin cubrir.
 - Probado: 2 min de carrera, unos 60 fps, sin silencios ni cierres (13 arranques con los de audio). Solo 1080 tiene la firma USO en las 293 ROM. Solo primera pista; guardado, Android y Quest sin probar. osJamMesg sigue sin gancho.
+
+## 2026-12-31 - (190) Dark Rift: el suelo cerca de la camara no se pintaba
+- Fast3D con niebla en un solo ciclo (G_RM_FOG_SHADE_A, othermode_L 0xCB024000): no lee memoria, es opaco; se mezclaba con el alfa de sombreado (0 cerca) y quedaban restos de cuadros anteriores (rcp_hle rdpState).
+- Probado (19 arranques): combate a 60 fps (120 listas/s, reloj a tiempo real), sin silencios en combate ni cierres; no parece guardar. Sin prueba de 4 juegos (se hara junta al cerrar el paso 1).
+- PARA EL PASO 2: microcodigo grafico Kronos (CRC 2BDCFC8A) va en el RSP emulado (10-20 M instr/s) aunque esta en la ROM; audio con una ventana que difiere del microcodigo (pico 789) sin aclarar; huecos en cargas y menus.
