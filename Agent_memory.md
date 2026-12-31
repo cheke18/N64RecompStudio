@@ -1777,3 +1777,10 @@ Grupos por firma (pendientes):
 - RomAnalyzer: descompresor EA, deteccion generica de la tabla, datos del motor delante de cada modulo (tablas de saltos) y funciones solo apuntadas. 4010 -> 5343 funciones, 8 interpretadas, 0 sin cubrir.
 - Probado (17 arranques): 60 fps en partido (bajada a 15 al empezar la repeticion del gol, la pide el juego con func_80099654(15)), sin silencios salvo el arranque, guarda en Controller Pak. No se probo cargar la partida.
 - FIFA 99 y Knockout Kings 2000 comparten compresion: compilan (0 sin cubrir), arrancan con imagen y sin silencios; igual FIFA RTWC 98. Comprobarlos jugando en el paso 2 (grupo EA). Android/Quest no probados.
+
+## 2026-12-31 - (188) Audio: cortes y chasquidos de GoldenEye, reverberacion de 1080 y remuestreo con la tabla del juego
+- GoldenEye: su ABI1 usa rampas de volumen lineales (se le pregunta a su propio microcodigo sobre una copia de la memoria); AI_LEN contaba el bufer recien entregado como sonando (cola casi vacia, cortes de 60 ms). Comparado con el microcodigo: diferencia maxima 4/32767.
+- 1080: el filtro usa solo la tabla nueva (Majora promedia con la anterior); tambien se pregunta al microcodigo. Las ordenes de audio salen identicas.
+- Remuestreo: tabla de 4 puntos leida de los datos de cada microcodigo (antes cubica, hasta 3100/32767 de diferencia).
+- Probado: 10 arranques entre los dos, sin cortes ni silencios. Por tocar el motor comun, SM64, MK64, Conker y RE2 tres minutos cada uno: 30/30/30 fps (RE2 120 en menus, igual que antes), sin silencios ni cierres; RE2 no paso del menu de partidas. Audio no escuchado; Android/Quest solo sintaxis.
+- PENDIENTE: 1080 con 808 de 1431 funciones interpretadas (40 M instr/s), pasar a C. GoldenEye: columna azul de 3 px a la izquierda en algun fotograma (sin comparar).

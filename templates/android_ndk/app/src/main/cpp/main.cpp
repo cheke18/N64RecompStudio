@@ -2018,9 +2018,15 @@ extern "C" void n64_os_ai_set_frequency(uint8_t* rdram, recomp_context* ctx) {  
 // pregunta) se creia siempre servido, generaba su minimo (1056 muestras cada dos retrazos, menos que las 1067 que
 // suenan) y el audio tenia huecos constantes. Nunca mas que el bufer mas grande entregado: un juego que resta esto al
 // tamano de su cuadro podia quedar en negativo y mudo para siempre (Mike Piazza)
+//
+// Quien pregunta nada mas entregar (GoldenEye) tiene ese bufer esperando, no sonando: se descuenta siempre. Sin esto, con
+// menos que el colchon por delante se le contaba el recien entregado, se creia servido y se quedaba con la cola casi vacia:
+// cualquier retraso dejaba el altavoz sin muestras (~60 ms de silencio con el rearranque del colchon)
 static std::atomic<uint32_t> g_aiLargest{ 0 }, g_aiLast{ 0 };
+static std::atomic<uint64_t> g_aiPushNs{ 0 };
 static void noteAiBuffer(uint32_t len) {
     if (!len) return;
+    g_aiPushNs.store(perfNowNs(), std::memory_order_relaxed);
     g_aiLast.store(len, std::memory_order_relaxed);
     if (len > g_aiLargest.load(std::memory_order_relaxed)) g_aiLargest.store(len, std::memory_order_relaxed);
 }
@@ -2028,6 +2034,7 @@ static uint32_t aiRemaining() {
     uint32_t pending = audio_out_pending_bytes();
     const uint32_t largest = g_aiLargest.load(std::memory_order_relaxed), last = g_aiLast.load(std::memory_order_relaxed);
     if (pending > last) pending -= last;
+    else if (perfNowNs() - g_aiPushNs.load(std::memory_order_relaxed) < 2000000ull) pending = 0;
     return largest && pending > largest ? largest : pending;
 }
 

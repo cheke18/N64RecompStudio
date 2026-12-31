@@ -1,5 +1,6 @@
 #include "audio_hle.h"
 #include "rcp_hle.h"
+#include "rsp_lle.h"
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <ctime>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 #define AUD_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "N64RecompPort", __VA_ARGS__)
 
@@ -42,7 +44,9 @@ inline int16_t clamp16(int64_t v) { return (int16_t)std::max<int64_t>(-32768, st
 
 // Margen de mezcla: las voces entran en los canales al 80 %. Algunas mezclas llegaban a fondo de escala al sumarse
 // y la saturacion de la RSP aplanaba las crestas; la salida recupera casi todo el volumen con un limitador suave
-inline int32_t voiceSample(int32_t sample) { return (sample * 205) >> 8; }
+int32_t g_voiceGain = 205;  // 256 solo al comparar con el microcodigo
+bool g_linearRamps = false;  // la version de la ABI1 con rampas lineales (ver linearRamps)
+inline int32_t voiceSample(int32_t sample) { return (sample * g_voiceGain) >> 8; }
 
 // Limitador de salida: ganancia 1,1 y rodilla suave desde el 80 % del fondo de escala, que nunca llega a alcanzar
 inline int16_t softLimit(int32_t sample) {
@@ -156,7 +160,33 @@ void adpcm(uint8_t* r, uint32_t flags, uint32_t stateAddr, bool twoBit = false) 
     for (int i = 0; i < 16; ++i) ramWrite16(r, stateAddr + i * 2u, history[i]);
 }
 
-// Cambio de velocidad (tono): interpolacion cubica de 4 puntos; `pitch` en Q1.15
+// Filtro de 4 puntos y 64 fases del remuestreo. Cada microcodigo lo lleva en sus datos: se localiza por su forma (filas
+// que suman la unidad y la fila i es la 63-i al reves), no por una posicion fija. Sin tabla se interpola con una cubica,
+// que se separaba del microcodigo original hasta 3100 sobre 32767
+int16_t g_filter[64][4];
+bool g_hasFilter = false;
+
+void findResampleFilter(const uint8_t* r, uint32_t data) {
+    static uint32_t s_data = ~0u;
+    if (data == s_data) return;
+    s_data = data; g_hasFilter = false;
+    for (uint32_t at = 0; at + sizeof(g_filter) <= 0x1000u && !g_hasFilter; at += 2) {
+        bool ok = true;
+        for (int i = 0; i < 64 && ok; ++i) {
+            int32_t sum = 0;
+            for (int k = 0; k < 4; ++k) {
+                const int16_t c = ramRead16(r, data + at + (i * 4 + k) * 2u);
+                sum += c; ok = ok && c == ramRead16(r, data + at + ((63 - i) * 4 + 3 - k) * 2u);
+                g_filter[i][k] = c;
+            }
+            ok = ok && sum > 0x7F00 && sum < 0x8100;
+        }
+        g_hasFilter = ok;
+    }
+    if (!g_hasFilter) AUD_LOGI("Audio HLE: el microcodigo no trae tabla de remuestreo, se interpola");
+}
+
+// Cambio de velocidad (tono): filtro de 4 puntos segun la fraccion de muestra; `pitch` en Q1.15
 void resample(uint8_t* r, uint32_t flags, uint32_t pitch, uint32_t stateAddr) {
     uint32_t in = g_au.in - 8u;  // cuatro muestras de historia antes de la entrada
     uint32_t out = g_au.out;
@@ -168,10 +198,18 @@ void resample(uint8_t* r, uint32_t flags, uint32_t pitch, uint32_t stateAddr) {
         position = (uint16_t)ramRead16(r, stateAddr + 8u);
     }
     for (uint32_t n = 0; n < alignUp(g_au.count, 16) / 2; ++n, out += 2) {
-        const float p0 = dmemRead(in), p1 = dmemRead(in + 2), p2 = dmemRead(in + 4), p3 = dmemRead(in + 6);
-        const float t = position / 65536.f;
-        const float v = p1 + 0.5f * t * ((p2 - p0) + t * ((2.f * p0 - 5.f * p1 + 4.f * p2 - p3) + t * (3.f * (p1 - p2) + p3 - p0)));
-        dmemWrite(out, clamp16((int64_t)v));
+        if (g_hasFilter) {
+            // Como la RSP: cada producto se redondea y las parejas se suman saturando
+            const int16_t* c = g_filter[position >> 10];
+            int32_t p[4];
+            for (int k = 0; k < 4; ++k) p[k] = clamp16(((int32_t)dmemRead(in + k * 2) * c[k] + 0x4000) >> 15);
+            dmemWrite(out, clamp16((int32_t)clamp16(p[0] + p[1]) + clamp16(p[2] + p[3])));
+        } else {
+            const float p0 = dmemRead(in), p1 = dmemRead(in + 2), p2 = dmemRead(in + 4), p3 = dmemRead(in + 6);
+            const float t = position / 65536.f;
+            const float v = p1 + 0.5f * t * ((p2 - p0) + t * ((2.f * p0 - 5.f * p1 + 4.f * p2 - p3) + t * (3.f * (p1 - p2) + p3 - p0)));
+            dmemWrite(out, clamp16((int64_t)v));
+        }
         position += pitch << 1;
         in += (position >> 16) * 2u;
         position &= 0xFFFFu;
@@ -233,9 +271,78 @@ void envMixer(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
     ramWrite32(r, stateAddr + 24u, dry); ramWrite32(r, stateAddr + 28u, wet);
 }
 
+// La otra ABI1 (GoldenEye): las rampas suman `rate` (Q16.16, con signo) cada 8 muestras, repartido entre ellas, y paran en
+// el objetivo. Tratadas como factores, una bajada saltaba al final en 8 muestras y una subida se disparaba: chasquidos en
+// cada cambio de volumen. El estado se guarda como lo hace el microcodigo: por canal las partes altas y bajas de las ocho
+// muestras del ultimo bloque, objetivo y rampa, y las ganancias seca y de reverberacion
+inline int32_t rampAdd(int32_t value, int32_t step) {  // como la RSP: la parte baja da la vuelta y solo satura la alta
+    const uint32_t low = (uint32_t)(value & 0xFFFF) + (uint32_t)(step & 0xFFFF);
+    const int32_t high = clamp16((int64_t)(value >> 16) + (step >> 16) + (low >> 16));
+    return (int32_t)(((uint32_t)high << 16) | (low & 0xFFFFu));
+}
+
+void envMixerRamp(uint8_t* r, uint32_t flags, uint32_t stateAddr) {
+    int32_t lane[2][8], target[2], rate[2];
+    int32_t dry, wet;
+    const bool init = (flags & A_INIT) != 0;
+    if (init) {
+        for (int c = 0; c < 2; ++c) {
+            target[c] = g_au.target[c]; rate[c] = g_au.rate[c];
+            for (int i = 0; i < 8; ++i) {
+                const int64_t part = ((int64_t)rate[c] * (i < 7 ? (i + 1) * 0x2000 : 0xFFFF)) >> 16;
+                lane[c][i] = rampAdd((int32_t)((uint32_t)g_au.volume[c] << 16), (int32_t)part);
+            }
+        }
+        dry = g_au.dry; wet = g_au.wet;
+    } else {
+        for (int c = 0; c < 2; ++c) {
+            for (int i = 0; i < 8; ++i)
+                lane[c][i] = (int32_t)(((uint32_t)(uint16_t)ramRead16(r, stateAddr + c * 32u + i * 2u) << 16) | (uint16_t)ramRead16(r, stateAddr + c * 32u + 16u + i * 2u));
+            target[c] = ramRead16(r, stateAddr + 64u + c * 6u);
+            rate[c] = ramRead32(r, stateAddr + 66u + c * 6u);
+        }
+        dry = ramRead16(r, stateAddr + 76u); wet = ramRead16(r, stateAddr + 78u);
+    }
+    const bool aux = (flags & A_AUX) != 0;
+    const uint32_t samples = alignUp(g_au.count, 16) / 2;
+    auto mix = [](uint32_t at, int32_t sample, int32_t gain) {
+        dmemWrite(at, clamp16(((int64_t)dmemRead(at) * 0x7FFF + (int64_t)sample * gain + 0x4000) >> 15));
+    };
+    for (uint32_t base = 0; base < samples; base += 8) {
+        for (int c = 0; c < 2; ++c) {
+            for (int i = 0; i < 8; ++i) {
+                if (base || !init) lane[c][i] = rampAdd(lane[c][i], rate[c]);
+                const int32_t level = lane[c][i] >> 16;
+                // El sentido lo decide solo la parte entera de la rampa: con 0 < rampa < 1 el microcodigo recorta por abajo
+                if ((rate[c] >> 16) > 0 ? level > target[c] : level < target[c]) lane[c][i] = (int32_t)((uint32_t)target[c] << 16) | (lane[c][i] & 0xFFFF);
+            }
+        }
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t n = base + i;
+            const int32_t sample = voiceSample(dmemRead(g_au.in + n * 2u));
+            const uint32_t dryOut[2] = { g_au.out, g_au.dryRight }, wetOut[2] = { g_au.wetLeft, g_au.wetRight };
+            for (int c = 0; c < 2; ++c) {
+                const int32_t volume = lane[c][i] >> 16;
+                mix(dryOut[c] + n * 2u, sample, clamp16(((int64_t)volume * dry + 0x4000) >> 15));
+                if (aux) mix(wetOut[c] + n * 2u, sample, clamp16(((int64_t)volume * wet + 0x4000) >> 15));
+            }
+        }
+    }
+    for (int c = 0; c < 2; ++c) {
+        for (int i = 0; i < 8; ++i) {
+            ramWrite16(r, stateAddr + c * 32u + i * 2u, (int16_t)(lane[c][i] >> 16));
+            ramWrite16(r, stateAddr + c * 32u + 16u + i * 2u, (int16_t)lane[c][i]);
+        }
+        ramWrite16(r, stateAddr + 64u + c * 6u, (int16_t)target[c]);
+        ramWrite32(r, stateAddr + 66u + c * 6u, rate[c]);
+    }
+    ramWrite16(r, stateAddr + 76u, (int16_t)dry); ramWrite16(r, stateAddr + 78u, (int16_t)wet);
+}
+
 void mixer(int32_t gain, uint32_t from, uint32_t to) {
     for (uint32_t i = 0; i < alignUp(g_au.count, 32); i += 2)
-        dmemWrite(to + i, clamp16(dmemRead(to + i) + ((dmemRead(from + i) * gain) >> 15)));
+        dmemWrite(to + i, g_linearRamps ? clamp16(((int64_t)dmemRead(to + i) * 0x7FFF + (int64_t)dmemRead(from + i) * gain + 0x4000) >> 15)
+                                        : clamp16(dmemRead(to + i) + ((dmemRead(from + i) * gain) >> 15)));
 }
 
 // Intercala dos canales mono en la salida estereo; `count` son los bytes de cada canal
@@ -266,6 +373,61 @@ void poleFilter(uint8_t* r, uint32_t flags, int32_t gain, uint32_t stateAddr) {
         for (int i = 0; i < 8; ++i) dmemWrite(g_au.out + done + i * 2u, result[i]);
     }
     ramWrite16(r, stateAddr + 4u, (int16_t)previous2); ramWrite16(r, stateAddr + 6u, (int16_t)previous1);
+}
+
+// ---- Preguntas al microcodigo del propio juego -------------------------------------------------
+// Algunas ordenes cambian de una version a otra del microcodigo sin cambiar de codigo. En vez de reconocer versiones se
+// ejecuta una lista corta con el suyo, emulado sobre una copia de la memoria, y se mira lo que saca
+
+// Zona de la copia para la lista y los buferes (64 KiB), lejos del microcodigo
+uint32_t probeBase() {
+    const uint32_t text = rcp_hle_read_dmem(0xFD0u) & kRdramMask, data = rcp_hle_read_dmem(0xFD8u) & kRdramMask;
+    uint32_t base = 0x700000u;
+    auto clash = [&](uint32_t a) { return a + 0x10000u > base && a < base + 0x10000u; };
+    while (clash(text) || clash(data)) base -= 0x100000u;
+    return base;
+}
+
+void probeRun(std::vector<uint8_t>& ram, uint32_t base, const std::vector<uint32_t>& commands) {
+    for (uint32_t i = 0; i < commands.size(); ++i) ramWrite32(ram.data(), base + i * 4u, (int32_t)commands[i]);
+    uint8_t dmem[0x1000];
+    for (uint32_t at = 0; at < 0x1000u; at += 4) {
+        const uint32_t w = at == 0xFF0u ? base : at == 0xFF4u ? (uint32_t)commands.size() * 4u : rcp_hle_read_dmem(at);
+        dmem[at] = (uint8_t)(w >> 24); dmem[at + 1] = (uint8_t)(w >> 16); dmem[at + 2] = (uint8_t)(w >> 8); dmem[at + 3] = (uint8_t)w;
+    }
+    rsp_lle_run_task(ram.data(), dmem);
+}
+
+// A_FILTER: en Zelda: Majora's Mask se filtra con la media de la tabla anterior (guardada en el estado) y la nueva; en
+// 1080 Snowboarding, solo con la nueva. Tratando 1080 como Majora, la primera llamada de cada voz salia a la mitad
+bool filterAverages(const uint8_t* rdram) {
+    static uint32_t s_data = ~0u;
+    static bool s_averages = true;
+    const uint32_t data = rcp_hle_read_dmem(0xFD8u) & kRdramMask;
+    if (data == s_data) return s_averages;
+    s_data = data;
+    static const int16_t table[8] = { 4000, -3000, 2500, 6000, -1500, 1000, 700, -500 };
+    const uint32_t base = probeBase();
+    std::vector<uint8_t> ram(rdram, rdram + 0x800000u);
+    int16_t x[40];  // las 8 anteriores (estado) y las 32 de la prueba
+    for (int i = 0; i < 40; ++i) x[i] = (int16_t)((i * 2971 % 16001) - 8000);
+    for (uint32_t i = 0; i < 32u; ++i) ramWrite16(ram.data(), base + 0x1000u + i * 2u, x[8 + i]);
+    for (uint32_t i = 0; i < 8u; ++i) {
+        ramWrite16(ram.data(), base + 0x1100u + i * 2u, table[i]);
+        ramWrite16(ram.data(), base + 0x2000u + i * 2u, x[i]);
+        ramWrite16(ram.data(), base + 0x2010u + i * 2u, (int16_t)-table[7 - i]);  // tabla anterior, distinta
+    }
+    probeRun(ram, base, { 0x14040600u, base + 0x1000u, 0x07020040u, base + 0x1100u, 0x07000600u, base + 0x2000u,
+                          0x15040600u, base + 0x3000u });
+    bool plain = true;
+    for (int n = 0; n < 32 && plain; ++n) {
+        int64_t acc = 0x4000;
+        for (int k = 0; k < 8; ++k) acc += (int64_t)table[k] * x[8 + n - k];
+        plain = ramRead16(ram.data(), base + 0x3000u + n * 2u) == clamp16(acc >> 15);
+    }
+    s_averages = !plain;
+    AUD_LOGI("Audio HLE: el filtro usa %s", s_averages ? "la media de las dos tablas" : "la tabla nueva");
+    return s_averages;
 }
 
 // ---- Comandos propios de la familia NEAD -----------------------------------------------------
@@ -331,11 +493,14 @@ bool runNeadCommand(uint8_t* r, uint32_t w0, uint32_t w1) {
             if (flags > 1u) { s_count = w0 & 0xFFFFu; s_table = address; break; }
             if (!s_count) break;  // en las versiones sin filtro este codigo es otra orden (G_SEGMENT en Mario Kart 64)
             const uint32_t dmem = w0 & 0xFFFFu;
+            const bool averages = filterAverages(r);
             int32_t tap[8], x[16];
             for (int i = 0; i < 8; ++i) {
                 x[i] = (flags & A_INIT) ? 0 : ramRead16(r, address + i * 2u);
+                tap[i] = ramRead16(r, s_table + i * 2u);
+                if (!averages) continue;
                 const int32_t old = (flags & A_INIT) ? 0 : ramRead16(r, address + 16u + i * 2u);
-                tap[i] = (old + ramRead16(r, s_table + i * 2u) + 1) >> 1;
+                tap[i] = (old + tap[i] + 1) >> 1;
                 ramWrite16(r, address + 16u + i * 2u, (int16_t)tap[i]);
             }
             for (uint32_t done = 0; done < s_count; done += 16) {
@@ -690,6 +855,96 @@ bool isNAudioList(const uint8_t* r, uint32_t list, uint32_t size) {
     return false;
 }
 
+// Lista de ordenes de la ABI1 (libultra)
+void runAbi1List(uint8_t* rdram, uint32_t list, uint32_t size) {
+    for (uint32_t off = 0; off + 8 <= size; off += 8) {
+        const uint32_t w0 = (uint32_t)ramRead32(rdram, list + off), w1 = (uint32_t)ramRead32(rdram, list + off + 4);
+        const uint32_t op = w0 >> 24, flags = (w0 >> 16) & 0xFFu;
+        ++g_commands;
+        switch (op) {
+            case 0x00: break;                                                              // A_SPNOOP
+            case 0x01: adpcm(rdram, flags, resolve(w1)); break;                            // A_ADPCM
+            case 0x02: clearBuffer(w0 & 0xFFFFu, w1 & 0xFFFFu); break;                     // A_CLEARBUFF
+            case 0x03:                                                                       // A_ENVMIXER
+                if (g_linearRamps) envMixerRamp(rdram, flags, resolve(w1));
+                else envMixer(rdram, flags, resolve(w1));
+                break;
+            case 0x04: loadBuffer(rdram, resolve(w1)); break;                              // A_LOADBUFF
+            case 0x05: resample(rdram, flags, w0 & 0xFFFFu, resolve(w1)); break;           // A_RESAMPLE
+            case 0x06: saveBuffer(rdram, resolve(w1)); break;                              // A_SAVEBUFF
+            case 0x07: g_au.segment[(w1 >> 24) & 0x0Fu] = w1 & 0x00FFFFFFu; break;         // A_SEGMENT
+            case 0x08:                                                                     // A_SETBUFF
+                if (flags & A_AUX) { g_au.dryRight = (uint16_t)w0; g_au.wetLeft = (uint16_t)(w1 >> 16); g_au.wetRight = (uint16_t)w1; }
+                else { g_au.in = (uint16_t)w0; g_au.out = (uint16_t)(w1 >> 16); g_au.count = (uint16_t)w1; }
+                break;
+            case 0x09:                                                                     // A_SETVOL
+                if (flags & A_AUX) { g_au.dry = (int16_t)w0; g_au.wet = (int16_t)w1; }
+                else {
+                    const int c = (flags & A_LEFT) ? 0 : 1;
+                    if (flags & A_VOL) g_au.volume[c] = (int16_t)w0;
+                    else { g_au.target[c] = (int16_t)w0; g_au.rate[c] = (int32_t)w1; }
+                }
+                break;
+            // El microcodigo de las rampas lineales copia de 16 en 16 bytes; en el otro no esta comprobado
+            case 0x0A: dmemMove(w0 & 0xFFFFu, w1 >> 16, g_linearRamps ? alignUp(w1 & 0xFFFFu, 16) : w1 & 0xFFFFu); break;  // A_DMEMMOVE
+            case 0x0B: {                                                                   // A_LOADADPCM
+                const uint32_t bytes = std::min<uint32_t>(w0 & 0xFFFFu, sizeof(g_au.book)), from = resolve(w1);
+                for (uint32_t i = 0; i < bytes / 2; ++i) g_au.book[i] = ramRead16(rdram, from + i * 2u);
+                break;
+            }
+            case 0x0C: mixer((int16_t)w0, w1 >> 16, w1 & 0xFFFFu); break;                  // A_MIXER
+            case 0x0D: interleave(w1 >> 16, w1 & 0xFFFFu); break;                          // A_INTERLEAVE
+            case 0x0E: poleFilter(rdram, flags, (int16_t)w0, resolve(w1)); break;          // A_POLEF
+            case 0x0F: g_au.loop = resolve(w1); break;                                     // A_SETLOOP
+            default:                                                                       // otro microcodigo de audio
+                if (g_unknown++ == 0) AUD_LOGI("Audio HLE: comando 0x%02X no pertenece a la ABI1; tarea omitida", op);
+                return;
+        }
+    }
+}
+
+// Hay dos versiones de la ABI1 con las mismas ordenes: en la de Super Mario 64 las rampas de volumen multiplican y en la de
+// GoldenEye suman, y ademas redondean el mezclador y DMEMMOVE de otra forma. Se le pregunta al microcodigo del propio
+// juego: se ejecuta una mezcla corta sobre una copia de la memoria y solo se usa la segunda forma si la traduccion
+// reproduce lo que el saca
+bool linearRamps(const uint8_t* rdram) {
+    const uint32_t base = probeBase();
+    std::vector<uint8_t> micro(rdram, rdram + 0x800000u), ours;
+    for (uint32_t i = 0; i < 0x200u; ++i) ramWrite16(micro.data(), base + 0x1000u + i * 2u, (int16_t)(0x2000 + (i & 31u) * 0x200));
+    for (uint32_t i = 0; i < 40u; ++i) ramWrite16(micro.data(), base + 0x2000u + i * 2u, 0);
+    std::vector<uint32_t> commands;
+    auto add = [&](uint32_t w0, uint32_t w1) { commands.push_back(w0); commands.push_back(w1); };
+    add(0x07000000u, 0u);
+    add(0x02000440u, 0x500u);                                                  // canales a cero
+    add(0x08000000u, 0x00000040u); add(0x04000000u, base + 0x1000u);           // voz de 32 muestras
+    add(0x08000000u, 0x04400040u); add(0x08080580u, 0x06C00800u);
+    add(0x09061000u, 0u); add(0x09046000u, 0u);                                // volumenes
+    add(0x09027000u, 0x04000000u); add(0x09001000u, 0xF8000000u);              // una rampa sube y otra baja
+    add(0x09087FFFu, 0x00004000u);
+    add(0x03090000u, base + 0x2000u); add(0x03080000u, base + 0x2000u);
+    add(0x0C005A82u, 0x04400580u);                                             // mezclador
+    add(0x0A000440u, 0x06C00024u);                                             // DMEMMOVE de 36 bytes
+    const uint32_t buffers[4] = { 0x440u, 0x580u, 0x6C0u, 0x800u };
+    for (uint32_t i = 0; i < 4u; ++i) { add(0x08000000u, (buffers[i] << 16) | 0x40u); add(0x06000000u, base + 0x3000u + i * 0x40u); }
+    ours = micro;
+    probeRun(micro, base, commands);
+    for (uint32_t i = 0; i < commands.size(); ++i) ramWrite32(ours.data(), base + i * 4u, (int32_t)commands[i]);
+
+    const AudioState state = g_au;
+    const std::vector<uint8_t> work(g_dmem, g_dmem + sizeof(g_dmem));
+    g_linearRamps = true; g_voiceGain = 256;
+    runAbi1List(ours.data(), base, (uint32_t)commands.size() * 4u);
+    g_voiceGain = 205;
+    g_au = state;
+    std::memcpy(g_dmem, work.data(), sizeof(g_dmem));
+    std::memset(g_blocks + (base >> 3), 0, 0x4000u >> 3);
+
+    bool same = true;
+    for (uint32_t i = 0; i < 0x80u && same; ++i)
+        same = ramRead16(micro.data(), base + 0x3000u + i * 2u) == ramRead16(ours.data(), base + 0x3000u + i * 2u);
+    return same;
+}
+
 }  // namespace
 
 // Voces en MP3 (Conker, Perfect Dark...): la traduccion de n_audio no las decodifica y esos juegos necesitan su microcodigo
@@ -717,6 +972,7 @@ void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
     const uint32_t list = dataPtr & kRdramMask;
     if (!rdram || !dataSize || dataSize > 0x20000u || list + dataSize > 0x00800000u) return;
     ++g_tasks;
+    findResampleFilter(rdram, rcp_hle_read_dmem(0xFD8u) & kRdramMask);
     if (isNeadList(rdram, list, dataSize)) {
         g_neadSig = (uint32_t)ramRead32(rdram, ((rcp_hle_read_dmem(0xFD8u) & kRdramMask) + 0x10u) & kRdramMask);  // datos del microcodigo
         static bool s_logged = false;
@@ -737,46 +993,14 @@ void audio_hle_run_task(uint8_t* rdram, uint32_t dataPtr, uint32_t dataSize) {
         }
         return;
     }
-    for (uint32_t off = 0; off + 8 <= dataSize; off += 8) {
-        const uint32_t w0 = (uint32_t)ramRead32(rdram, list + off), w1 = (uint32_t)ramRead32(rdram, list + off + 4);
-        const uint32_t op = w0 >> 24, flags = (w0 >> 16) & 0xFFu;
-        ++g_commands;
-        switch (op) {
-            case 0x00: break;                                                              // A_SPNOOP
-            case 0x01: adpcm(rdram, flags, resolve(w1)); break;                            // A_ADPCM
-            case 0x02: clearBuffer(w0 & 0xFFFFu, w1 & 0xFFFFu); break;                     // A_CLEARBUFF
-            case 0x03: envMixer(rdram, flags, resolve(w1)); break;                         // A_ENVMIXER
-            case 0x04: loadBuffer(rdram, resolve(w1)); break;                              // A_LOADBUFF
-            case 0x05: resample(rdram, flags, w0 & 0xFFFFu, resolve(w1)); break;           // A_RESAMPLE
-            case 0x06: saveBuffer(rdram, resolve(w1)); break;                              // A_SAVEBUFF
-            case 0x07: g_au.segment[(w1 >> 24) & 0x0Fu] = w1 & 0x00FFFFFFu; break;         // A_SEGMENT
-            case 0x08:                                                                     // A_SETBUFF
-                if (flags & A_AUX) { g_au.dryRight = (uint16_t)w0; g_au.wetLeft = (uint16_t)(w1 >> 16); g_au.wetRight = (uint16_t)w1; }
-                else { g_au.in = (uint16_t)w0; g_au.out = (uint16_t)(w1 >> 16); g_au.count = (uint16_t)w1; }
-                break;
-            case 0x09:                                                                     // A_SETVOL
-                if (flags & A_AUX) { g_au.dry = (int16_t)w0; g_au.wet = (int16_t)w1; }
-                else {
-                    const int c = (flags & A_LEFT) ? 0 : 1;
-                    if (flags & A_VOL) g_au.volume[c] = (int16_t)w0;
-                    else { g_au.target[c] = (int16_t)w0; g_au.rate[c] = (int32_t)w1; }
-                }
-                break;
-            case 0x0A: dmemMove(w0 & 0xFFFFu, w1 >> 16, w1 & 0xFFFFu); break;              // A_DMEMMOVE
-            case 0x0B: {                                                                   // A_LOADADPCM
-                const uint32_t bytes = std::min<uint32_t>(w0 & 0xFFFFu, sizeof(g_au.book)), from = resolve(w1);
-                for (uint32_t i = 0; i < bytes / 2; ++i) g_au.book[i] = ramRead16(rdram, from + i * 2u);
-                break;
-            }
-            case 0x0C: mixer((int16_t)w0, w1 >> 16, w1 & 0xFFFFu); break;                  // A_MIXER
-            case 0x0D: interleave(w1 >> 16, w1 & 0xFFFFu); break;                          // A_INTERLEAVE
-            case 0x0E: poleFilter(rdram, flags, (int16_t)w0, resolve(w1)); break;          // A_POLEF
-            case 0x0F: g_au.loop = resolve(w1); break;                                     // A_SETLOOP
-            default:                                                                       // otro microcodigo de audio
-                if (g_unknown++ == 0) AUD_LOGI("Audio HLE: comando 0x%02X no pertenece a la ABI1; tarea omitida", op);
-                return;
-        }
+    static uint32_t s_data = ~0u;
+    const uint32_t data = rcp_hle_read_dmem(0xFD8u) & kRdramMask;
+    if (data != s_data) {
+        s_data = data;
+        g_linearRamps = linearRamps(rdram);
+        AUD_LOGI("Audio HLE: mezclador de la primera generacion con rampas %s", g_linearRamps ? "lineales" : "exponenciales");
     }
+    runAbi1List(rdram, list, dataSize);
 }
 
 void audio_out_set_rate(uint32_t hz) {
